@@ -1,3 +1,37 @@
+## [1.17.1](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.17.0...nanopub-registry-1.17.1) (2026-11-28)
+
+### Dependency updates
+
+* **core-deps:** update dependency io.micrometer:micrometer-registry-prometheus to v1.18.0 ([#230](https://github.com/knowledgepixels/nanopub-registry/issues/230)) ([49ff6ad](https://github.com/knowledgepixels/nanopub-registry/commit/49ff6ad9ec7aea4635b4ed16ba95522ce39b661d))
+* **core-deps:** update dependency org.mongodb:mongodb-driver-sync to v5.15.0 ([#231](https://github.com/knowledgepixels/nanopub-registry/issues/231)) ([6bc9afd](https://github.com/knowledgepixels/nanopub-registry/commit/6bc9afd9ee3b41bf42f44f1cfab63d8a09d9246b))
+* **core-deps:** update dependency org.nanopub:nanopub to v1.100.0 ([#237](https://github.com/knowledgepixels/nanopub-registry/issues/237)) ([2aeb6ff](https://github.com/knowledgepixels/nanopub-registry/commit/2aeb6ffc823b27cf79cf4f7ba71d84872609986e))
+
+### Bug Fixes
+
+* keep one copy of the loading loop in the queue on startup ([#250](https://github.com/knowledgepixels/nanopub-registry/issues/250)) ([f7f90fd](https://github.com/knowledgepixels/nanopub-registry/commit/f7f90fd2b33ef08dc9c77f93460f98c838cb8869))
+* keep staged accounts in the trust state ([#242](https://github.com/knowledgepixels/nanopub-registry/issues/242)) ([4122537](https://github.com/knowledgepixels/nanopub-registry/commit/41225377f66642d92bd0cee6245e3ce2f8a93dd8)), closes [#239](https://github.com/knowledgepixels/nanopub-registry/issues/239)
+* let SEED_TRUST_STATE and EXPAND_TRUST_PATHS complete a partial run when run again ([#238](https://github.com/knowledgepixels/nanopub-registry/issues/238)) ([847d9a6](https://github.com/knowledgepixels/nanopub-registry/commit/847d9a6a03808a28ccb0cc52b3d59caf6ac3558c))
+* publish the explicit pubkeys of a registry without trust calculation ([#241](https://github.com/knowledgepixels/nanopub-registry/issues/241)) ([2d818a6](https://github.com/knowledgepixels/nanopub-registry/commit/2d818a671925d6baf7b4db8a8a310334649ef903))
+* run the short tasks in real transactions and make the long ones safe to run again ([#238](https://github.com/knowledgepixels/nanopub-registry/issues/238)) ([76f2097](https://github.com/knowledgepixels/nanopub-registry/commit/76f20974902025bf03bd7a57772d9325d5a4fd59))
+* take an introduction with a malformed timestamp as undated ([#244](https://github.com/knowledgepixels/nanopub-registry/issues/244)) ([7d02701](https://github.com/knowledgepixels/nanopub-registry/commit/7d027011b2e78e9f96b01d7afa2d312575184567))
+
+### Tests
+
+* **deps:** update dependency org.junit.jupiter:junit-jupiter to v5.14.5 ([#247](https://github.com/knowledgepixels/nanopub-registry/issues/247)) ([1124576](https://github.com/knowledgepixels/nanopub-registry/commit/1124576a821ceeddc25275b7b53ad8a160193f92))
+* **deps:** update dependency org.mockito:mockito-core to v5.25.0 ([#240](https://github.com/knowledgepixels/nanopub-registry/issues/240)) ([9347980](https://github.com/knowledgepixels/nanopub-registry/commit/9347980f4cb69227539cdc6ae9198ee95030afef))
+
+### Build and continuous integration
+
+* **deps:** update dependency org.codehaus.mojo:exec-maven-plugin to v3.7.0 ([#219](https://github.com/knowledgepixels/nanopub-registry/issues/219)) ([2ec98eb](https://github.com/knowledgepixels/nanopub-registry/commit/2ec98ebb2648295e7b6b3c5a1b774e22469e3652))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([58e7501](https://github.com/knowledgepixels/nanopub-registry/commit/58e750169b8422c797900f785ce23e18a5eabec5))
+
+### Refactoring
+
+* drop the unread quota source marker and tidy the trust hash displays ([#245](https://github.com/knowledgepixels/nanopub-registry/issues/245)) ([73ca504](https://github.com/knowledgepixels/nanopub-registry/commit/73ca504cad940e5e1397a9530bce9575e4b793f0)), closes [#223](https://github.com/knowledgepixels/nanopub-registry/issues/223)
+
 ## [1.17.0](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.16.0...nanopub-registry-1.17.0) (2026-11-27)
 
 ### Features
