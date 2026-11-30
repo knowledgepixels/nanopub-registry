@@ -379,6 +379,11 @@ Field type legend: primary# / unique* / combined-unique** / indexed^ (all with p
       is multiplied by the same self share (10%) at scoring time, so that every path counts
       the share that stays with the account (issue #196). The path count orders paths by this
       effective ratio.
+      Note on approval: `ASSIGN_PUBKEYS` approves a pubkey if exactly one of the accounts that
+      claim it has a trust path, and marks those accounts `contested` if more than one has, as
+      IDEBT does. A path below `MIN_TRUST_PATH_RATIO` counts too. An account that claims the
+      pubkey without any path (e.g. reached over an invalidated edge only) takes no part and
+      stays `skipped` (issue #256).
     peerState:
       { id#:'https://example.com/peer/', setupId:1332309348, seqNum:42000, loadCounter:42000, lastChecked:1710672000000 }
       ...

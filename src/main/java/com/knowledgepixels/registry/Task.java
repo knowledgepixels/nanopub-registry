@@ -960,24 +960,40 @@ public enum Task implements Serializable {
             int approvedCount = 0;
             int contestedCount = 0;
 
-            // The decision for a pubkey depends on how many accounts claim it, which this task
-            // does not change, so a run that follows a failed one decides the same for the pubkeys
-            // that one did not finish (issue #238).
+            // A pubkey is approved if exactly one of the accounts that claim it has a trust path,
+            // and contested if more than one has, as in IDEBT (A_k is the set of agents a trust
+            // path reaches with key k). Accounts that claim it without a path, such as one reached
+            // only over an invalidated edge, take no part and keep their status (issue #256).
+            // The decision depends on which accounts claim the pubkey and have a path, which this
+            // task does not change, so a run that follows a failed one decides the same for the
+            // pubkeys that one did not finish (issue #238).
             while (true) {
                 Document a = getOne(s, "accounts_loading", new DbEntryWrapper(aggregated).getDocument());
                 if (a == null) {
                     break;
                 }
 
-                Document pubkeyId = new Document("pubkey", a.get("pubkey").toString());
-                if (collection("accounts_loading").countDocuments(s, pubkeyId) == 1) {
-                    collection("accounts_loading").updateMany(s, pubkeyId,
+                String pubkeyHash = a.get("pubkey").toString();
+                // The account at hand was expanded, so it has a path. Counted as such without a
+                // lookup, it is always among the accounts updated below, which ends the loop.
+                String agentId = a.get("agent").toString();
+                List<String> claimants = new ArrayList<>(List.of(agentId));
+                for (Document claimant : collection("accounts_loading").find(s,
+                        new Document("pubkey", pubkeyHash).append("agent", new Document("$ne", agentId)))) {
+                    String agent = claimant.getString("agent");
+                    if (has(s, "trustPaths_loading", new Document("agent", agent).append("pubkey", pubkeyHash))) {
+                        claimants.add(agent);
+                    }
+                }
+                Document claimantsFilter = new Document("pubkey", pubkeyHash).append("agent", new Document("$in", claimants));
+                if (claimants.size() == 1) {
+                    collection("accounts_loading").updateMany(s, claimantsFilter,
                             new Document("$set", new DbEntryWrapper(approved).getDocument()));
                     approvedCount++;
                 } else {
                     // TODO At the moment all get marked as 'contested'; implement more nuanced algorithm
-                    logger.debug("Pubkey {} is claimed by multiple accounts; marking contested", pubkeyId.getString("pubkey"));
-                    collection("accounts_loading").updateMany(s, pubkeyId, new Document("$set",
+                    logger.debug("Pubkey {} is claimed by {} accounts with a trust path; marking contested", pubkeyHash, claimants.size());
+                    collection("accounts_loading").updateMany(s, claimantsFilter, new Document("$set",
                             new DbEntryWrapper(contested).getDocument()));
                     contestedCount++;
                 }
