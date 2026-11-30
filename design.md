@@ -366,6 +366,13 @@ Field type legend: primary# / unique* / combined-unique** / indexed^ (all with p
       stored `primary` ratio can therefore legitimately be up to 10x below
       `MIN_TRUST_PATH_RATIO` without indicating a gate leak; the threshold is enforced on
       the pre-retention extended value.
+      Note on the gate: it tests, per account, the path that `EXPAND_TRUST_PATHS` expands at
+      the next depth, as IDEBT's frontier selection does: the account's `extended` path of
+      that depth with the highest ratio, and of equal ones the one with the smallest
+      `sorthash`. An account skipped there, for a ratio below the threshold or for having no
+      path of that depth (e.g. reached over an invalidated edge only), is not dropped: when
+      a later depth's `EXPAND_TRUST_PATHS` gives it a path, it goes back to `seen` at that
+      depth and is tested again (issue #124).
       Note on scoring: `CALCULATE_TRUST_SCORES` sums, per account, the ratios of all paths
       ending there. A `primary` path counts at its stored (already retained) ratio. An
       `extended` path is never expanded, so its stored ratio is the full incoming value; it

@@ -497,9 +497,7 @@ public enum Task implements Serializable {
                     continue;
                 }
 
-                Document trustPath = collection("trustPaths_loading").find(s,
-                        new Document("agent", agentId).append("pubkey", pubkeyHash).append("type", "extended").append("depth", depth - 1)
-                ).sort(orderBy(descending("ratio"), ascending("sorthash"))).first();
+                Document trustPath = frontierTrustPath(s, agentId, pubkeyHash, depth - 1);
 
                 if (trustPath == null) {
                     // Check it again in next iteration:
@@ -544,6 +542,17 @@ public enum Task implements Serializable {
                         // these already, and the parent's ratio they come from is still the same.
                         collection("trustPaths_loading").replaceOne(s, new Document("_id", pathId),
                                 pd.append("ratio", newRatio), new ReplaceOptions().upsert(true));
+                        // An account that LOAD_CORE skipped at an earlier depth, for a path below
+                        // MIN_TRUST_PATH_RATIO or for having no path there, is considered again at
+                        // this depth now that it has a path here: IDEBT's frontier at a depth takes
+                        // every account its paths of that depth reach that has not been expanded
+                        // (issue #124). Done before the parent's path is marked as expanded, so a
+                        // run that is interrupted and run again has not left any out.
+                        collection("accounts_loading").updateOne(s,
+                                new Document("agent", pd.getString("agent"))
+                                        .append("pubkey", pd.getString("pubkey"))
+                                        .append("status", skipped.getValue()),
+                                new Document("$set", new Document("status", seen.getValue()).append("depth", depth)));
                     }
                     // Retain only the self share of the ratio; the rest was distributed to the children
                     double retainedRatio = trustPath.getDouble("ratio") * SELF_SHARE;
@@ -609,11 +618,7 @@ public enum Task implements Serializable {
                 Validate.notNull(agentId);
                 pubkeyHash = agentAccount.getString("pubkey");
                 Validate.notNull(pubkeyHash);
-                trustPath = getOne(s, "trustPaths_loading",
-                        new Document("depth", depth)
-                                .append("agent", agentId)
-                                .append("pubkey", pubkeyHash)
-                );
+                trustPath = frontierTrustPath(s, agentId, pubkeyHash, depth);
             } else {
                 agentId = null;
                 pubkeyHash = null;
@@ -625,11 +630,17 @@ public enum Task implements Serializable {
                 schedule(s, FINISH_ITERATION.with("depth", depth).append("load-count", loadCount));
             } else if (trustPath == null) {
                 logger.debug("Account {}/{} has no trust path at depth {}; marking skipped", agentId, pubkeyHash, depth);
-                // Account was seen but has no trust path at this depth; skip it
+                // Account was seen but has no trust path at this depth (e.g. it was only reached
+                // over an invalidated trust edge); skip it. Like an account skipped for a low
+                // ratio, it is considered again if a later depth gives it a path (see
+                // EXPAND_TRUST_PATHS).
                 set(s, "accounts_loading", agentAccount.append("status", skipped.getValue()));
                 schedule(s, LOAD_CORE.with("depth", depth).append("load-count", loadCount));
             } else if (trustPath.getDouble("ratio") < MIN_TRUST_PATH_RATIO) {
                 logger.debug("Pubkey {}: trust path ratio {} below minimum {}; skipping core load, marking encountered", pubkeyHash, trustPath.getDouble("ratio"), MIN_TRUST_PATH_RATIO);
+                // Tested on the account's best path at this depth (frontierTrustPath). A path at a
+                // later depth can carry more ratio than this one, and the account is then
+                // considered again (see EXPAND_TRUST_PATHS).
                 set(s, "accounts_loading", agentAccount.append("status", skipped.getValue()));
                 Document d = new Document("pubkey", pubkeyHash).append("type", INTRO_TYPE_HASH);
                 if (!has(s, "lists", d)) {
@@ -1567,6 +1578,19 @@ public enum Task implements Serializable {
     private static final Logger logger = LoggerFactory.getLogger(Task.class);
 
     public abstract void run(ClientSession s, Document taskDoc) throws Exception;
+
+    /**
+     * The trust path that IDEBT's frontier selection picks for an account at a depth: of the
+     * account's paths of that depth that have not been expanded, the one with the highest ratio,
+     * and of equal ones the one with the smallest sorthash. {@link #LOAD_CORE} tests this path
+     * against {@link #MIN_TRUST_PATH_RATIO} and {@link #EXPAND_TRUST_PATHS} expands it at the next
+     * depth, so both act on the same path, whatever order the paths are stored in (issue #124).
+     */
+    private static Document frontierTrustPath(ClientSession s, String agentId, String pubkeyHash, int depth) {
+        return collection("trustPaths_loading").find(s,
+                new Document("agent", agentId).append("pubkey", pubkeyHash).append("type", "extended").append("depth", depth)
+        ).sort(orderBy(descending("ratio"), ascending("sorthash"))).first();
+    }
 
     /**
      * Which trust edges out of {@code (agentId, pubkeyHash)} the trust
