@@ -1544,11 +1544,27 @@ class TaskTest {
 
     // --------------------------------------------------------- ASSIGN_PUBKEYS
 
+    /**
+     * Seeds an account as CALCULATE_TRUST_SCORES and AGGREGATE_AGENTS leave it, with the trust
+     * path every account they score has: it was expanded along it.
+     */
+    private void seedAggregatedAccount(String agent, String pubkey) {
+        seed("accounts_loading", new Document("agent", agent).append("pubkey", pubkey)
+                .append("status", EntryStatus.aggregated.getValue()));
+        seedTrustPathTo(agent, pubkey, 0.05, "primary");
+    }
+
+    private void seedTrustPathTo(String agent, String pubkey, double ratio, String type) {
+        String id = "$ X|1 " + agent + "|" + pubkey;
+        seed("trustPaths_loading", new Document("_id", id).append("sorthash", id)
+                .append("agent", agent).append("pubkey", pubkey).append("depth", 2)
+                .append("ratio", ratio).append("type", type));
+    }
+
     @Test
     void assignPubkeysApprovesUniquelyClaimedKeys() throws Exception {
         prepareLoadingCollections();
-        seed("accounts_loading", new Document("agent", "A").append("pubkey", "P")
-                .append("status", EntryStatus.aggregated.getValue()));
+        seedAggregatedAccount("A", "P");
 
         Task.runTask(Task.ASSIGN_PUBKEYS, Task.ASSIGN_PUBKEYS.asDocument());
 
@@ -1561,10 +1577,8 @@ class TaskTest {
     void assignPubkeysContestsKeysClaimedByMoreThanOneAgent() throws Exception {
         prepareLoadingCollections();
         // The same key declared by two agents cannot be attributed to either of them.
-        seed("accounts_loading", new Document("agent", "A").append("pubkey", "P")
-                .append("status", EntryStatus.aggregated.getValue()));
-        seed("accounts_loading", new Document("agent", "B").append("pubkey", "P")
-                .append("status", EntryStatus.aggregated.getValue()));
+        seedAggregatedAccount("A", "P");
+        seedAggregatedAccount("B", "P");
 
         Task.runTask(Task.ASSIGN_PUBKEYS, Task.ASSIGN_PUBKEYS.asDocument());
 
@@ -1574,12 +1588,65 @@ class TaskTest {
     }
 
     @Test
+    void assignPubkeysApprovesAKeyWhoseOtherClaimantNoTrustPathReaches() throws Exception {
+        prepareLoadingCollections();
+        // B declares A's key too, but no trust path reaches B, e.g. because B was reached over
+        // an invalidated edge only: LOAD_CORE skipped it for having no path. As in IDEBT, where
+        // only the agents a trust path reaches count (A_k), it does not contest the key (#256).
+        seedAggregatedAccount("A", "P");
+        seed("accounts_loading", new Document("agent", "B").append("pubkey", "P")
+                .append("status", EntryStatus.skipped.getValue()).append("depth", 2));
+
+        Task.runTask(Task.ASSIGN_PUBKEYS, Task.ASSIGN_PUBKEYS.asDocument());
+
+        assertEquals(EntryStatus.approved.getValue(),
+                one("accounts_loading", new Document("agent", "A")).getString("status"));
+        assertEquals(EntryStatus.skipped.getValue(),
+                one("accounts_loading", new Document("agent", "B")).getString("status"),
+                "an account no trust path reaches keeps its status");
+    }
+
+    @Test
+    void assignPubkeysContestsAKeyAlsoClaimedByAnAccountReachedBelowTheMinimumRatio() throws Exception {
+        prepareLoadingCollections();
+        // B's path is too weak for its core to be loaded, but it is a trust path, and IDEBT
+        // counts every agent a trust path reaches with the key.
+        seedAggregatedAccount("A", "P");
+        seed("accounts_loading", new Document("agent", "B").append("pubkey", "P")
+                .append("status", EntryStatus.skipped.getValue()).append("depth", 2));
+        seedTrustPathTo("B", "P", 1e-12, "extended");
+
+        Task.runTask(Task.ASSIGN_PUBKEYS, Task.ASSIGN_PUBKEYS.asDocument());
+
+        for (Document d : all("accounts_loading")) {
+            assertEquals(EntryStatus.contested.getValue(), d.getString("status"), d.getString("agent"));
+        }
+    }
+
+    @Test
+    void assignPubkeysContestsAKeyClaimedByTwoReachedAccountsAndLeavesAThirdWithoutAPath() throws Exception {
+        prepareLoadingCollections();
+        seedAggregatedAccount("A", "P");
+        seedAggregatedAccount("B", "P");
+        seed("accounts_loading", new Document("agent", "C").append("pubkey", "P")
+                .append("status", EntryStatus.skipped.getValue()).append("depth", 2));
+
+        Task.runTask(Task.ASSIGN_PUBKEYS, Task.ASSIGN_PUBKEYS.asDocument());
+
+        assertEquals(EntryStatus.contested.getValue(), one("accounts_loading", new Document("agent", "A")).getString("status"));
+        assertEquals(EntryStatus.contested.getValue(), one("accounts_loading", new Document("agent", "B")).getString("status"));
+        assertEquals(EntryStatus.skipped.getValue(), one("accounts_loading", new Document("agent", "C")).getString("status"));
+    }
+
+    @Test
     void assignPubkeysCompletesARunThatFailedPartway() throws Exception {
         prepareLoadingCollections();
         for (String[] account : new String[][]{{"A", "P"}, {"B", "P"}, {"C", "R"}}) {
-            seed("accounts_loading", new Document("agent", account[0]).append("pubkey", account[1])
-                    .append("status", EntryStatus.aggregated.getValue()));
+            seedAggregatedAccount(account[0], account[1]);
         }
+        // D claims R without a path: the second run must not count it either.
+        seed("accounts_loading", new Document("agent", "D").append("pubkey", "R")
+                .append("status", EntryStatus.skipped.getValue()).append("depth", 2));
 
         assertRunningAgainCompletesAPartialRun(Task.ASSIGN_PUBKEYS, () -> {
             // The failed run marked one of the two accounts that claim P, and did not get to R.
@@ -1589,6 +1656,7 @@ class TaskTest {
 
         assertEquals(EntryStatus.contested.getValue(), one("accounts_loading", new Document("agent", "B")).getString("status"));
         assertEquals(EntryStatus.approved.getValue(), one("accounts_loading", new Document("agent", "C")).getString("status"));
+        assertEquals(EntryStatus.skipped.getValue(), one("accounts_loading", new Document("agent", "D")).getString("status"));
     }
 
     // ------------------------------------------------------- DETERMINE_UPDATES
