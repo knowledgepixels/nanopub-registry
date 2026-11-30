@@ -11,6 +11,8 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.nanopub.Nanopub;
@@ -1033,6 +1035,87 @@ class TaskTest {
         assertEquals(EntryStatus.encountered.getValue(),
                 one("lists", new Document("pubkey", "P").append("type", "$")).getString("status"));
         assertEquals(1, queuedTask(Task.LOAD_CORE).getInteger("load-count"));
+    }
+
+    /**
+     * An account reached over several paths of its depth is tested against the minimum ratio on
+     * the best of them, the one EXPAND_TRUST_PATHS expands at the next depth, as in IDEBT's
+     * frontier selection. It used to be tested on whichever path MongoDB returned first (issue
+     * #124). The weak path has the smaller sorthash, so that neither the order of insertion nor
+     * that of the index on the trust paths puts the strong one first.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void loadCoreTestsTheBestPathOfAnAccountAgainstTheMinimumRatio(boolean weakPathStoredFirst) throws Exception {
+        prepareLoadingCollections();
+        seed("accounts_loading", new Document("agent", "A").append("pubkey", "P")
+                .append("status", EntryStatus.seen.getValue()).append("depth", 2));
+        Document weakPath = new Document("_id", "$ X|1 A|P").append("sorthash", "a")
+                .append("agent", "A").append("pubkey", "P").append("depth", 2)
+                .append("ratio", 1e-12).append("type", "extended");
+        Document strongPath = new Document("_id", "$ Y|1 A|P").append("sorthash", "b")
+                .append("agent", "A").append("pubkey", "P").append("depth", 2)
+                .append("ratio", 0.2).append("type", "extended");
+        for (Document path : weakPathStoredFirst ? List.of(weakPath, strongPath) : List.of(strongPath, weakPath)) {
+            seed("trustPaths_loading", path);
+        }
+
+        Task.runTask(Task.LOAD_CORE, Task.LOAD_CORE.asDocument().append("depth", 2).append("load-count", 0));
+
+        assertEquals(EntryStatus.visited.getValue(),
+                one("accounts_loading", new Document("agent", "A")).getString("status"));
+    }
+
+    /**
+     * An account that LOAD_CORE skipped at one depth, for a path below the minimum ratio or for
+     * having no path there, is considered again at a later depth that gives it a path. IDEBT's
+     * frontier at a depth takes every account its paths of that depth reach that has not been
+     * expanded. A skipped account used to stay skipped for good, even when it was reached later
+     * over a path with more ratio, or over its first valid trust edge (issue #124).
+     */
+    @Test
+    void aSkippedAccountIsConsideredAgainAtALaterDepthThatGivesItAPath() throws Exception {
+        prepareLoadingCollections();
+        // A, loaded at depth 1, endorses B, C and D. At depth 1, B was skipped for a weak path, C
+        // for having no path (it was reached over an invalidated edge only), and D was expanded.
+        seed("accounts_loading", new Document("agent", "A").append("pubkey", "P")
+                .append("status", EntryStatus.visited.getValue()).append("depth", 1));
+        seedTrustPath("$ A|P", 1, 0.5, "extended");
+        seed("accounts_loading", new Document("agent", "B").append("pubkey", "Q")
+                .append("status", EntryStatus.skipped.getValue()).append("depth", 1));
+        seed("trustPaths_loading", new Document("_id", "$ X|1 B|Q").append("sorthash", "$ X|1 B|Q")
+                .append("agent", "B").append("pubkey", "Q").append("depth", 1)
+                .append("ratio", 1e-12).append("type", "extended"));
+        seed("accounts_loading", new Document("agent", "C").append("pubkey", "R")
+                .append("status", EntryStatus.skipped.getValue()).append("depth", 1));
+        seed("accounts_loading", new Document("agent", "D").append("pubkey", "S")
+                .append("status", EntryStatus.expanded.getValue()).append("depth", 1));
+        for (String to : List.of("B|Q", "C|R", "D|S")) {
+            seed("trustEdges", new Document("fromAgent", "A").append("fromPubkey", "P")
+                    .append("toAgent", to.split("\\|")[0]).append("toPubkey", to.split("\\|")[1])
+                    .append("source", "RAsourceNanopub").append("invalidated", false));
+        }
+
+        Task.runTask(Task.EXPAND_TRUST_PATHS, Task.EXPAND_TRUST_PATHS.asDocument().append("depth", 2));
+
+        for (String agent : List.of("B", "C")) {
+            Document account = one("accounts_loading", new Document("agent", agent));
+            assertEquals(EntryStatus.seen.getValue(), account.getString("status"), agent);
+            assertEquals(2, account.getInteger("depth"), agent);
+        }
+        Document expandedAccount = one("accounts_loading", new Document("agent", "D"));
+        assertEquals(EntryStatus.expanded.getValue(), expandedAccount.getString("status"),
+                "an account expanded already is not considered again");
+        assertEquals(1, expandedAccount.getInteger("depth"));
+
+        // LOAD_CORE at depth 2 then tests them on their new paths, which pass, and loads them.
+        for (int i = 0; queuedTask(Task.LOAD_CORE) != null; i++) {
+            assertTrue(i < 10, "LOAD_CORE comes to an end");
+            runQueuedSuccessor(Task.EXPAND_TRUST_PATHS, Task.LOAD_CORE);
+        }
+        assertEquals(EntryStatus.visited.getValue(), one("accounts_loading", new Document("agent", "B")).getString("status"));
+        assertEquals(EntryStatus.visited.getValue(), one("accounts_loading", new Document("agent", "C")).getString("status"));
+        assertEquals(2, queuedTask(Task.FINISH_ITERATION).getInteger("load-count"));
     }
 
     // -------------------------------------------------------- FINISH_ITERATION
