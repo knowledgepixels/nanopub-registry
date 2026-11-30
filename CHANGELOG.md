@@ -1,3 +1,14 @@
+## [1.17.2](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.17.1...nanopub-registry-1.17.2) (2026-11-30)
+
+### Bug Fixes
+
+* count only claimants with a trust path when assigning pubkeys ([#256](https://github.com/knowledgepixels/nanopub-registry/issues/256)) ([1112652](https://github.com/knowledgepixels/nanopub-registry/commit/1112652aa8bb4d5447a22edaf7f939f9fc76ab56))
+* test and reconsider accounts in LOAD_CORE as IDEBT's frontier does ([#124](https://github.com/knowledgepixels/nanopub-registry/issues/124)) ([83e4d17](https://github.com/knowledgepixels/nanopub-registry/commit/83e4d17127361c6c9c1da8194dda4596ca7aa73b))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([08dc7ed](https://github.com/knowledgepixels/nanopub-registry/commit/08dc7ed1b043fcde7ecd889037a02d417ae9aa05))
+
 ## [1.17.1](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.17.0...nanopub-registry-1.17.1) (2026-11-28)
 
 ### Dependency updates
