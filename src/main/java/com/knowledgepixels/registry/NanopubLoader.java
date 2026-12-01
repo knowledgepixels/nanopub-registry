@@ -62,24 +62,74 @@ public class NanopubLoader {
     //      3. Full load: load to all lists (initialize if needed)
 
     public static void simpleLoad(ClientSession mongoSession, String nanopubId) {
-        simpleLoad(mongoSession, nanopubId, true);
+        simpleLoad(mongoSession, retrieveNanopub(mongoSession, nanopubId));
     }
 
-    public static void simpleLoad(ClientSession mongoSession, String nanopubId, boolean persistOnRetrieve) {
-        if (persistOnRetrieve) {
-            simpleLoad(mongoSession, retrieveNanopub(mongoSession, nanopubId));
-        } else {
-            Nanopub np = retrieveLocalNanopub(mongoSession, nanopubId);
-            if (np == null) {
-                logger.debug("Nanopub {} not found locally; fetching from peers without persisting on retrieve", nanopubId);
-                np = getNanopub(nanopubId);
-            }
-            if (np != null) {
-                simpleLoad(mongoSession, np);
-            } else {
-                logger.warn("Could not retrieve nanopub {} from any peer; skipping load", nanopubId);
-            }
+    /**
+     * Loads a nanopub that a source other than a publisher points to, by its id: the legacy
+     * servers list ids of new nanopubs, which are then fetched from the peers. The local copy
+     * is used if there is one. A fetched one is not stored as such, only if
+     * {@link #loadFromPeer(ClientSession, Nanopub, String)} takes it.
+     */
+    public static void loadFromPeer(ClientSession mongoSession, String nanopubId) {
+        Nanopub np = retrieveLocalNanopub(mongoSession, nanopubId);
+        if (np == null) {
+            logger.debug("Nanopub {} not found locally; fetching from peers without persisting on retrieve", nanopubId);
+            np = getNanopub(nanopubId);
         }
+        if (np == null) {
+            logger.warn("Could not retrieve nanopub {} from any peer; skipping load", nanopubId);
+            return;
+        }
+        String pubkey = RegistryDB.getPubkey(np);
+        if (pubkey == null) {
+            logger.warn("Skipping load of nanopub {}: no valid signature found, so its public key could not be determined", np.getUri());
+            return;
+        }
+        loadFromPeer(mongoSession, np, pubkey);
+    }
+
+    /**
+     * Loads a nanopub that a peer serves in peer sync, or that the legacy servers point to,
+     * if this registry takes it (see {@link PublishPolicy#admitFromPeer}), the way
+     * {@link #simpleLoad(ClientSession, Nanopub, String)} loads it. One that its approved
+     * pubkey has no quota left for is not stored, and the pubkey's account is marked
+     * {@code capped}: loaded as far as its quota allows, with more on the peers. Should its
+     * quota grow, the trust calculation then hands it to {@code LOAD_FULL} to load the rest.
+     *
+     * @param mongoSession   the MongoDB client session
+     * @param np             the nanopub
+     * @param verifiedPubkey its public key, already verified
+     */
+    public static void loadFromPeer(ClientSession mongoSession, Nanopub np, String verifiedPubkey) {
+        String pubkeyHash = Utils.getHash(verifiedPubkey);
+        switch (PublishPolicy.admitFromPeer(mongoSession, np, pubkeyHash)) {
+            case TAKE -> simpleLoad(mongoSession, np, verifiedPubkey);
+            case OVER_QUOTA -> {
+                logger.debug("Pubkey {} has reached its quota; not taking {} from a peer", pubkeyHash, np.getUri());
+                recordQuotaReached(mongoSession, pubkeyHash);
+            }
+            case SKIP -> logger.debug("Not taking {} from a peer", np.getUri());
+        }
+    }
+
+    /**
+     * Marks the loaded accounts of a pubkey as {@code capped}, as {@code LOAD_FULL} does when it
+     * stops at the quota. The trust calculation keeps the status (and hands the account back to
+     * {@code LOAD_FULL} if its quota grows), and it is published in the trust state.
+     *
+     * <p>
+     * Written to the accounts being calculated too, if a trust calculation is under way and has
+     * staged the account as {@code loaded} already: its release replaces the accounts, which
+     * would otherwise undo the mark until the next nanopub over the quota comes in.
+     */
+    static void recordQuotaReached(ClientSession mongoSession, String pubkeyHash) {
+        Document loadedAccounts = new Document("pubkey", pubkeyHash).append("status", EntryStatus.loaded.getValue());
+        Document markCapped = new Document("$set", new Document("status", EntryStatus.capped.getValue()));
+        if (RegistryDB.collection(Collection.ACCOUNTS.toString()).updateMany(mongoSession, loadedAccounts, markCapped).getModifiedCount() > 0) {
+            logger.info("Pubkey {} has reached its quota; marking its account as capped", pubkeyHash);
+        }
+        RegistryDB.collection("accounts_loading").updateMany(mongoSession, loadedAccounts, markCapped);
     }
 
     public static void simpleLoad(ClientSession mongoSession, Nanopub np) {

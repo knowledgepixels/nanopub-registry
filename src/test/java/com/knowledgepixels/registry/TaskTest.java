@@ -2747,6 +2747,25 @@ class TaskTest {
         assertEquals(List.of(Task.CHECK_NEW.name()), queuedActions());
     }
 
+    /**
+     * Optional loading takes whole lists of pubkeys that are not approved, which quota
+     * enforcement keeps peer sync from doing (issue #221).
+     */
+    @Test
+    void runOptionalLoadLoadsNothingUnderQuotaEnforcement() throws Exception {
+        prepareLoadingCollections();
+        TestUtils.clearStaticFields(AgentFilter.class, Map.of("enforceQuota", true));
+        seed("lists", new Document("pubkey", "P").append("type", NanopubLoader.INTRO_TYPE_HASH)
+                .append("status", EntryStatus.encountered.getValue()));
+
+        Task.runTask(Task.RUN_OPTIONAL_LOAD, Task.RUN_OPTIONAL_LOAD.asDocument());
+
+        assertEquals(EntryStatus.encountered.getValue(),
+                one("lists", new Document("pubkey", "P").append("type", NanopubLoader.INTRO_TYPE_HASH)).getString("status"));
+        assertNull(one("lists", new Document("pubkey", "P").append("type", "$")));
+        assertEquals(List.of(Task.CHECK_NEW.name()), queuedActions());
+    }
+
     @Test
     void runOptionalLoadChecksForRemainingWorkWhenPrioritisingAllPubkeys() throws Exception {
         prepareLoadingCollections();
@@ -2928,6 +2947,64 @@ class TaskTest {
                 one(Collection.ACCOUNTS.toString(), new Document("agent", "B")).getString("status"));
         assertEquals(true, one(Collection.ACCOUNTS.toString(), new Document("agent", "A")).get(Task.RESUME_LOAD),
                 "the account that is served already comes next");
+    }
+
+    /**
+     * Two test suite nanopubs signed with the same key.
+     */
+    private static final List<String> SAME_KEY_ACS = List.of(
+            "RArZHDDWzq3MYkBQ5FyWrhJJnfVYuE6Y9BmipJQVLLjNY", "RAjPRftIBK8ZbR2LausQpdsMbI39_eRe07AZwfHTsm2dY");
+
+    private long listedOnTheFullList(String pubkeyHash) {
+        return collection("listEntries").countDocuments(session, new Document("pubkey", pubkeyHash).append("type", "$"));
+    }
+
+    /**
+     * Nanopubs of a pubkey that was not approved yet are stored without being listed. Once it
+     * is approved, the peers may not list them either, as they stored them the same way.
+     */
+    @Test
+    void loadFullListsTheNanopubsItHoldsForTheAccount() throws Exception {
+        prepareLoadingCollections();
+        setStatus(ServerStatus.ready);
+        String pubkeyHash = null;
+        for (String ac : SAME_KEY_ACS) {
+            pubkeyHash = Utils.getHash(RegistryDB.getPubkey(seedTestSuiteNanopub(ac)));
+        }
+        seed(Collection.ACCOUNTS.toString(), new Document("agent", "A").append("pubkey", pubkeyHash)
+                .append("status", EntryStatus.toLoad.getValue()));
+        seed("lists", new Document("pubkey", pubkeyHash).append("type", "$")
+                .append("status", EntryStatus.encountered.getValue()));
+        assertEquals(0, listedOnTheFullList(pubkeyHash));
+
+        Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+
+        assertEquals(2, listedOnTheFullList(pubkeyHash));
+        assertEquals(EntryStatus.loaded.getValue(),
+                one(Collection.ACCOUNTS.toString(), new Document("agent", "A")).getString("status"));
+    }
+
+    @Test
+    void loadFullListsTheNanopubsItHoldsAsFarAsTheQuotaAllows() throws Exception {
+        prepareLoadingCollections();
+        setStatus(ServerStatus.ready);
+        String pubkeyHash = null;
+        for (String ac : SAME_KEY_ACS) {
+            pubkeyHash = Utils.getHash(RegistryDB.getPubkey(seedTestSuiteNanopub(ac)));
+        }
+        fakeEnv.addVariable("REGISTRY_COVERAGE_AGENTS", "viaSetting " + pubkeyHash + ":1").build();
+        AgentFilter.init();
+        TestUtils.clearStaticFields(AgentFilter.class, Map.of("enforceQuota", true));
+        seed(Collection.ACCOUNTS.toString(), new Document("agent", "A").append("pubkey", pubkeyHash)
+                .append("status", EntryStatus.toLoad.getValue()));
+        seed("lists", new Document("pubkey", pubkeyHash).append("type", "$")
+                .append("status", EntryStatus.encountered.getValue()));
+
+        Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+
+        assertEquals(1, listedOnTheFullList(pubkeyHash));
+        assertEquals(EntryStatus.capped.getValue(),
+                one(Collection.ACCOUNTS.toString(), new Document("agent", "A")).getString("status"));
     }
 
     @Test

@@ -146,6 +146,14 @@ public final class AgentFilter {
     }
 
     /**
+     * Returns true if quotas are enforced (REGISTRY_ENFORCE_QUOTA=true), rather than only
+     * computed and published.
+     */
+    public static boolean isQuotaEnforced() {
+        return enforceQuota;
+    }
+
+    /**
      * Returns true if the trust network (viaSetting) is used for agent approval.
      */
     public static boolean usesViaSetting() {
