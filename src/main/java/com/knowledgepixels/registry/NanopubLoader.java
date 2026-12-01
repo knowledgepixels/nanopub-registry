@@ -1,5 +1,8 @@
 package com.knowledgepixels.registry;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.mongodb.ErrorCategory;
 import com.mongodb.MongoWriteException;
 import com.mongodb.client.ClientSession;
@@ -31,9 +34,13 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
@@ -351,6 +358,50 @@ public class NanopubLoader {
         }
         logger.warn("Exhausted all peers without successfully retrieving nanopub list for pubkey {} / type {}", pubkeyHash, typeHash);
         return Stream.empty();
+    }
+
+    /**
+     * The sizes of a pubkey's lists on a peer: for each list, by its type hash ("$" for the
+     * list of all nanopubs of the pubkey), the number of its entries. Asked of the peers in
+     * random order, from the first that answers.
+     *
+     * @param pubkeyHash the pubkey
+     * @return the sizes, or null if no peer answered
+     */
+    public static Map<String, Long> retrieveListSizesFromPeers(String pubkeyHash) {
+        List<String> peerUrls = new ArrayList<>(Utils.getPeerUrls());
+        Collections.shuffle(peerUrls);
+        for (String peerUrl : peerUrls) {
+            String requestUrl = peerUrl + "list/" + pubkeyHash + ".json";
+            try (CloseableHttpResponse resp = NanopubUtils.getHttpClient().execute(new HttpGet(requestUrl))) {
+                int httpStatus = resp.getStatusLine().getStatusCode();
+                if (httpStatus < 200 || httpStatus >= 300) {
+                    logger.debug("Peer {} returned HTTP {} for {}; trying next peer", peerUrl, httpStatus, requestUrl);
+                    EntityUtils.consumeQuietly(resp.getEntity());
+                    continue;
+                }
+                Map<String, Long> sizes = new HashMap<>();
+                try (InputStream is = resp.getEntity().getContent()) {
+                    for (JsonElement list : JsonParser.parseReader(new InputStreamReader(is, StandardCharsets.UTF_8)).getAsJsonArray()) {
+                        JsonObject l = list.getAsJsonObject();
+                        if (!l.has("type")) {
+                            continue;
+                        }
+                        JsonElement maxPosition = l.get("maxPosition");
+                        if (maxPosition != null && maxPosition.isJsonObject()) {
+                            // A long in MongoDB's extended JSON, as a strict serializer writes it.
+                            maxPosition = maxPosition.getAsJsonObject().get("$numberLong");
+                        }
+                        long size = (maxPosition == null || maxPosition.isJsonNull()) ? 0 : maxPosition.getAsLong() + 1;
+                        sizes.put(l.get("type").getAsString(), size);
+                    }
+                }
+                return sizes;
+            } catch (IOException | RuntimeException ex) {
+                logger.warn("Failed to fetch the list sizes of pubkey {} from peer {}: {}", pubkeyHash, peerUrl, ex.getMessage());
+            }
+        }
+        return null;
     }
 
     public static Nanopub retrieveNanopub(ClientSession mongoSession, String nanopubId) {

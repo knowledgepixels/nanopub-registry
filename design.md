@@ -81,6 +81,21 @@ Quotas:
   publishing is refused, but it stays a loaded, servable account and stays in the published trust state. A later cycle
   that computes a larger quota for it resumes loading: the account stays `capped`, and in the published trust state,
   marked `resumeLoad` until `LOAD_FULL` has loaded the rest (issue #242)
+- Beyond its quota, an account still gets *maintenance* nanopublications in, up to a margin of
+  `REGISTRY_QUOTA_MAINTENANCE_MARGIN` percent of its quota (default 1, rounded up, so a quota above 0 leaves room for at
+  least one and a quota of 0 for none):
+  introductions and endorsements, and the grants of a quota authority (issue #260). An agent that could no longer
+  declare a new key or endorse anyone would drop out of the trust network as it stands, and an authority that could no
+  longer grant would leave the accounts depending on it at their computed quotas. Retractions and new versions are not
+  among them: they count against the quota like any other nanopublication. The margin holds wherever the quota does:
+  for POSTs, for nanopublications from peers, and in `LOAD_FULL`
+- An account whose lists do not fit into what its quota has left is loaded list by list, so that it is short of its
+  longest lists rather than of whatever a peer happens to list last (issue #260). `LOAD_FULL` asks a peer for the sizes
+  of the account's lists (`/list/{pubkey}.json`) and loads the lists of maintenance nanopublications first, then the
+  others from the shortest to the longest, and the list of all nanopublications last, for the ones without a type. It
+  starts no further list once the quota is reached, other than one of maintenance nanopublications, and stops reading
+  the list it is in. An account that fits is loaded from the list of all its nanopublications as before, which keeps
+  the peer's order and with it the checksums for skipping ahead
 - Under enforcement, an approved account that `REGISTRY_COVERAGE_AGENTS` does not cover (no `viaSetting`, and its pubkey
   not listed) is not loaded. The trust cycle stages it as `skipped` rather than `toLoad`, and it is published as such
 - Under enforcement, the quotas hold for what comes from peers as much as for POSTs (issue #221): peer sync and the
@@ -179,7 +194,8 @@ With `REGISTRY_ENFORCE_QUOTA=false` (the default) any pubkey may publish anythin
 decided in this order (see [PublishPolicy.java](src/main/java/com/knowledgepixels/registry/PublishPolicy.java)):
 
 1. **An approved pubkey** — one with a quota, whether from the trust network or from `REGISTRY_COVERAGE_AGENTS` —
-   publishes until its quota is reached, and is refused with `403` after that.
+   publishes until its quota is reached, and is refused with `403` after that, except for introductions, endorsements
+   and an authority's grants, which have a margin beyond the quota (see [Quotas](#general-behavior)).
 2. **An agent introduction that an approved agent has already endorsed** is accepted in all situations, without
    touching any allowance. The endorsement (`npx:approvesOf`) names the one artifact code it approves of, and the
    introduction has to declare the pubkey it is signed with, so this grants exactly one specific nanopublication.

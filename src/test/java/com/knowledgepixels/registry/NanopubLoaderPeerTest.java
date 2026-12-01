@@ -20,8 +20,10 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
@@ -158,6 +160,46 @@ class NanopubLoaderPeerTest {
 
             assertEquals(0, NanopubLoader.retrieveNanopubsFromPeers(TYPE_HASH, PUBKEY_HASH).count());
             verify(client, atLeastOnce()).execute(any(HttpGet.class));
+        }
+    }
+
+    // --- list sizes (issue #260) ---------------------------------------------
+
+    @Test
+    void readsTheSizesOfAPubkeysListsFromAPeer() throws Exception {
+        setPeers(PEER_A);
+        try (MockedStatic<NanopubUtils> httpMock = mockStatic(NanopubUtils.class)) {
+            CloseableHttpClient client = mock(CloseableHttpClient.class);
+            httpMock.when(NanopubUtils::getHttpClient).thenReturn(client);
+            // As /list/{pubkey}.json serves them; a list without entries has no maxPosition.
+            CloseableHttpResponse ok = peerResponse(200, "ready", "[\n"
+                    + "{\"pubkey\": \"" + PUBKEY_HASH + "\", \"type\": \"$\", \"status\": \"loaded\", \"maxPosition\": 22},\n"
+                    + "{\"pubkey\": \"" + PUBKEY_HASH + "\", \"type\": \"" + TYPE_HASH + "\", \"maxPosition\": {\"$numberLong\": \"5\"}},\n"
+                    + "{\"pubkey\": \"" + PUBKEY_HASH + "\", \"type\": \"empty\", \"status\": \"loaded\"}\n"
+                    + "]");
+            when(client.execute(any(HttpUriRequest.class))).thenReturn(ok);
+
+            Map<String, Long> sizes = NanopubLoader.retrieveListSizesFromPeers(PUBKEY_HASH);
+
+            assertEquals(Map.of("$", 23L, TYPE_HASH, 6L, "empty", 0L), sizes);
+            ArgumentCaptor<HttpUriRequest> request = ArgumentCaptor.forClass(HttpUriRequest.class);
+            verify(client).execute(request.capture());
+            assertEquals(PEER_A + "list/" + PUBKEY_HASH + ".json", request.getValue().getURI().toString());
+        }
+    }
+
+    @Test
+    void readsTheListSizesFromTheNextPeerAfterAFailureAndGivesUpAfterTheLast() throws Exception {
+        setPeers(PEER_A, PEER_B);
+        try (MockedStatic<NanopubUtils> httpMock = mockStatic(NanopubUtils.class)) {
+            CloseableHttpClient client = mock(CloseableHttpClient.class);
+            httpMock.when(NanopubUtils::getHttpClient).thenReturn(client);
+            CloseableHttpResponse failing = peerResponse(500, "ready", "");
+            CloseableHttpResponse garbled = peerResponse(200, "ready", "not json");
+            when(client.execute(any(HttpUriRequest.class))).thenReturn(failing).thenReturn(garbled);
+
+            assertNull(NanopubLoader.retrieveListSizesFromPeers(PUBKEY_HASH));
+            verify(client, times(2)).execute(any(HttpUriRequest.class));
         }
     }
 

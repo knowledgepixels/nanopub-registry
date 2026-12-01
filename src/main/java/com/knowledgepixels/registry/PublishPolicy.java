@@ -91,9 +91,10 @@ public final class PublishPolicy {
                     np.getUri(), pubkeyHash);
             return;
         }
-        if (AgentFilter.isOverQuota(mongoSession, pubkeyHash)) {
+        if (AgentFilter.isOverQuotaFor(mongoSession, pubkeyHash, np)) {
             // A lifetime cap on this registry, not a rate limit, so 403 (try another
-            // registry) rather than 429 (come back later).
+            // registry) rather than 429 (come back later). Introductions and endorsements
+            // have a margin beyond it (issue #260).
             throw new NanopubRejectedException(NanopubRejectedException.FORBIDDEN,
                     "quota exceeded for pubkey " + pubkeyHash);
         }
@@ -139,7 +140,8 @@ public final class PublishPolicy {
      *
      * <ol>
      *   <li>An approved pubkey's nanopublication is taken until the pubkey has reached its
-     *       quota.</li>
+     *       quota, and an introduction or endorsement up to a margin beyond it (see
+     *       {@link AgentFilter#isOverQuotaFor}).</li>
      *   <li>An introduction an approved agent has endorsed is taken in all situations.</li>
      *   <li>Anything else from an unapproved pubkey is taken out of the shared allowance for
      *       unapproved publishing (see {@link UnapprovedPublishBudget}), and only if it is
@@ -168,7 +170,7 @@ public final class PublishPolicy {
         boolean held = artifactCode != null
                 && RegistryDB.has(mongoSession, Collection.NANOPUBS.toString(), artifactCode);
         if (AgentFilter.isAllowed(mongoSession, pubkeyHash)) {
-            if (!AgentFilter.isOverQuota(mongoSession, pubkeyHash)) {
+            if (!AgentFilter.isOverQuotaFor(mongoSession, pubkeyHash, np)) {
                 return PeerAdmission.TAKE;
             }
             // Held already, it is on the lists it belongs on, or was kept off them by this very

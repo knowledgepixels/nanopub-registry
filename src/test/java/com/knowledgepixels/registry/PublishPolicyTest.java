@@ -166,6 +166,32 @@ class PublishPolicyTest {
         assertTrue(e.getMessage().contains("quota exceeded"), e.getMessage());
     }
 
+    /**
+     * An agent at its quota can still declare a new key or endorse someone, within a margin
+     * of 1% of its quota, rounded up (issue #260): one nanopub for a quota of ten.
+     */
+    @Test
+    void aCappedAccountStillGetsAnIntroductionInWithinTheMargin() throws Exception {
+        Nanopub intro = nanopub(INTRO_AC);
+        String pubkeyHash = pubkeyHashOf(intro);
+        seedAccount(pubkeyHash, EntryStatus.capped.getValue(), 10);
+        seedCount(pubkeyHash, 10);
+
+        assertDoesNotThrow(() -> PublishPolicy.check(session, intro, pubkeyHash));
+    }
+
+    @Test
+    void beyondTheMarginAnIntroductionIsRefusedToo() throws Exception {
+        Nanopub intro = nanopub(INTRO_AC);
+        String pubkeyHash = pubkeyHashOf(intro);
+        seedAccount(pubkeyHash, EntryStatus.capped.getValue(), 10);
+        seedCount(pubkeyHash, 11);
+
+        NanopubRejectedException e = assertThrows(NanopubRejectedException.class,
+                () -> PublishPolicy.check(session, intro, pubkeyHash));
+        assertEquals(NanopubRejectedException.FORBIDDEN, e.getStatusCode());
+    }
+
     @Test
     void withEnforcementOffAnUnknownPubkeyIsStillAccepted() throws Exception {
         setEnforceQuota(false);
