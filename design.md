@@ -83,6 +83,14 @@ Quotas:
   marked `resumeLoad` until `LOAD_FULL` has loaded the rest (issue #242)
 - Under enforcement, an approved account that `REGISTRY_COVERAGE_AGENTS` does not cover (no `viaSetting`, and its pubkey
   not listed) is not loaded. The trust cycle stages it as `skipped` rather than `toLoad`, and it is published as such
+- Under enforcement, the quotas hold for what comes from peers as much as for POSTs (issue #221): peer sync and the
+  legacy connector take a nanopublication only if a POST of it would get in (see
+  [Who may publish](#who-may-publish)). One that its approved pubkey has no quota left for is left on the peers, and
+  the account is marked `capped`, as `LOAD_FULL` marks it. Otherwise a registry that does not enforce quotas, or a
+  peer with a larger quota for a pubkey, would pass on everything that this registry refuses
+- When `LOAD_FULL` loads an account, it also lists the nanopublications of the pubkey that the registry holds without
+  having listed them, as far as the quota allows: those of a pubkey that is not approved are stored without being
+  listed, whether POSTed or taken from a peer, and once it is approved the peers' lists need not have them either
 - Unapproved pubkeys are rationed rather than refused, so that the trust network stays enterable — see
   [Publishing responses](#publishing-responses)
 
@@ -190,6 +198,21 @@ The status of an endorsement is deliberately not consulted for rule 2. An endors
 registry does not hold yet cannot be resolved and is recorded as `discarded` — which is precisely the state of an
 endorsement published ahead of the introduction it is for, the case rule 2 exists to serve.
 
+The same rules decide what this registry takes from its peers, in peer sync and from the legacy servers (issue #221;
+see `PublishPolicy.admitFromPeer`), with two differences:
+
+- Rule 3 only takes what was created (`dct:created`) within `REGISTRY_UNAPPROVED_SYNC_MAX_AGE` seconds (default
+  86400, one day), and draws on the same allowance as POSTs. The allowance is for what newcomers publish before they
+  are approved, which is new. What a peer passes on in bulk, when it is first synced from or after a while without
+  contact, is mostly older, and would otherwise spend the allowance that newcomers publishing here need. A creation
+  time is the publisher's say, so this does not stop a flood; the allowance does.
+- A nanopublication the registry holds already is not judged again: taking it stores nothing new, so it spends
+  neither a quota nor the allowance, which would otherwise happen once for every peer that passes it on.
+
+What is not taken stays on the peers. `LOAD_FULL` loads it from there if its pubkey is approved or its quota grows.
+Optional loading, which takes whole lists of pubkeys that are not approved, does not run under enforcement: a list
+cannot be fetched by date, so there is no way to keep it to recent nanopublications short of downloading it all.
+
 A reverse proxy in front of the registry should keep to the same contract — in particular, a rate limit should answer
 `429` with `Retry-After`, not nginx's default `503`.
 
@@ -204,7 +227,7 @@ Tasks are scheduled and executed sequentially from a `tasks` collection. The mai
 4. `CALCULATE_TRUST_SCORES` → `AGGREGATE_AGENTS` → `ASSIGN_PUBKEYS` → `DETERMINE_UPDATES` → `FINALIZE_TRUST_STATE` → `RELEASE_DATA` → `PUBLISH_TRUST_STATE` — compute trust scores and quotas, swap in new data
 
 Steps 2–4 can be skipped with `REGISTRY_ENABLE_TRUST_CALCULATION=false`, which makes `SEED_TRUST_STATE` jump straight to `FINALIZE_TRUST_STATE`. Useful when only explicit `REGISTRY_COVERAGE_AGENTS` pubkeys are needed. `SEED_TRUST_STATE` then stages those pubkeys as accounts with an empty agent, the way `DETERMINE_UPDATES` stages approved accounts: one that is `loaded` or `capped` stays so, and the others are handed to `LOAD_FULL` as `toLoad`. Once loaded, they are published in the trust state (issue #241).
-5. `LOAD_FULL` → `RUN_OPTIONAL_LOAD` → `CHECK_NEW` — continuous cycle: load nanopubs for trusted accounts, then optionally load for non-approved pubkeys (one per cycle), then check peers for new nanopubs and discover new pubkeys, then loop back to `LOAD_FULL`. Optional loading can be disabled with `REGISTRY_ENABLE_OPTIONAL_LOAD=false`
+5. `LOAD_FULL` → `RUN_OPTIONAL_LOAD` → `CHECK_NEW` — continuous cycle: load nanopubs for trusted accounts, then optionally load for non-approved pubkeys (one per cycle), then check peers for new nanopubs and discover new pubkeys, then loop back to `LOAD_FULL`. Optional loading can be disabled with `REGISTRY_ENABLE_OPTIONAL_LOAD=false`, and does not run under quota enforcement (see [Who may publish](#who-may-publish))
 6. `UPDATE` (by default 10min after the previous recalculation finished, `REGISTRY_UPDATE_INTERVAL`) → `INIT_COLLECTIONS` — triggers a trust state recalculation (steps 2–4); the `LOAD_FULL` cycle (step 5) continues running during updates
 
 ### Early updates
@@ -259,14 +282,15 @@ The `CHECK_NEW` task invokes `RegistryPeerConnector.checkPeers()`, which iterate
 2. Skip peers with non-ready status (only `ready` and `updating` are accepted).
 3. If `setupId` changed since last check, delete stored peer state and treat as new.
 4. If `seqNum` is unchanged, skip (nothing new).
-5. **Incremental sync**: fetch recent nanopubs via `/nanopubs.jelly?afterSeqNum=X`. Nanopubs of uncovered types are filtered client-side.
+5. **Incremental sync**: fetch recent nanopubs via `/nanopubs.jelly?afterSeqNum=X`. Nanopubs of uncovered types are filtered client-side, and under quota enforcement so are the ones a POST would not get in (see [Who may publish](#who-may-publish)).
 6. **Discover pubkeys**: fetch `/pubkeys.json` from the peer and create `encountered` intro lists for any unknown pubkeys, so they can be loaded later via `RUN_OPTIONAL_LOAD`.
 7. Update peer state with current `setupId` and `seqNum`.
 
 **Not yet implemented optimizations:**
 - Per-pubkey/type position tracking for incremental sync (currently downloads full lists)
 - Checksum-based binary search to avoid downloading full lists when only a few nanopubs are new
-- Throttled loading for non-approved pubkeys during peer sync
+- Filtering on the peer's side: under quota enforcement the nanopubs this registry does not take are downloaded and
+  then dropped
 
 
 ## Type-Based Coverage

@@ -333,4 +333,129 @@ class PublishPolicyTest {
                 "the endorsed way in is free, so the allowance is untouched");
     }
 
+    // --- nanopubs from peers (issue #221) ------------------------------------
+
+    /**
+     * A nanopub signed with the same key as {@link #PLAIN_AC}, created on 2020-07-08.
+     */
+    private static final String DATED_AC = "RAjPRftIBK8ZbR2LausQpdsMbI39_eRe07AZwfHTsm2dY";
+
+    /**
+     * Makes every nanopub with a creation time count as recent, the 2020 fixtures included.
+     */
+    private void acceptAnyAge() {
+        fakeEnv.addVariable("REGISTRY_UNAPPROVED_SYNC_MAX_AGE", String.valueOf(100L * 365 * 24 * 3600)).build();
+    }
+
+    @Test
+    void withEnforcementOffEverythingFromAPeerIsTaken() throws Exception {
+        setEnforceQuota(false);
+        configureAllowance(0);
+        Nanopub np = nanopub(DATED_AC);
+
+        assertEquals(PublishPolicy.PeerAdmission.TAKE, PublishPolicy.admitFromPeer(session, np, pubkeyHashOf(np)));
+    }
+
+    @Test
+    void anApprovedPubkeyUnderItsQuotaHasItsNanopubTakenFromAPeer() throws Exception {
+        Nanopub np = nanopub(DATED_AC);
+        String pubkeyHash = pubkeyHashOf(np);
+        seedAccount(pubkeyHash, EntryStatus.loaded.getValue(), 100);
+        seedCount(pubkeyHash, 5);
+
+        assertEquals(PublishPolicy.PeerAdmission.TAKE, PublishPolicy.admitFromPeer(session, np, pubkeyHash));
+    }
+
+    @Test
+    void anApprovedPubkeyAtItsQuotaHasANewNanopubFromAPeerTurnedAway() throws Exception {
+        Nanopub np = nanopub(DATED_AC);
+        String pubkeyHash = pubkeyHashOf(np);
+        seedAccount(pubkeyHash, EntryStatus.loaded.getValue(), 5);
+        seedCount(pubkeyHash, 5);
+
+        assertEquals(PublishPolicy.PeerAdmission.OVER_QUOTA, PublishPolicy.admitFromPeer(session, np, pubkeyHash));
+    }
+
+    /**
+     * Another peer passing on a nanopub this registry holds already means nothing is missing,
+     * so it does not make the account any more capped than it is.
+     */
+    @Test
+    void aNanopubHeldAlreadyIsSkippedRatherThanCountedOverTheQuota() throws Exception {
+        Nanopub np = nanopub(DATED_AC);
+        String pubkeyHash = pubkeyHashOf(np);
+        seedAccount(pubkeyHash, EntryStatus.loaded.getValue(), 5);
+        seedCount(pubkeyHash, 5);
+        RegistryDB.loadNanopub(session, np);
+
+        assertEquals(PublishPolicy.PeerAdmission.SKIP, PublishPolicy.admitFromPeer(session, np, pubkeyHash));
+    }
+
+    @Test
+    void anOldNanopubOfAnUnapprovedPubkeyIsNotTakenFromAPeer() throws Exception {
+        configureAllowance(10);
+        Nanopub np = nanopub(DATED_AC);
+
+        assertEquals(PublishPolicy.PeerAdmission.SKIP, PublishPolicy.admitFromPeer(session, np, pubkeyHashOf(np)));
+        assertEquals(0, UnapprovedPublishBudget.used(session), "what is not taken spends nothing");
+    }
+
+    @Test
+    void aNanopubWithoutACreationTimeIsNotRecent() throws Exception {
+        configureAllowance(10);
+        acceptAnyAge();
+        // The one signed nanopub in the test suite without a creation time.
+        Nanopub np = nanopub("RA58YcJyv1h-UmS8jI6UfFP6_LTAh59GTgpU_4lvBv7a4");
+        assertEquals(null, np.getCreationTime(), "the fixture has no creation time");
+
+        assertEquals(PublishPolicy.PeerAdmission.SKIP, PublishPolicy.admitFromPeer(session, np, pubkeyHashOf(np)));
+    }
+
+    /**
+     * Recent nanopubs of unapproved pubkeys share the allowance with POSTs: what a peer passes
+     * on is what newcomers published there, and spends what newcomers publishing here get.
+     */
+    @Test
+    void aRecentNanopubOfAnUnapprovedPubkeyIsTakenOutOfTheAllowanceSharedWithPosts() throws Exception {
+        configureAllowance(1);
+        acceptAnyAge();
+        Nanopub np = nanopub(DATED_AC);
+        String pubkeyHash = pubkeyHashOf(np);
+
+        assertEquals(PublishPolicy.PeerAdmission.TAKE, PublishPolicy.admitFromPeer(session, np, pubkeyHash));
+        assertEquals(1, UnapprovedPublishBudget.used(session));
+
+        Nanopub intro = nanopub(INTRO_AC);
+        assertEquals(PublishPolicy.PeerAdmission.SKIP, PublishPolicy.admitFromPeer(session, intro, pubkeyHashOf(intro)),
+                "the allowance is spent");
+        NanopubRejectedException e = assertThrows(NanopubRejectedException.class,
+                () -> PublishPolicy.check(session, nanopub(PLAIN_AC), pubkeyHash));
+        assertEquals(NanopubRejectedException.TOO_MANY_REQUESTS, e.getStatusCode(), "for POSTs too");
+    }
+
+    /**
+     * Every peer passes on the same nanopubs, which would spend the allowance once per peer.
+     */
+    @Test
+    void aNanopubOfAnUnapprovedPubkeyThatIsHeldAlreadyDoesNotSpendTheAllowance() throws Exception {
+        configureAllowance(1);
+        acceptAnyAge();
+        Nanopub np = nanopub(DATED_AC);
+        RegistryDB.loadNanopub(session, np);
+
+        assertEquals(PublishPolicy.PeerAdmission.TAKE, PublishPolicy.admitFromPeer(session, np, pubkeyHashOf(np)));
+        assertEquals(0, UnapprovedPublishBudget.used(session));
+    }
+
+    @Test
+    void anEndorsedIntroductionIsTakenFromAPeerWhateverItsAgeAndTheAllowance() throws Exception {
+        configureAllowance(0);
+        Nanopub intro = nanopub(INTRO_AC);
+        seedAccount(APPROVED_ENDORSER, EntryStatus.loaded.getValue(), 1000);
+        seedEndorsement(INTRO_AC, APPROVED_ENDORSER, EntryStatus.retrieved.getValue());
+
+        assertFalse(PublishPolicy.isRecent(intro), "the fixture is older than a day");
+        assertEquals(PublishPolicy.PeerAdmission.TAKE, PublishPolicy.admitFromPeer(session, intro, pubkeyHashOf(intro)));
+    }
+
 }

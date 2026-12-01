@@ -278,7 +278,7 @@ class NanopubLoaderRetrievalTest {
     }
 
     @Test
-    void simpleLoadWithoutPersistingUsesTheLocalCopy() throws Exception {
+    void loadFromPeerUsesTheLocalCopy() throws Exception {
         Nanopub stored = introNanopub();
         setPeers(PEER_A);
         try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
@@ -288,7 +288,7 @@ class NanopubLoaderRetrievalTest {
             CloseableHttpClient client = mock(CloseableHttpClient.class);
 
             try (MockedStatic<NanopubUtils> ignored = mockHttpClient(client)) {
-                NanopubLoader.simpleLoad(s, stored.getUri().stringValue(), false);
+                NanopubLoader.loadFromPeer(s, stored.getUri().stringValue());
             }
 
             verify(client, never()).execute(any(HttpUriRequest.class));
@@ -298,7 +298,7 @@ class NanopubLoaderRetrievalTest {
     }
 
     @Test
-    void simpleLoadWithoutPersistingStillFetchesFromAPeer() throws Exception {
+    void loadFromPeerFetchesFromAPeerWithoutStoringItAsSuch() throws Exception {
         Nanopub expected = introNanopub();
         setPeers(PEER_A);
         try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
@@ -310,7 +310,7 @@ class NanopubLoaderRetrievalTest {
             when(client.execute(any(HttpUriRequest.class))).thenReturn(ok);
 
             try (MockedStatic<NanopubUtils> ignored = mockHttpClient(client)) {
-                NanopubLoader.simpleLoad(s, expected.getUri().stringValue(), false);
+                NanopubLoader.loadFromPeer(s, expected.getUri().stringValue());
             }
 
             verify(client).execute(any(HttpUriRequest.class));
@@ -322,7 +322,7 @@ class NanopubLoaderRetrievalTest {
     }
 
     @Test
-    void simpleLoadWithoutPersistingSkipsWhatItCannotFind() throws Exception {
+    void loadFromPeerSkipsWhatItCannotFind() throws Exception {
         Nanopub expected = introNanopub();
         setPeers();
         try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
@@ -331,7 +331,7 @@ class NanopubLoaderRetrievalTest {
 
             // Not local and no peer has it: skipped without retrying, unlike the persisting
             // variant, which would keep trying and then throw.
-            NanopubLoader.simpleLoad(s, expected.getUri().stringValue(), false);
+            NanopubLoader.loadFromPeer(s, expected.getUri().stringValue());
 
             dbMock.verify(() -> RegistryDB.loadNanopubVerified(any(), any(), any(), any()), never());
         }
@@ -348,7 +348,7 @@ class NanopubLoaderRetrievalTest {
             dbMock.when(() -> RegistryDB.get(eq(s), eq(Collection.NANOPUBS.toString()), any(Document.class)))
                     .thenReturn(empty);
 
-            assertThrows(IllegalArgumentException.class, () -> NanopubLoader.simpleLoad(s, fileUri, false));
+            assertThrows(IllegalArgumentException.class, () -> NanopubLoader.loadFromPeer(s, fileUri));
         }
     }
 
@@ -364,7 +364,7 @@ class NanopubLoaderRetrievalTest {
             CloseableHttpClient client = mock(CloseableHttpClient.class);
 
             try (MockedStatic<NanopubUtils> ignored = mockHttpClient(client)) {
-                NanopubLoader.simpleLoad(s, expected.getUri().stringValue(), false);
+                NanopubLoader.loadFromPeer(s, expected.getUri().stringValue());
             }
 
             verify(client, never()).execute(any(HttpUriRequest.class));
@@ -385,7 +385,7 @@ class NanopubLoaderRetrievalTest {
             when(client.execute(any(HttpUriRequest.class))).thenReturn(informational);
 
             try (MockedStatic<NanopubUtils> ignored = mockHttpClient(client)) {
-                NanopubLoader.simpleLoad(s, expected.getUri().stringValue(), false);
+                NanopubLoader.loadFromPeer(s, expected.getUri().stringValue());
             }
 
             dbMock.verify(() -> RegistryDB.loadNanopubVerified(any(), any(), any(), any()), never());

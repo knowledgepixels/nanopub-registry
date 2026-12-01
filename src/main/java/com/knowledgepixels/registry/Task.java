@@ -1382,6 +1382,7 @@ public enum Task implements Serializable {
                             }
                             logger.debug("Pubkey {}: finished load for typeHash={}", ph, typeHash);
                         }
+                        listStoredNanopubs(s, ph, totalLoaded);
 
                         double timeSeconds = (System.nanoTime() - startTime) * 1e-9;
                         logger.info("Pubkey {}: loaded {} nanopubs in {}s ({} np/s)",
@@ -1429,6 +1430,17 @@ public enum Task implements Serializable {
 
         public void run(ClientSession s, Document taskDoc) {
             if ("false".equals(Utils.getEnv("REGISTRY_ENABLE_OPTIONAL_LOAD", null))) {
+                schedule(s, CHECK_NEW.withDelay(500));
+                return;
+            }
+            if (AgentFilter.isQuotaEnforced()) {
+                // Optional loading takes whole lists of pubkeys that are not approved, which
+                // under quota enforcement is what peer sync is kept from taking: only recent
+                // nanopubs of such pubkeys, out of the shared allowance (issue #221). A list in
+                // list order cannot be fetched by date, so there is no cheaper way to keep to
+                // that than not loading it. What peer sync takes is put on the lists of its
+                // pubkey when the pubkey is approved (see LOAD_FULL).
+                logger.debug("Quota enforcement is on; optional loading is off");
                 schedule(s, CHECK_NEW.withDelay(500));
                 return;
             }
@@ -1571,7 +1583,8 @@ public enum Task implements Serializable {
             // Keep legacy connection during transition period:
             logger.debug("Checking legacy connector for new nanopubs");
             LegacyConnector.checkForNewNanopubs(s);
-            // TODO Somehow throttle the loading of such potentially non-approved nanopubs
+            // Under quota enforcement, both take only what this registry would take in a POST
+            // (see PublishPolicy.admitFromPeer, issue #221).
 
             // If any of what just arrived (here or through the POST endpoint) can change the
             // trust state, run the next update early rather than waiting out the full interval.
@@ -2218,6 +2231,44 @@ public enum Task implements Serializable {
         if (resumed) {
             collection(Collection.ACCOUNTS.toString()).updateOne(mongoSession,
                     new Document("_id", account.get("_id")), new Document("$unset", new Document(RESUME_LOAD, "")));
+        }
+    }
+
+    /**
+     * Puts the nanopubs of a pubkey that this registry holds but has not listed onto the
+     * pubkey's lists, as far as its quota allows. Called by {@link #LOAD_FULL} after it has
+     * loaded the pubkey's lists from the peers.
+     *
+     * <p>
+     * A nanopub of a pubkey that is not approved yet is stored without being listed, whether
+     * it was POSTed here or taken from a peer. Once the pubkey is approved, the peers' lists of
+     * it do not necessarily have it either: the peers stored it the same way. Optional loading
+     * used to list such nanopubs, when it got to their pubkey before the pubkey was approved,
+     * and does not run at all under quota enforcement (issue #221).
+     *
+     * @param mongoSession the MongoDB client session
+     * @param pubkeyHash   the pubkey
+     * @param listed       counts the nanopubs listed here
+     */
+    private static void listStoredNanopubs(ClientSession mongoSession, String pubkeyHash, AtomicLong listed) {
+        try (MongoCursor<Document> stored = collection(Collection.NANOPUBS.toString())
+                .find(mongoSession, new Document("pubkey", pubkeyHash))
+                .projection(new Document("_id", 1).append("fullId", 1)).cursor()) {
+            while (stored.hasNext()) {
+                Document d = stored.next();
+                if (has(mongoSession, "listEntries", new Document("pubkey", pubkeyHash).append("type", "$").append("np", d.getString("_id")))) {
+                    continue;
+                }
+                if (AgentFilter.isOverQuota(mongoSession, pubkeyHash)) {
+                    logger.info("Pubkey {} reached its quota while listing the nanopubs held for it", pubkeyHash);
+                    return;
+                }
+                Nanopub np = NanopubLoader.retrieveLocalNanopub(mongoSession, d.getString("fullId"));
+                if (np != null && CoverageFilter.isCovered(mongoSession, np)) {
+                    loadNanopub(mongoSession, np, pubkeyHash, "$");
+                    listed.incrementAndGet();
+                }
+            }
         }
     }
 

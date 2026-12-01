@@ -10,6 +10,8 @@ import org.nanopub.extra.setting.IntroNanopub;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Calendar;
+
 import static com.knowledgepixels.registry.RegistryDB.collection;
 
 /**
@@ -95,6 +97,122 @@ public final class PublishPolicy {
             throw new NanopubRejectedException(NanopubRejectedException.FORBIDDEN,
                     "quota exceeded for pubkey " + pubkeyHash);
         }
+    }
+
+    /**
+     * What becomes of a nanopublication this registry gets from a peer rather than through a
+     * POST (see {@link #admitFromPeer}).
+     */
+    public enum PeerAdmission {
+        /**
+         * Taken, as it would be without quota enforcement.
+         */
+        TAKE,
+        /**
+         * Not taken. It stays on the peers, and is loaded from there if its pubkey is approved
+         * (or gets the quota for it) later.
+         */
+        SKIP,
+        /**
+         * Not taken because its pubkey, an approved one, has reached its quota. Its account is
+         * then loaded as far as its quota allows, which is what {@code capped} says.
+         */
+        OVER_QUOTA
+    }
+
+    /**
+     * How old a nanopublication of an unapproved pubkey may be, by its {@code dct:created},
+     * for this registry to take it from a peer, in seconds.
+     */
+    static long unapprovedFromPeerMaxAgeSeconds() {
+        return Long.parseLong(Utils.getEnv("REGISTRY_UNAPPROVED_SYNC_MAX_AGE", "86400"));
+    }
+
+    /**
+     * Decides whether a nanopublication that a peer serves, in peer sync or from the legacy
+     * servers, is taken here (issue #221).
+     *
+     * <p>
+     * Without quota enforcement everything is taken. With it, the nanopublication is judged
+     * as a POST would be, so that a registry that does not enforce quotas cannot pass on what
+     * this one would refuse:
+     *
+     * <ol>
+     *   <li>An approved pubkey's nanopublication is taken until the pubkey has reached its
+     *       quota.</li>
+     *   <li>An introduction an approved agent has endorsed is taken in all situations.</li>
+     *   <li>Anything else from an unapproved pubkey is taken out of the shared allowance for
+     *       unapproved publishing (see {@link UnapprovedPublishBudget}), and only if it is
+     *       recent: created within {@code REGISTRY_UNAPPROVED_SYNC_MAX_AGE} seconds (default one
+     *       day). The allowance is there for what newcomers publish before anyone has approved
+     *       them, which is new. What a peer passes on in bulk, when it is first synced from, or
+     *       after a while without contact, is mostly older, and would spend the allowance that
+     *       newcomers publishing here need.</li>
+     * </ol>
+     *
+     * <p>
+     * A nanopublication this registry holds already is not judged again: taking it stores
+     * nothing new, so it spends neither a quota nor the allowance, which every peer passing on
+     * the same nanopublication would otherwise do again.
+     *
+     * @param mongoSession the MongoDB client session
+     * @param np           the nanopublication a peer serves
+     * @param pubkeyHash   the hash of the pubkey it is signed with, already verified
+     * @return what becomes of it
+     */
+    public static PeerAdmission admitFromPeer(ClientSession mongoSession, Nanopub np, String pubkeyHash) {
+        if (!AgentFilter.isQuotaEnforced()) {
+            return PeerAdmission.TAKE;
+        }
+        String artifactCode = TrustyUriUtils.getArtifactCode(np.getUri().stringValue());
+        boolean held = artifactCode != null
+                && RegistryDB.has(mongoSession, Collection.NANOPUBS.toString(), artifactCode);
+        if (AgentFilter.isAllowed(mongoSession, pubkeyHash)) {
+            if (!AgentFilter.isOverQuota(mongoSession, pubkeyHash)) {
+                return PeerAdmission.TAKE;
+            }
+            // Held already, it is on the lists it belongs on, or was kept off them by this very
+            // check before: either way nothing is missing because of it.
+            return held ? PeerAdmission.SKIP : PeerAdmission.OVER_QUOTA;
+        }
+        if (held) {
+            return PeerAdmission.TAKE;
+        }
+        if (isEndorsedIntro(mongoSession, np, pubkeyHash)) {
+            logger.info("Taking introduction {} of unapproved pubkey {} from a peer: an approved agent has endorsed it",
+                    np.getUri(), pubkeyHash);
+            return PeerAdmission.TAKE;
+        }
+        if (!isRecent(np)) {
+            logger.debug("Not taking {} of unapproved pubkey {} from a peer: not created within the last {}s",
+                    np.getUri(), pubkeyHash, unapprovedFromPeerMaxAgeSeconds());
+            return PeerAdmission.SKIP;
+        }
+        if (!UnapprovedPublishBudget.tryConsume(mongoSession).granted()) {
+            logger.debug("Not taking {} of unapproved pubkey {} from a peer: the shared allowance is spent",
+                    np.getUri(), pubkeyHash);
+            return PeerAdmission.SKIP;
+        }
+        logger.info("Taking {} of unapproved pubkey {} from a peer out of the shared allowance", np.getUri(), pubkeyHash);
+        return PeerAdmission.TAKE;
+    }
+
+    /**
+     * Whether a nanopublication was created within {@link #unapprovedFromPeerMaxAgeSeconds}.
+     * One without a creation time, or with one that cannot be read, is not recent. One from
+     * the future is, as far as this goes; loading refuses it if it is more than a minute ahead.
+     */
+    static boolean isRecent(Nanopub np) {
+        Calendar created;
+        try {
+            created = np.getCreationTime();
+        } catch (Exception ex) {
+            return false;
+        }
+        if (created == null) {
+            return false;
+        }
+        return created.getTimeInMillis() >= System.currentTimeMillis() - unapprovedFromPeerMaxAgeSeconds() * 1000;
     }
 
     /**

@@ -79,10 +79,10 @@ class LegacyConnectorTest {
             ClientSession session = mock(ClientSession.class);
             LegacyConnector.checkForNewNanopubs(session);
 
-            loaderMock.verify(() -> NanopubLoader.simpleLoad(session, "http://example.org/np1", false));
-            loaderMock.verify(() -> NanopubLoader.simpleLoad(session, "http://example.org/np2", false));
+            loaderMock.verify(() -> NanopubLoader.loadFromPeer(session, "http://example.org/np1"));
+            loaderMock.verify(() -> NanopubLoader.loadFromPeer(session, "http://example.org/np2"));
             // The prev link is followed exactly once, so the previous page is loaded too.
-            loaderMock.verify(() -> NanopubLoader.simpleLoad(session, "http://example.org/np3", false));
+            loaderMock.verify(() -> NanopubLoader.loadFromPeer(session, "http://example.org/np3"));
         }
     }
 
@@ -119,8 +119,8 @@ class LegacyConnectorTest {
             LegacyConnector.checkForNewNanopubs(session);
 
             // The cache exists to avoid 1000+ redundant DB round-trips on every poll.
-            loaderMock.verify(() -> NanopubLoader.simpleLoad(session, "http://example.org/np1", false), never());
-            loaderMock.verify(() -> NanopubLoader.simpleLoad(session, "http://example.org/np2", false));
+            loaderMock.verify(() -> NanopubLoader.loadFromPeer(session, "http://example.org/np1"), never());
+            loaderMock.verify(() -> NanopubLoader.loadFromPeer(session, "http://example.org/np2"));
         }
     }
 
@@ -137,7 +137,7 @@ class LegacyConnectorTest {
             // Legacy servers go down regularly; that must not abort the update cycle.
             LegacyConnector.checkForNewNanopubs(session);
 
-            loaderMock.verify(() -> NanopubLoader.simpleLoad(any(), anyString(), anyBoolean()), never());
+            loaderMock.verify(() -> NanopubLoader.loadFromPeer(any(ClientSession.class), anyString()), never());
         }
     }
 
