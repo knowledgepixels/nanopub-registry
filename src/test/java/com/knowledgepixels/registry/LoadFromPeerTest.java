@@ -123,6 +123,25 @@ class LoadFromPeerTest {
     }
 
     /**
+     * Introductions and endorsements have a margin beyond the quota (issue #260).
+     */
+    @Test
+    void anIntroductionOverTheQuotaIsTakenWithinTheMargin() throws Exception {
+        Nanopub intro = new NanopubImpl(NanopubTestSuite.getLatest()
+                .getByArtifactCode("RATq2i1SMq-Ci6-1MAFALTELRRSL7xAsI4iQOC3cgMldE").getFirst().toFile());
+        String pubkey = RegistryDB.getPubkey(intro);
+        String pubkeyHash = Utils.getHash(pubkey);
+        // Ten nanopubs held under a quota of ten, which leaves a margin of one.
+        RegistryDB.insert(session, Collection.ACCOUNTS.toString(), account(pubkeyHash, EntryStatus.capped).append("quota", 10));
+        RegistryDB.insert(session, "lists", new Document("pubkey", pubkeyHash)
+                .append("type", "$").append("maxPosition", 9L).append("status", EntryStatus.loaded.getValue()));
+
+        NanopubLoader.loadFromPeer(session, intro, pubkey);
+
+        assertTrue(held("RATq2i1SMq-Ci6-1MAFALTELRRSL7xAsI4iQOC3cgMldE"));
+    }
+
+    /**
      * An account that is approved and not loaded yet is LOAD_FULL's, which caps it itself if
      * it gets to the quota.
      */

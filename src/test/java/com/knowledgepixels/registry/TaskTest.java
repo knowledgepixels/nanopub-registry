@@ -3007,6 +3007,85 @@ class TaskTest {
                 one(Collection.ACCOUNTS.toString(), new Document("agent", "A")).getString("status"));
     }
 
+    // ---------------------------------------------- order of loading (issue #260)
+
+    @Test
+    void anAccountThatFitsIntoItsQuotaIsLoadedFromTheListOfAllItsNanopubs() {
+        assertEquals(List.of("$"), Task.orderLists(List.of("$"), Map.of("$", 5L, "a", 3L, "b", 2L), 5, t -> false),
+                "which keeps the peer's order, and with it the checksums for skipping ahead");
+    }
+
+    @Test
+    void anAccountThatDoesNotFitIsLoadedFromItsShortestListsOn() {
+        Map<String, Long> sizes = Map.of("$", 10L, "big", 8L, "small", 1L, "mid", 4L,
+                NanopubLoader.INTRO_TYPE_HASH, 3L, "alsoSmall", 1L);
+
+        assertEquals(List.of(NanopubLoader.INTRO_TYPE_HASH, "alsoSmall", "small", "mid", "big", "$"),
+                Task.orderLists(List.of("$"), sizes, 5, t -> t.equals(NanopubLoader.INTRO_TYPE_HASH)),
+                "maintenance lists first, then the shortest on, equal ones by type hash, and the"
+                        + " list of all nanopubs last, for the ones without a type");
+    }
+
+    @Test
+    void theCoveredTypesOfARestrictedRegistryAreLoadedFromTheShortestOn() {
+        assertEquals(List.of("y", "x", "z"),
+                Task.orderLists(List.of("x", "y", "z"), Map.of("y", 1L, "x", 5L, "other", 0L), 100, t -> false),
+                "a type the peer has no list of counts as the longest, and uncovered types are not loaded");
+    }
+
+    /**
+     * Three nanopubs of one pubkey, whose quota takes two: the peer lists them as two short
+     * lists of one each and a long one, and in its list of all nanopubs the one of the long
+     * list comes first.
+     */
+    @Test
+    void loadFullFillsAnAccountThatDoesNotFitFromItsShortestListsOn() throws Exception {
+        prepareLoadingCollections();
+        setStatus(ServerStatus.ready);
+        List<Nanopub> nps = new ArrayList<>();
+        for (String ac : List.of("RArZHDDWzq3MYkBQ5FyWrhJJnfVYuE6Y9BmipJQVLLjNY",
+                "RAjPRftIBK8ZbR2LausQpdsMbI39_eRe07AZwfHTsm2dY", "RAl53C75tDbAoDF0RZzKu1DUVtJbWnV2w9UdHXw-oBmOw")) {
+            nps.add(new NanopubImpl(NanopubTestSuite.getLatest().getByArtifactCode(ac).getFirst().toFile()));
+        }
+        String pubkeyHash = Utils.getHash(RegistryDB.getPubkey(nps.getFirst()));
+        fakeEnv.addVariable("REGISTRY_COVERAGE_AGENTS", "viaSetting " + pubkeyHash + ":2").build();
+        AgentFilter.init();
+        TestUtils.clearStaticFields(AgentFilter.class, Map.of("enforceQuota", true));
+        seed(Collection.ACCOUNTS.toString(), new Document("agent", "A").append("pubkey", pubkeyHash)
+                .append("status", EntryStatus.toLoad.getValue()));
+        seed("lists", new Document("pubkey", pubkeyHash).append("type", "$")
+                .append("status", EntryStatus.encountered.getValue()));
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            loader.when(() -> NanopubLoader.retrieveListSizesFromPeers(pubkeyHash))
+                    .thenReturn(Map.of("$", 3L, "typeA", 1L, "typeB", 1L, "typeC", 5L));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeers(Mockito.eq("typeA"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> java.util.stream.Stream.of(new org.nanopub.jelly.MaybeNanopub(nps.get(0))));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeers(Mockito.eq("typeB"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> java.util.stream.Stream.of(new org.nanopub.jelly.MaybeNanopub(nps.get(1))));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeers(Mockito.eq("typeC"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> java.util.stream.Stream.of(new org.nanopub.jelly.MaybeNanopub(nps.get(2))));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeers(Mockito.eq("$"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> java.util.stream.Stream.of(new org.nanopub.jelly.MaybeNanopub(nps.get(2)),
+                            new org.nanopub.jelly.MaybeNanopub(nps.get(1)), new org.nanopub.jelly.MaybeNanopub(nps.get(0))));
+
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+
+            loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeers(Mockito.eq("typeC"), any(), any()), Mockito.never());
+            loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeers(Mockito.eq("$"), any(), any()), Mockito.never());
+        }
+
+        List<String> listed = new ArrayList<>();
+        for (Document e : collection("listEntries").find(session, new Document("pubkey", pubkeyHash).append("type", "$"))) {
+            listed.add(e.getString("np"));
+        }
+        assertEquals(List.of(TrustyUriUtils.getArtifactCode(nps.get(0).getUri().stringValue()),
+                TrustyUriUtils.getArtifactCode(nps.get(1).getUri().stringValue())).stream().sorted().toList(),
+                listed.stream().sorted().toList(), "the nanopubs of the two short lists");
+        assertEquals(EntryStatus.capped.getValue(),
+                one(Collection.ACCOUNTS.toString(), new Document("agent", "A")).getString("status"));
+    }
+
     @Test
     void loadFullLeavesACappedAccountWithoutTheMarkAlone() throws Exception {
         prepareLoadingCollections();

@@ -2,6 +2,9 @@ package com.knowledgepixels.registry;
 
 import com.mongodb.client.ClientSession;
 import org.bson.Document;
+import org.eclipse.rdf4j.model.IRI;
+import org.nanopub.Nanopub;
+import org.nanopub.NanopubUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -268,6 +271,103 @@ public final class AgentFilter {
             logger.trace("Pubkey {}: under quota ({} / {})", pubkeyHash, currentCount, quota);
         }
         return over;
+    }
+
+    /**
+     * The types of the nanopubs that maintain an agent's standing rather than add content:
+     * introductions and endorsements. An account that has reached its quota still gets these
+     * in, up to {@link #maintenanceMargin}: an agent that cannot declare a new key or endorse
+     * anyone any more would drop out of the trust network as it is now, not just stop
+     * publishing (issue #260). The grants of a quota authority count as well (see
+     * {@link #isMaintenance}).
+     */
+    private static final Set<String> MAINTENANCE_TYPES = Set.of(NanopubLoader.INTRO_TYPE, NanopubLoader.ENDORSE_TYPE);
+
+    /**
+     * The room an account has beyond its quota for maintenance nanopubs (see
+     * {@link #isMaintenance}): REGISTRY_QUOTA_MAINTENANCE_MARGIN percent of the quota, 1 by
+     * default. The need for these nanopubs does not grow with the quota, so the margin is kept
+     * small; it is rounded up, so that a small quota set by the operator or granted still
+     * leaves room for one. A quota of 0, which shuts an account off, leaves no margin.
+     *
+     * @param quota the account's quota
+     * @return how many maintenance nanopubs it may hold beyond it
+     */
+    static long maintenanceMargin(int quota) {
+        long percent = Long.parseLong(Utils.getEnv("REGISTRY_QUOTA_MAINTENANCE_MARGIN", "1"));
+        return Math.max(0, Math.ceilDiv((long) quota * percent, 100));
+    }
+
+    /**
+     * Whether a nanopub maintains its agent's standing rather than adding content: an
+     * introduction, an endorsement, or a quota grant by a pubkey whose grants this registry
+     * applies. An authority that could not issue grants any more would leave the accounts that
+     * depend on them at their computed quotas.
+     *
+     * <p>
+     * Retractions and new versions are not among them. They count against the quota like any
+     * other nanopub.
+     *
+     * @param np         the nanopub
+     * @param pubkeyHash the hash of the pubkey it is signed with
+     * @return true if it is a maintenance nanopub
+     */
+    public static boolean isMaintenance(Nanopub np, String pubkeyHash) {
+        for (IRI type : NanopubUtils.getTypes(np)) {
+            String t = type.stringValue();
+            if (MAINTENANCE_TYPES.contains(t)) {
+                return true;
+            }
+            if (QuotaGrant.QUOTA_GRANT.stringValue().equals(t) && quotaAuthorities.contains(pubkeyHash)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether a pubkey's list of the given type holds maintenance nanopubs (see
+     * {@link #isMaintenance}): the list of its introductions, of its endorsements, or, for a
+     * quota authority, of its grants.
+     *
+     * @param typeHash   the type hash of the list
+     * @param pubkeyHash the pubkey of the list
+     * @return true if it is a list of maintenance nanopubs
+     */
+    public static boolean isMaintenanceList(String typeHash, String pubkeyHash) {
+        return NanopubLoader.INTRO_TYPE_HASH.equals(typeHash) || NanopubLoader.ENDORSE_TYPE_HASH.equals(typeHash)
+                || (QuotaGrant.QUOTA_GRANT_TYPE_HASH.equals(typeHash) && quotaAuthorities.contains(pubkeyHash));
+    }
+
+    /**
+     * Returns true if the given pubkey has no room left for the given nanopub: it is not
+     * allowed at all, or it has reached its quota and the nanopub is not a maintenance one
+     * that fits in the margin beyond it (see {@link #isMaintenance}). Always returns false if
+     * quota enforcement is disabled.
+     *
+     * @param session    the MongoDB client session
+     * @param pubkeyHash the pubkey hash
+     * @param np         the nanopub to take
+     * @return true if it does not fit
+     */
+    public static boolean isOverQuotaFor(ClientSession session, String pubkeyHash, Nanopub np) {
+        if (!enforceQuota) {
+            return false;
+        }
+        int quota = getQuota(session, pubkeyHash);
+        if (quota < 0) {
+            return true;
+        }
+        long count = getPublishedCount(session, pubkeyHash);
+        if (count < quota) {
+            return false;
+        }
+        if (isMaintenance(np, pubkeyHash) && count < quota + maintenanceMargin(quota)) {
+            logger.debug("Pubkey {}: over quota ({} / {}), taking maintenance nanopub {} out of the margin",
+                    pubkeyHash, count, quota, np.getUri());
+            return false;
+        }
+        return true;
     }
 
     /**
