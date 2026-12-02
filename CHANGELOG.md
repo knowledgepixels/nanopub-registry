@@ -1,3 +1,18 @@
+## [1.18.0](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.17.2...nanopub-registry-1.18.0) (2026-12-02)
+
+### Features
+
+* apply quotas to nanopubs from peers ([#221](https://github.com/knowledgepixels/nanopub-registry/issues/221)) ([e048457](https://github.com/knowledgepixels/nanopub-registry/commit/e048457bde9c88995c98d62a3cbd2ad710bbe47d))
+* margin for maintenance nanopubs and shortest-lists-first loading of capped accounts ([#260](https://github.com/knowledgepixels/nanopub-registry/issues/260)) ([7d8de9f](https://github.com/knowledgepixels/nanopub-registry/commit/7d8de9f91838a383079a2c855b62befcc1e0ad26))
+
+### Dependency updates
+
+* **core-deps:** update dependency org.nanopub:nanopub to v1.102.1 ([#258](https://github.com/knowledgepixels/nanopub-registry/issues/258)) ([eb8ae56](https://github.com/knowledgepixels/nanopub-registry/commit/eb8ae5655b94bdfd1233bff71b248a5fa6dc20b3))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([959361f](https://github.com/knowledgepixels/nanopub-registry/commit/959361fd0916daf8b67add1a58d1783fc3ba10d5))
+
 ## [1.17.2](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.17.1...nanopub-registry-1.17.2) (2026-11-30)
 
 ### Bug Fixes
