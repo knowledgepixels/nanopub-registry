@@ -1,3 +1,18 @@
+## [1.18.1](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.18.0...nanopub-registry-1.18.1) (2026-12-04)
+
+### Bug Fixes
+
+* load each list from every peer whose copy differs in LOAD_FULL ([#266](https://github.com/knowledgepixels/nanopub-registry/issues/266)) ([2d474dc](https://github.com/knowledgepixels/nanopub-registry/commit/2d474dc8c721435a15fb868eeb38b25a431e7e68))
+* read endorsements from the registry's own list in LOAD_CORE ([#265](https://github.com/knowledgepixels/nanopub-registry/issues/265)) ([659c2d3](https://github.com/knowledgepixels/nanopub-registry/commit/659c2d37f46fd9f4558c8d5eaeadc72ad62885e7))
+
+### Build and continuous integration
+
+* **deps:** update actions/setup-node action to v7.2.0 ([#262](https://github.com/knowledgepixels/nanopub-registry/issues/262)) ([2a8d51c](https://github.com/knowledgepixels/nanopub-registry/commit/2a8d51c097edf2e21b17205994a3305a946fae38))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([fb8db94](https://github.com/knowledgepixels/nanopub-registry/commit/fb8db944bf8180e36897186e31d9011fb039d7cf))
+
 ## [1.18.0](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.17.2...nanopub-registry-1.18.0) (2026-12-02)
 
 ### Features
