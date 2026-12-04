@@ -371,10 +371,9 @@ the whole set.
 The builder places nanopubs on lists as `RegistryDB.loadNanopubOrReject` does: on the pubkey's `$` list and on one list
 per covered type, with the XOR checksum chain (`NanopubUtils.updateXorChecksum`) and counters in input order. An
 invalidating nanopub (retraction, new version) joins every list the invalidated nanopub is on, whichever of the two
-arrives first, and the invalidated nanopub is flagged; invalidations across pubkeys are ignored, as in MongoDB. (MongoDB
-has one latent divergence: when the invalidated nanopub arrives *after* its invalidator, `loadNanopubOrReject` re-adds
-the invalidator by its own types rather than by the invalidated nanopub's lists. The builder implements the documented
-rule in both orders.)
+arrives first, and so do the nanopubs invalidating it in turn, down a chain of versions; the invalidated nanopub is
+flagged. Invalidations across pubkeys are ignored, as in MongoDB. `StoreParityTest` checks this against MongoDB, also
+for a chain of versions arriving newest first.
 
 ### Trust state
 

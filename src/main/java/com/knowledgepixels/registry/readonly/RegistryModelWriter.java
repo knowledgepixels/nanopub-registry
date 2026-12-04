@@ -26,9 +26,11 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -48,8 +50,8 @@ import static com.knowledgepixels.registry.store.RegistryMeta.*;
  * <p>Nanopubs are placed on lists the way {@code RegistryDB.loadNanopubOrReject} places them
  * in MongoDB: on the pubkey's all-types list ({@code $}) and on one list per covered type,
  * with the load counter assigned in input order. An invalidating nanopub (retraction, new
- * version) joins every list the invalidated nanopub is on, in either arrival order, and the
- * invalidated nanopub is flagged.
+ * version) joins every list the invalidated nanopub is on, in either arrival order and down
+ * a chain of versions, and the invalidated nanopub is flagged.
  *
  * <p>Everything about an entry is written when it is appended, so memory holds only one small
  * record per nanopub plus the running state of each list.
@@ -108,6 +110,8 @@ public class RegistryModelWriter {
     private final Set<Long> extraMemberships = new HashSet<>();
     private final Map<Integer, List<ListState>> extraListsByNp = new HashMap<>();
     private final Map<String, List<Integer>> pendingInvalidations = new HashMap<>();
+    // per nanopub, the ones of the same pubkey that invalidate it, in arrival order
+    private final Map<Integer, List<Integer>> invalidatorsByNp = new HashMap<>();
 
     private long counter = 0;
     private int rejected = 0;
@@ -230,6 +234,7 @@ public class RegistryModelWriter {
                 NpRecord y = records.get(yIdx);
                 if (y.pubkeyIdx == pIdx) {
                     invalidated.add(y.idx);
+                    invalidatorsByNp.computeIfAbsent(y.idx, k -> new ArrayList<>()).add(rec.idx);
                     for (ListState l : listsOf(y)) {
                         appendIfAbsent(l, rec);
                     }
@@ -250,6 +255,7 @@ public class RegistryModelWriter {
                 NpRecord inv = records.get(i);
                 if (inv.pubkeyIdx == pIdx) {
                     invalidated.add(rec.idx);
+                    invalidatorsByNp.computeIfAbsent(rec.idx, k -> new ArrayList<>()).add(inv.idx);
                     for (ListState l : listsOf(rec)) {
                         appendIfAbsent(l, inv);
                     }
@@ -501,19 +507,28 @@ public class RegistryModelWriter {
     }
 
     /**
-     * Appends a nanopub to a list it joins as an invalidator. Its own lists are left to
-     * {@link #add}, which appends to them exactly once, so they are skipped here whether
-     * that step has run yet (the nanopub is the one being processed) or already has.
+     * Appends a nanopub to a list it joins as an invalidator, and after it the nanopubs that
+     * invalidate it in turn, down the chain of versions, in the order
+     * {@code RegistryDB.addInvalidatorToList} adds them. Its own lists are left to
+     * {@link #add}, which appends to them exactly once, so they are skipped here whether that
+     * step has run yet (the nanopub is the one being processed) or already has. A nanopub
+     * that is on the list already is not followed further, as the ones invalidating it
+     * joined the list along with it.
      */
     private void appendIfAbsent(ListState l, NpRecord r) {
-        if (isOwnList(r, l)) {
-            return;
+        Deque<NpRecord> toAdd = new ArrayDeque<>();
+        toAdd.add(r);
+        while (!toAdd.isEmpty()) {
+            NpRecord next = toAdd.remove();
+            if (isOwnList(next, l) || !extraMemberships.add(membershipKey(l, next))) {
+                continue;
+            }
+            extraListsByNp.computeIfAbsent(next.idx, k -> new ArrayList<>()).add(l);
+            appendEntry(l, next);
+            for (int i : invalidatorsByNp.getOrDefault(next.idx, List.of())) {
+                toAdd.add(records.get(i));
+            }
         }
-        if (!extraMemberships.add(membershipKey(l, r))) {
-            return;
-        }
-        extraListsByNp.computeIfAbsent(r.idx, k -> new ArrayList<>()).add(l);
-        appendEntry(l, r);
     }
 
     private void appendEntry(ListState l, NpRecord r) {

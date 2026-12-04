@@ -146,6 +146,36 @@ class StoreParityTest {
         assertSame(r -> r.unhash(pk));
     }
 
+    /**
+     * Three versions of a nanopub arriving newest first. The type of the first version applies
+     * to the versions that replace it, down the chain: when v2 joins the list of v1's type, v3,
+     * which invalidates v2, joins it too, as {@code RegistryDB.addInvalidatorToList} does.
+     */
+    @Test
+    void versionChainsArrivingNewestFirstAgree() throws Exception {
+        Nanopub v1 = simple(KEY2, "v1", TYPE_A);
+        Nanopub v2 = superseding(KEY2, v1, TYPE_B);
+        Nanopub v3 = superseding(KEY2, v2, TYPE_B);
+        String pk2 = Utils.getHash(RegistryDB.getPubkey(v1));
+        List<Nanopub> newestFirst = List.of(v3, v2, v1);
+        try (ClientSession s = RegistryDB.getClient().startSession()) {
+            for (Nanopub np : newestFirst) {
+                assertTrue(RegistryDB.loadNanopub(s, np, pk2, "$"));
+            }
+        }
+        sparql.close();
+        sparql = new SparqlRegistryStore(repository(build(options(2), newestFirst)), 0);
+
+        String typeA = Utils.getHash(TYPE_A.stringValue());
+        try (RegistryReader r = mongoStore.reader()) {
+            assertEquals(List.of(ac(v1), ac(v2), ac(v3)), drainDocs(r.listEntries(pk2, typeA)).stream().map(e -> e.getString("np")).toList(),
+                    "MongoDB puts the whole chain on the list of the first version's type");
+        }
+        for (String type : List.of("$", typeA, Utils.getHash(TYPE_B.stringValue()))) {
+            assertSame(r -> drainDocs(r.listEntries(pk2, type)).stream().map(Document::toJson).toList());
+        }
+    }
+
     @Test
     void pagesAgree() {
         for (String path : List.of("/list/" + pk + "/$.json", "/list/" + pk + "/" + Utils.getHash(TYPE_A.stringValue()) + ".json",
