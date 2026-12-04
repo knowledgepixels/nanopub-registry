@@ -448,6 +448,8 @@ Field type legend: primary# / unique* / combined-unique** / indexed^ (all with p
 
 During trust state computation, intermediate `_loading` collections (`endorsements_loading`, `accounts_loading`, `agents_loading`, `trustPaths_loading`) are used and then renamed to replace the live collections in `RELEASE_DATA`. They are always built from scratch: `INIT_COLLECTIONS` drops whatever is still there before it starts inserting, so a cycle left half-built by a shutdown is discarded rather than added to.
 
+`LOAD_CORE` fills `endorsements_loading` from this registry's own endorsement list of each account it reaches, after loading what a peer adds to that list (fetched with checksum-based skip-ahead, as is the account's intro list). The peer, picked at random, may be behind, so the endorsements are not taken from its stream: a peer that lacks some of them would remove them from that cycle (issue #265). The list only holds nanopubs this registry has verified and stored, and only grows, so a peer can delay a new endorsement but not remove one.
+
 See also [RegistryDB.java](src/main/java/com/knowledgepixels/registry/RegistryDB.java).
 
 
