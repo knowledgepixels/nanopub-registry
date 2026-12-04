@@ -80,7 +80,7 @@ class MongoRegistryStoreTest {
             assertEquals(1L, doc.getLong("counter"));
             assertEquals(pk, doc.getString("pubkey"));
             assertEquals(2L, r.maxCounter());
-            assertEquals(2L, r.nanopubCountExact());
+            assertEquals(2L, r.nanopubCount());
 
             List<String> desc = new ArrayList<>();
             try (CloseableIterator<String> it = r.nanopubIdsByCounterDesc()) {

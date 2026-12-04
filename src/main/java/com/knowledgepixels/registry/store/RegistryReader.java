@@ -59,14 +59,10 @@ public interface RegistryReader extends AutoCloseable {
     Long maxCounter();
 
     /**
-     * The number of stored nanopubs; an estimate is acceptable (used for headers and metrics).
+     * The number of stored nanopubs; an estimate is acceptable. It is read on every request
+     * and status poll, where an exact count would scan the whole store (issue #211).
      */
     long nanopubCount();
-
-    /**
-     * The exact number of stored nanopubs (used for the registry info JSON).
-     */
-    long nanopubCountExact();
 
     /**
      * All artifact codes, latest first.

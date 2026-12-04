@@ -1,7 +1,7 @@
 package com.knowledgepixels.registry.store;
 
+import com.knowledgepixels.registry.AgentFilter;
 import com.knowledgepixels.registry.Collection;
-import com.knowledgepixels.registry.EntryStatus;
 import com.knowledgepixels.registry.RegistryDB;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoCursor;
@@ -33,9 +33,6 @@ import static com.mongodb.client.model.Projections.include;
  * accessors with the reader's session, which is also what the page tests stub.
  */
 public class MongoRegistryReader implements RegistryReader {
-
-    private static final List<String> QUOTA_BEARING_STATUSES = List.of(
-            EntryStatus.loaded.getValue(), EntryStatus.toLoad.getValue(), EntryStatus.capped.getValue());
 
     private final ClientSession session;
     private final boolean ownsSession;
@@ -98,11 +95,6 @@ public class MongoRegistryReader implements RegistryReader {
     @Override
     public long nanopubCount() {
         return collection(Collection.NANOPUBS.toString()).estimatedDocumentCount();
-    }
-
-    @Override
-    public long nanopubCountExact() {
-        return collection(Collection.NANOPUBS.toString()).countDocuments(session);
     }
 
     @Override
@@ -227,7 +219,7 @@ public class MongoRegistryReader implements RegistryReader {
     public Document quotaBearingAccount(String pubkeyHash) {
         return collection(Collection.ACCOUNTS.toString()).find(session,
                 new Document("pubkey", pubkeyHash)
-                        .append("status", new Document("$in", QUOTA_BEARING_STATUSES))).first();
+                        .append("status", new Document("$in", AgentFilter.QUOTA_BEARING_STATUSES))).first();
     }
 
     @Override

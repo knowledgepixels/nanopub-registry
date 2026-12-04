@@ -124,7 +124,7 @@ class StoreParityTest {
             });
         }
         assertSame(RegistryReader::maxCounter);
-        assertSame(RegistryReader::nanopubCountExact);
+        assertSame(RegistryReader::nanopubCount);
         assertSame(r -> drain(r.nanopubIdsByCounterDesc()));
         assertSame(r -> drain(r.nanopubIdsByIdAsc("")));
         assertSame(r -> drain(r.nanopubIdsByIdAsc(ac(a))));

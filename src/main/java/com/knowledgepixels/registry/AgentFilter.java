@@ -179,8 +179,11 @@ public final class AgentFilter {
      * more: leaving it out would make {@link #getQuota} answer -1 for it, which reads as
      * "no such agent" rather than "this agent is full", and would tell a publisher their
      * pubkey is not authorized when in fact it is approved and has spent its quota.
+     * <p>
+     * Read through {@link RegistryReader#quotaBearingAccount}, whose implementations use this
+     * list.
      */
-    private static final List<String> QUOTA_BEARING_STATUSES = List.of(
+    public static final List<String> QUOTA_BEARING_STATUSES = List.of(
             EntryStatus.loaded.getValue(), EntryStatus.toLoad.getValue(), EntryStatus.capped.getValue());
 
     /**

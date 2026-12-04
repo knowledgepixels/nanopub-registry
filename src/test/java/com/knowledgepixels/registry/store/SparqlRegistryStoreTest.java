@@ -115,7 +115,6 @@ class SparqlRegistryStoreTest {
 
             assertEquals(5L, r.maxCounter());
             assertEquals(5L, r.nanopubCount());
-            assertEquals(5L, r.nanopubCountExact());
             assertEquals(0L, r.accountCount());
             assertEquals(0L, r.agentCount());
         }

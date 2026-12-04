@@ -1,6 +1,6 @@
 package com.knowledgepixels.registry.store;
 
-import com.knowledgepixels.registry.EntryStatus;
+import com.knowledgepixels.registry.AgentFilter;
 import com.knowledgepixels.registry.Utils;
 import org.bson.Document;
 import org.eclipse.rdf4j.model.IRI;
@@ -41,9 +41,6 @@ public class SparqlRegistryReader implements RegistryReader {
     private static final List<String> ENTRY_FIELDS = List.of("pubkey", "type", "position", "np", "checksum", "invalidated");
     private static final List<String> ACCOUNT_FIELDS = List.of("agent", "pubkey", "status", "depth", "name", "nameCreatedAt", "introNanopub", "ratio", "pathCount", "quota");
     private static final List<String> AGENT_FIELDS = List.of("agent", "status", "accountCount", "avgPathCount", "totalRatio", "name");
-
-    private static final List<String> QUOTA_BEARING_STATUSES = List.of(
-            EntryStatus.loaded.getValue(), EntryStatus.toLoad.getValue(), EntryStatus.capped.getValue());
 
     private final SparqlRegistryStore store;
     private final RepositoryConnection conn;
@@ -120,11 +117,6 @@ public class SparqlRegistryReader implements RegistryReader {
     @Override
     public long nanopubCount() {
         return longProp(registry(), "nanopubCount");
-    }
-
-    @Override
-    public long nanopubCountExact() {
-        return nanopubCount();
     }
 
     private long counterBatchCount() {
@@ -332,7 +324,7 @@ public class SparqlRegistryReader implements RegistryReader {
     @Override
     public Document quotaBearingAccount(String pubkeyHash) {
         for (Document d : groupedDocuments("<" + pubkeyNode(pubkeyHash) + "> npa:hasAccount ?s", ACCOUNT_FIELDS)) {
-            if (QUOTA_BEARING_STATUSES.contains(d.getString("status"))) {
+            if (AgentFilter.QUOTA_BEARING_STATUSES.contains(d.getString("status"))) {
                 return d;
             }
         }
