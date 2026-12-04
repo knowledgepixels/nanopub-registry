@@ -408,6 +408,33 @@ class RegistryPeerConnectorTest {
             assertEquals(EntryStatus.encountered.getValue(), introList("discoveredPubkey").getString("status"));
         }
 
+        /**
+         * Under quota enforcement, peer sync takes only what a POST would get in (issue #221):
+         * an introduction from 2025 that nobody has endorsed, of a pubkey that is not
+         * approved, is neither recent nor endorsed.
+         */
+        @Test
+        void syncWithPeer_takesUnderQuotaEnforcementOnlyWhatAPostWouldGetIn(@TempDir Path dir) throws Exception {
+            String peerUrl = peerServing(dir, "discoveredPubkey");
+            updatePeerState(session, peerUrl, 123L, 500L);
+            Nanopub published = testSuiteNanopub();
+
+            CloseableHttpClient client = mock(CloseableHttpClient.class);
+            CloseableHttpResponse served = bodyResponse(200, jellyStreamOf(published));
+            when(client.execute(any(HttpUriRequest.class))).thenReturn(served);
+
+            TestUtils.clearStaticFields(AgentFilter.class, java.util.Map.of("enforceQuota", true));
+            try (MockedStatic<NanopubUtils> ignored = mockHttp(client)) {
+                syncWithPeer(session, peerUrl, 123L, 600L);
+            } finally {
+                TestUtils.clearStaticFields(AgentFilter.class, java.util.Map.of("enforceQuota", false));
+            }
+
+            // Without enforcement, the same nanopub is stored (see the test above).
+            assertEquals(0, collection(Collection.NANOPUBS.toString()).countDocuments(session),
+                    "the nanopub stays on the peer");
+        }
+
         @Test
         void syncWithPeer_keepsItsPositionWhenTheFetchFails(@TempDir Path dir) throws Exception {
             String peerUrl = peerServing(dir);

@@ -24,7 +24,8 @@ public interface RegistryReader extends AutoCloseable {
 
     /**
      * All {@code serverInfo} entries, keyed by name (status, setupId, testInstance,
-     * trustStateCounter, lastTrustStateUpdate, trustStateHash, coverageTypes, coverageAgents).
+     * trustStateCounter, lastTrustStateUpdate, trustStateHash, trustNetworkHash if the registry
+     * has trust paths, coverageTypes, coverageAgents).
      */
     Map<String, Object> serverInfo();
 
@@ -162,13 +163,14 @@ public interface RegistryReader extends AutoCloseable {
 
     /**
      * The retained trust state snapshots without their account and edge arrays
-     * ({@code _id} = hash, {@code trustStateCounter}, {@code createdAt}), newest first.
+     * ({@code _id} = hash, {@code trustStateCounter}, {@code createdAt}, optionally
+     * {@code trustNetworkHash}), newest first.
      */
     List<Document> trustStateSnapshots();
 
     /**
      * One full snapshot ({@code _id}, {@code trustStateCounter}, {@code createdAt},
-     * {@code accounts}, optionally {@code edges}), or null.
+     * {@code accounts}, optionally {@code trustNetworkHash} and {@code edges}), or null.
      */
     Document trustStateSnapshot(String hash);
 

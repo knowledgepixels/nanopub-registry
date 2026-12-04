@@ -1,7 +1,9 @@
 package com.knowledgepixels.registry;
 
 import com.knowledgepixels.registry.store.MongoRegistryReader;
+import com.knowledgepixels.registry.utils.FakeEnv;
 import com.knowledgepixels.registry.utils.PageMocks;
+import com.knowledgepixels.registry.utils.TestUtils;
 import io.vertx.core.http.HttpMethod;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
@@ -12,7 +14,10 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 /**
@@ -103,6 +108,7 @@ class PageOutputTest {
             verify(ctx.response).putHeader("Nanopub-Registry-Setup-Id", "1");
             verify(ctx.response).putHeader("Nanopub-Registry-Trust-State-Counter", "0");
             verify(ctx.response).putHeader("Nanopub-Registry-Trust-State-Hash", "abcdef1234567890");
+            verify(ctx.response).putHeader("Nanopub-Registry-Trust-Network-Hash", "fedcba0987654321");
             verify(ctx.response).putHeader("Nanopub-Registry-Load-Counter", "0");
             verify(ctx.response).putHeader("Nanopub-Registry-Nanopub-Count", "0");
             verify(ctx.response).putHeader("Nanopub-Registry-Test-Instance", "false");
@@ -113,15 +119,25 @@ class PageOutputTest {
         }
     }
 
+    /**
+     * The headers advertise the coverage this registry runs with. They used to repeat a copy
+     * stored in the database at first launch, which kept naming explicit pubkeys long after
+     * they had been taken out of the configuration; such a copy is ignored now.
+     */
     @Test
     void configuredCoverageIsAdvertisedInTheHeaders() {
+        FakeEnv fakeEnv = TestUtils.setupFakeEnv();
+        fakeEnv.addVariable("REGISTRY_COVERAGE_TYPES", "http://example.org/TypeA")
+                .addVariable("REGISTRY_COVERAGE_AGENTS", "abc123:5000").build();
+        CoverageFilter.init();
+        AgentFilter.init();
         try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
             PageMocks.Db db = PageMocks.mockDb(dbMock, List.of(
                     new Document("_id", "status").append("value", "ready"),
                     new Document("_id", "setupId").append("value", 1L),
                     new Document("_id", "testInstance").append("value", true),
-                    new Document("_id", "coverageTypes").append("value", "http://example.org/TypeA"),
-                    new Document("_id", "coverageAgents").append("value", "abc123:5000")));
+                    new Document("_id", "coverageTypes").append("value", "http://example.org/StoredLongAgo"),
+                    new Document("_id", "coverageAgents").append("value", "viaSetting def456:100000")));
             PageMocks.MockContext ctx = PageMocks.context("/anything");
 
             page(db, ctx);
@@ -129,6 +145,10 @@ class PageOutputTest {
             verify(ctx.response).putHeader("Nanopub-Registry-Coverage-Types", "http://example.org/TypeA");
             verify(ctx.response).putHeader("Nanopub-Registry-Coverage-Agents", "abc123:5000");
             verify(ctx.response).putHeader("Nanopub-Registry-Test-Instance", "true");
+        } finally {
+            fakeEnv.reset();
+            CoverageFilter.init();
+            AgentFilter.init();
         }
     }
 
@@ -143,6 +163,9 @@ class PageOutputTest {
 
             verify(ctx.response).putHeader("Nanopub-Registry-Status", "null");
             verify(ctx.response).putHeader("Nanopub-Registry-Test-Instance", "false");
+            // Without a network hash the header is left out, not sent as "null": its absence is
+            // what tells a reader to fall back to the trust state hash, as for an older registry.
+            verify(ctx.response, never()).putHeader(eq("Nanopub-Registry-Trust-Network-Hash"), anyString());
         }
     }
 

@@ -8,6 +8,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.Serializable;
+import java.util.List;
 import java.util.Map;
 
 @SuppressWarnings("unused")
@@ -22,9 +23,11 @@ public class RegistryInfo implements Serializable {
     private Long trustStateCounter;
     private String lastTrustStateUpdate;
     private String trustStateHash;
+    private String trustNetworkHash;
     private String status;
     private String coverageTypes;
     private String coverageAgents;
+    private List<String> quotaAuthorities;
     private String currentSetting;
     private String originalSetting;
     private Long agentCount;
@@ -58,6 +61,7 @@ public class RegistryInfo implements Serializable {
         ri.trustStateCounter = (Long) si.get("trustStateCounter");
         ri.lastTrustStateUpdate = (String) si.get("lastTrustStateUpdate");
         ri.trustStateHash = (String) si.get("trustStateHash");
+        ri.trustNetworkHash = (String) si.get("trustNetworkHash");
         ri.loadCounter = reader.maxCounter();
         if (ri.loadCounter == null) {
             logger.debug("No max 'counter' value found in {} (collection may be empty)", Collection.NANOPUBS);
@@ -68,9 +72,15 @@ public class RegistryInfo implements Serializable {
             logger.warn("Server status is missing from {} ('status' key not set)", Collection.SERVER_INFO);
         }
 
-        ri.coverageTypes = si.get("coverageTypes") != null ? (String) si.get("coverageTypes") : "all";
-        ri.coverageAgents = si.get("coverageAgents") != null ? (String) si.get("coverageAgents") : "viaSetting";
+        // The configuration in effect, like the quota authorities below. These two used to be
+        // read from a copy that LOAD_CONFIG stored at first launch, which went stale as soon
+        // as the configuration changed.
+        ri.coverageTypes = CoverageFilter.getConfiguredTypes();
+        ri.coverageAgents = AgentFilter.getConfiguredAgents();
         logger.debug("Coverage settings resolved: coverageTypes={}, coverageAgents={}", ri.coverageTypes, ri.coverageAgents);
+        // Whose grants this registry applies decides the quotas it publishes, so what is
+        // shown here has to be what is in effect.
+        ri.quotaAuthorities = AgentFilter.getQuotaAuthorities().stream().sorted().toList();
 
         ri.currentSetting = (String) reader.settingValue("current");
         ri.originalSetting = (String) reader.settingValue("original");
@@ -87,7 +97,10 @@ public class RegistryInfo implements Serializable {
         }
 
         ri.accountCount = reader.accountCount();
-        ri.nanopubCount = reader.nanopubCountExact();
+        // Not an exact count: that scans the whole nanopubs collection, and this runs on every
+        // status poll, which at a few requests per second saturated Mongo (issue #211). This is
+        // the same figure the Nanopub-Registry-Nanopub-Count header and the metrics report.
+        ri.nanopubCount = reader.nanopubCount();
         logger.debug("Counts: accountCount={}, nanopubCount={}", ri.accountCount, ri.nanopubCount);
 
         ri.isTestInstance = si.get("testInstance") != null && (Boolean) si.get("testInstance");

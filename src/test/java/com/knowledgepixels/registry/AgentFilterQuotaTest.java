@@ -6,6 +6,11 @@ import com.knowledgepixels.registry.utils.TestUtils;
 import com.mongodb.client.FindIterable;
 import com.mongodb.client.MongoCollection;
 import org.bson.Document;
+import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.nanopub.Nanopub;
+import org.nanopub.NanopubCreator;
+import org.nanopub.vocabulary.NPX;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -290,6 +295,168 @@ class AgentFilterQuotaTest {
             // A quota of 0 is still "allowed" (>= 0) but leaves no room to publish.
             assertTrue(AgentFilter.isAllowed(db.session, PUBKEY));
             assertTrue(AgentFilter.isOverQuota(db.session, PUBKEY));
+        }
+    }
+
+    // --- the margin for maintenance nanopubs (issue #260) ---------------------
+
+    private static int count = 0;
+
+    private static IRI iri(String value) {
+        return SimpleValueFactory.getInstance().createIRI(value);
+    }
+
+    /**
+     * An unsigned nanopub with one assertion statement and, if given, a declared type.
+     * {@link AgentFilter#isMaintenance} looks at the types only.
+     */
+    private static Nanopub nanopub(IRI predicate, IRI declaredType) throws Exception {
+        NanopubCreator creator = new NanopubCreator("http://example.org/np" + (count++) + "/");
+        creator.addAssertionStatement(iri("http://example.org/agent"), predicate, iri("https://w3id.org/np/RAsomething"));
+        if (declaredType != null) {
+            creator.addPubinfoStatement(NPX.HAS_NANOPUB_TYPE, declaredType);
+        }
+        creator.addProvenanceStatement(iri("http://www.w3.org/ns/prov#wasAttributedTo"), iri("http://example.org/agent"));
+        creator.addPubinfoStatement(iri("http://purl.org/dc/terms/creator"), iri("http://example.org/agent"));
+        return creator.finalizeNanopub();
+    }
+
+    private static Nanopub endorsement() throws Exception {
+        return nanopub(iri(NanopubLoader.ENDORSE_TYPE), null);
+    }
+
+    private static Nanopub plain() throws Exception {
+        return nanopub(iri("http://example.org/says"), null);
+    }
+
+    /** Stubs an approved account of PUBKEY with the given quota, holding the given number of nanopubs. */
+    private static void stubAccountHolding(PageMocks.Db db, int quota, long held) {
+        stubAccount(db, new Document("pubkey", PUBKEY).append("status", "capped").append("quota", quota));
+        stubDollarList(db, held == 0 ? null : new Document("maxPosition", held - 1));
+    }
+
+    @Test
+    void introductionsAndEndorsementsAreMaintenanceNanopubs() throws Exception {
+        assertTrue(AgentFilter.isMaintenance(endorsement(), PUBKEY));
+        assertTrue(AgentFilter.isMaintenance(nanopub(iri("http://example.org/says"), iri(NanopubLoader.INTRO_TYPE)), PUBKEY));
+        assertFalse(AgentFilter.isMaintenance(plain(), PUBKEY));
+    }
+
+    @Test
+    void aRetractionIsNotAMaintenanceNanopub() throws Exception {
+        assertFalse(AgentFilter.isMaintenance(nanopub(NPX.RETRACTS, null), PUBKEY),
+                "retractions and new versions count against the quota like any other nanopub");
+    }
+
+    @Test
+    void aQuotaGrantIsAMaintenanceNanopubOnlyFromAQuotaAuthority() throws Exception {
+        Nanopub grant = nanopub(QuotaGrant.HAS_QUOTA, QuotaGrant.QUOTA_GRANT);
+        assertFalse(AgentFilter.isMaintenance(grant, PUBKEY));
+
+        String authority = "a".repeat(64);
+        fakeEnv.addVariable("REGISTRY_QUOTA_AUTHORITIES", authority).build();
+        AgentFilter.init();
+        assertTrue(AgentFilter.isMaintenance(grant, authority));
+        assertTrue(AgentFilter.isMaintenanceList(QuotaGrant.QUOTA_GRANT_TYPE_HASH, authority));
+        assertFalse(AgentFilter.isMaintenanceList(QuotaGrant.QUOTA_GRANT_TYPE_HASH, PUBKEY));
+    }
+
+    @Test
+    void theListsOfIntroductionsAndEndorsementsAreMaintenanceLists() {
+        assertTrue(AgentFilter.isMaintenanceList(NanopubLoader.INTRO_TYPE_HASH, PUBKEY));
+        assertTrue(AgentFilter.isMaintenanceList(NanopubLoader.ENDORSE_TYPE_HASH, PUBKEY));
+        assertFalse(AgentFilter.isMaintenanceList("$", PUBKEY));
+    }
+
+    @Test
+    void aMaintenanceNanopubGetsInBeyondTheQuotaWithinTheMargin() throws Exception {
+        setEnforceQuota(true);
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            PageMocks.Db db = PageMocks.mockDb(dbMock);
+            stubAccountHolding(db, 1000, 1009);
+
+            assertTrue(AgentFilter.isOverQuotaFor(db.session, PUBKEY, plain()));
+            assertFalse(AgentFilter.isOverQuotaFor(db.session, PUBKEY, endorsement()),
+                    "the margin is 1% of the quota by default");
+        }
+    }
+
+    @Test
+    void nothingGetsInBeyondTheMargin() throws Exception {
+        setEnforceQuota(true);
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            PageMocks.Db db = PageMocks.mockDb(dbMock);
+            stubAccountHolding(db, 1000, 1010);
+
+            assertTrue(AgentFilter.isOverQuotaFor(db.session, PUBKEY, endorsement()));
+        }
+    }
+
+    @Test
+    void theMarginIsRoundedUp() {
+        assertEquals(10, AgentFilter.maintenanceMargin(1000));
+        assertEquals(11, AgentFilter.maintenanceMargin(1001));
+        assertEquals(1, AgentFilter.maintenanceMargin(10), "a small quota still leaves room for one");
+        assertEquals(0, AgentFilter.maintenanceMargin(0));
+    }
+
+    @Test
+    void aSmallQuotaStillLeavesRoomForOneMaintenanceNanopub() throws Exception {
+        setEnforceQuota(true);
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            PageMocks.Db db = PageMocks.mockDb(dbMock);
+            stubAccountHolding(db, 10, 10);
+
+            assertFalse(AgentFilter.isOverQuotaFor(db.session, PUBKEY, endorsement()));
+        }
+    }
+
+    @Test
+    void theMarginIsASetting() throws Exception {
+        fakeEnv.addVariable("REGISTRY_QUOTA_MAINTENANCE_MARGIN", "5").build();
+        setEnforceQuota(true);
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            PageMocks.Db db = PageMocks.mockDb(dbMock);
+            stubAccountHolding(db, 100, 104);
+            assertFalse(AgentFilter.isOverQuotaFor(db.session, PUBKEY, endorsement()));
+
+            stubAccountHolding(db, 100, 105);
+            assertTrue(AgentFilter.isOverQuotaFor(db.session, PUBKEY, endorsement()));
+        }
+    }
+
+    @Test
+    void aMarginOfZeroTakesNothingBeyondTheQuota() throws Exception {
+        fakeEnv.addVariable("REGISTRY_QUOTA_MAINTENANCE_MARGIN", "0").build();
+        setEnforceQuota(true);
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            PageMocks.Db db = PageMocks.mockDb(dbMock);
+            stubAccountHolding(db, 100, 100);
+
+            assertTrue(AgentFilter.isOverQuotaFor(db.session, PUBKEY, endorsement()));
+        }
+    }
+
+    @Test
+    void aQuotaOfZeroLeavesNoMargin() throws Exception {
+        setEnforceQuota(true);
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            PageMocks.Db db = PageMocks.mockDb(dbMock);
+            stubAccountHolding(db, 0, 0);
+
+            assertTrue(AgentFilter.isOverQuotaFor(db.session, PUBKEY, endorsement()),
+                    "a quota of 0 shuts an account off");
+        }
+    }
+
+    @Test
+    void underItsQuotaAPubkeyTakesAnything() throws Exception {
+        setEnforceQuota(true);
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            PageMocks.Db db = PageMocks.mockDb(dbMock);
+            stubAccountHolding(db, 100, 99);
+
+            assertFalse(AgentFilter.isOverQuotaFor(db.session, PUBKEY, plain()));
         }
     }
 

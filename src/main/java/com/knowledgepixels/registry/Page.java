@@ -45,12 +45,20 @@ public abstract class Page {
         context.response().putHeader("Nanopub-Registry-Trust-State-Counter", serverInfo.get("trustStateCounter") + "");
         context.response().putHeader("Nanopub-Registry-Last-Trust-State-Update", serverInfo.get("lastTrustStateUpdate") + "");
         context.response().putHeader("Nanopub-Registry-Trust-State-Hash", serverInfo.get("trustStateHash") + "");
+        // Sent only if there is one: a registry on an older version does not send this header
+        // either, and whoever compares registries falls back to the trust state hash by its
+        // absence (issue #223).
+        Object trustNetworkHash = serverInfo.get("trustNetworkHash");
+        if (trustNetworkHash != null) {
+            context.response().putHeader("Nanopub-Registry-Trust-Network-Hash", trustNetworkHash.toString());
+        }
         Long maxCounter = reader.maxCounter();
         context.response().putHeader("Nanopub-Registry-Load-Counter", maxCounter + "");
         context.response().putHeader("Nanopub-Registry-Nanopub-Count", reader.nanopubCount() + "");
         context.response().putHeader("Nanopub-Registry-Test-Instance", String.valueOf(serverInfo.get("testInstance") != null && (Boolean) serverInfo.get("testInstance")));
-        context.response().putHeader("Nanopub-Registry-Coverage-Types", serverInfo.get("coverageTypes") != null ? serverInfo.get("coverageTypes").toString() : "all");
-        context.response().putHeader("Nanopub-Registry-Coverage-Agents", serverInfo.get("coverageAgents") != null ? serverInfo.get("coverageAgents").toString() : "viaSetting");
+        // The configuration in effect, not a copy stored at first launch, which goes stale.
+        context.response().putHeader("Nanopub-Registry-Coverage-Types", CoverageFilter.getConfiguredTypes());
+        context.response().putHeader("Nanopub-Registry-Coverage-Agents", AgentFilter.getConfiguredAgents());
         context.response().putHeader("Nanopub-Registry-Read-Only", String.valueOf(ReadOnlyMode.isEnabled()));
 
         String r = context.request().path().substring(1);

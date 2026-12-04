@@ -4,17 +4,21 @@ import java.io.Serializable;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.apache.commons.lang.Validate;
 import org.bson.Document;
+import org.bson.conversions.Bson;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Statement;
 import org.nanopub.Nanopub;
@@ -72,9 +76,12 @@ import com.mongodb.client.ClientSession;
 import com.mongodb.client.FindIterable;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoCursor;
+import static com.mongodb.client.model.Filters.and;
 import static com.mongodb.client.model.Filters.eq;
 import static com.mongodb.client.model.Filters.in;
+import static com.mongodb.client.model.Filters.or;
 import com.mongodb.client.model.ReplaceOptions;
+import com.mongodb.client.model.UpdateOptions;
 import static com.mongodb.client.model.Sorts.ascending;
 import static com.mongodb.client.model.Sorts.descending;
 import static com.mongodb.client.model.Sorts.orderBy;
@@ -117,22 +124,10 @@ public enum Task implements Serializable {
                 throw new IllegalTaskStatusException("Illegal status for this task: " + status);
             }
 
-            String coverageTypes = System.getenv("REGISTRY_COVERAGE_TYPES");
-            if (coverageTypes != null) {
-                logger.info("Setting coverageTypes from REGISTRY_COVERAGE_TYPES: {}", coverageTypes);
-                setValue(s, Collection.SERVER_INFO.toString(), "coverageTypes", coverageTypes);
-            } else {
-                logger.debug("REGISTRY_COVERAGE_TYPES not set; leaving coverageTypes unset");
-            }
-
-            String coverageAgents = System.getenv("REGISTRY_COVERAGE_AGENTS");
-            if (coverageAgents != null) {
-                logger.info("Setting coverageAgents from REGISTRY_COVERAGE_AGENTS: {}", coverageAgents);
-                setValue(s, Collection.SERVER_INFO.toString(), "coverageAgents", coverageAgents);
-            } else {
-                logger.debug("REGISTRY_COVERAGE_AGENTS not set; leaving coverageAgents unset");
-            }
-
+            // The coverage settings are not stored: CoverageFilter and AgentFilter read them
+            // from the environment at every start, and the pages report them from there. A
+            // copy written here at first launch only ever showed what the configuration had
+            // once been.
             logger.debug("LOAD_CONFIG complete; scheduling LOAD_SETTING task");
             schedule(s, LOAD_SETTING);
         }
@@ -150,9 +145,15 @@ public enum Task implements Serializable {
             NanopubSetting settingNp = Utils.getSetting();
             String settingId = TrustyUriUtils.getArtifactCode(settingNp.getNanopub().getUri().stringValue());
             logger.info("Loading setting nanopub {}", settingId);
+            // Stored on a session of its own, outside this task's transaction: loadNanopub takes a
+            // duplicate key as "stored already" and carries on, but inside a transaction that
+            // error aborts the transaction, and every retry would fail the same way (issue #238).
+            // Storing it twice is harmless, so a retry of this task is unaffected.
+            try (ClientSession loadSession = RegistryDB.getClient().startSession()) {
+                loadNanopub(loadSession, settingNp.getNanopub());
+            }
             setValue(s, Collection.SETTING.toString(), "original", settingId);
             setValue(s, Collection.SETTING.toString(), "current", settingId);
-            loadNanopub(s, settingNp.getNanopub());
 
             List<Document> bootstrapServices = new ArrayList<>();
             for (IRI i : settingNp.getBootstrapServices()) {
@@ -244,13 +245,13 @@ public enum Task implements Serializable {
     },
     SEED_TRUST_STATE {
 
-        // DB read from: nanopubs, setting
+        // DB read from: nanopubs, setting (accounts and lists without trust calculation)
         // DB write to:  trustPaths, endorsements, accounts
         /**
          * Seeds the loading collections for a fresh cycle, from data that
-         * {@link #INIT_COLLECTIONS} has already made local. Transactional: on a
-         * crash the whole seeding is rolled back and re-run, rather than
-         * half-applied (issue #128).
+         * {@link #INIT_COLLECTIONS} has already made local. Transactional: a
+         * run that fails is rolled back and run again, rather than half-applied
+         * (issues #128 and #238).
          */
         public void run(ClientSession s, Document taskDoc) throws Exception {
             logger.info("Running SEED_TRUST_STATE task");
@@ -262,30 +263,42 @@ public enum Task implements Serializable {
                     int quota = entry.getValue();
                     Document account = new Document("agent", "")
                             .append("pubkey", pubkeyHash)
-                            .append("status", toLoad.getValue())
                             .append("depth", 0)
                             .append("quota", quota);
                     if (!has(s, "accounts_loading", new Document("pubkey", pubkeyHash))) {
-                        insert(s, "accounts_loading", account);
-                        logger.debug("Seeded explicit pubkey as account: {} (quota={})", pubkeyHash, quota);
+                        // Staged as DETERMINE_UPDATES stages an approved account, so that one
+                        // LOAD_FULL has loaded stays 'loaded'. Seeded as 'toLoad' on every cycle,
+                        // all of them were that again after every release, which replaces what
+                        // LOAD_FULL made of them, and an account in 'toLoad' is left out of the
+                        // published trust state: none was ever published (issue #241).
+                        insert(s, "accounts_loading", stageApprovedAccount(s, account));
+                        logger.debug("Seeded explicit pubkey as account: {} (quota={}, status={})", pubkeyHash, quota, account.getString("status"));
                     }
                 }
-                schedule(s, FINALIZE_TRUST_STATE);
+                recordAccountsNewlyToLoad(s);
+                scheduleUnlessQueued(s, FINALIZE_TRUST_STATE.asDocument());
                 return;
             }
+
+            // On a MongoDB that cannot run transactions, this task's writes are not rolled back
+            // when it fails, and it is then run again (issue #238). Every write below therefore
+            // copes with finding what an interrupted run wrote already: the root trust path is
+            // written again unchanged, and the endorsements and the root account are only
+            // inserted if they are missing.
 
             logger.debug("Inserting root trust path entry for base agent");
             // since this may take long, we start with postfix "_loading"
             // and only at completion it's changed to trustPath, endorsements, accounts
-            insert(s, "trustPaths_loading",
+            collection("trustPaths_loading").replaceOne(s,
+                    new Document("_id", "$"),
                     new Document("_id", "$")
                             .append("sorthash", "")
                             .append("agent", "$")
                             .append("pubkey", "$")
                             .append("depth", 0)
                             .append("ratio", 1.0d)
-                            .append("type", "extended")
-            );
+                            .append("type", "extended"),
+                    new ReplaceOptions().upsert(true));
 
             String agentIntroCollectionUri = Utils.getSetting().getAgentIntroCollection().stringValue();
             // Strictly local: INIT_COLLECTIONS has already stored this and verified it is here, so
@@ -300,24 +313,22 @@ public enum Task implements Serializable {
                 String declarationAc = TrustyUriUtils.getArtifactCode(el.stringValue());
                 Validate.notNull(declarationAc);
 
-                insert(s, "endorsements_loading",
+                collection("endorsements_loading").updateOne(s,
                         new Document("agent", "$")
                                 .append("pubkey", "$")
                                 .append("endorsedNanopub", declarationAc)
-                                .append("source", currentSetting)
-                                .append("status", toRetrieve.getValue())
-                );
+                                .append("source", currentSetting),
+                        new Document("$setOnInsert", new Document("status", toRetrieve.getValue())),
+                        new UpdateOptions().upsert(true));
 
             }
-            insert(s, "accounts_loading",
-                    new Document("agent", "$")
-                            .append("pubkey", "$")
-                            .append("status", visited.getValue())
-                            .append("depth", 0)
-            );
+            collection("accounts_loading").updateOne(s,
+                    new Document("agent", "$").append("pubkey", "$"),
+                    new Document("$setOnInsert", new Document("status", visited.getValue()).append("depth", 0)),
+                    new UpdateOptions().upsert(true));
 
             logger.info("Starting iteration at depth 0");
-            schedule(s, LOAD_DECLARATIONS.with("depth", 1));
+            scheduleUnlessQueued(s, LOAD_DECLARATIONS.with("depth", 1));
         }
 
         // At the end of this task, the base agent is initialized:
@@ -368,11 +379,11 @@ public enum Task implements Serializable {
                     // foaf:name + dct:created of the intro nanopub. Same name applies to every
                     // KeyDeclaration in the intro, so resolve once outside the inner loop.
                     String introName = Utils.extractIntroName(agentIntro);
-                    Calendar introCreatedCal = SimpleTimestampPattern.getCreationTime(agentIntro.getNanopub());
+                    Calendar introCreatedCal = getIntroCreationTime(agentIntro.getNanopub());
                     Date introCreatedAt = (introCreatedCal == null) ? null : introCreatedCal.getTime();
                     // The authorizing introduction for this (agent, pubkey): it carries the
                     // KeyDeclaration for the pubkey. Recorded alongside the name and kept in sync
-                    // with it (latest-dct:created wins), so it reflects one authorizing intro —
+                    // with it (see introTakesPrecedence), so it reflects one authorizing intro —
                     // the name-winning one — not the complete set of intros for this account.
                     String introNp = agentIntro.getNanopub().getUri().stringValue();
 
@@ -391,7 +402,7 @@ public enum Task implements Serializable {
                                 .append("toPubkey", agentPubkey)
                                 .append("source", sourceAc);
                         if (!has(s, "trustEdges", trustEdge)) {
-                            boolean invalidated = has(s, "invalidations", new Document("invalidatedNp", sourceAc).append("invalidatingPubkey", sourcePubkey));
+                            boolean invalidated = RegistryDB.isTrustEdgeSourceInvalidated(s, sourceAc, sourcePubkey);
                             if (invalidated) {
                                 logger.info("Trust edge from {}/{} to {}/{} is invalidated by source {}", sourceAgent, sourcePubkey, agentId, agentPubkey, sourceAc);
                             }
@@ -407,18 +418,13 @@ public enum Task implements Serializable {
                                     .append("name", introName)
                                     .append("nameCreatedAt", introCreatedAt)
                                     .append("introNanopub", introNp));
-                        } else if (introName != null) {
-                            // Per-(agent, pubkey) name policy: keep the name from the intro
-                            // with the latest dct:created. First write wins when no current
-                            // timestamp exists; otherwise compare and replace iff strictly newer.
-                            Date currentCreatedAt = existing.getDate("nameCreatedAt");
-                            if (currentCreatedAt == null
-                                    || (introCreatedAt != null && introCreatedAt.after(currentCreatedAt))) {
-                                set(s, "accounts_loading", existing
-                                        .append("name", introName)
-                                        .append("nameCreatedAt", introCreatedAt)
-                                        .append("introNanopub", introNp));
-                            }
+                        } else if (introTakesPrecedence(introName, introCreatedAt, introNp, existing)) {
+                            // Name, timestamp and introduction always come from the same one
+                            // introduction, the one introTakesPrecedence ranks first.
+                            set(s, "accounts_loading", existing
+                                    .append("name", introName)
+                                    .append("nameCreatedAt", introCreatedAt)
+                                    .append("introNanopub", introNp));
                         }
                     }
 
@@ -479,9 +485,20 @@ public enum Task implements Serializable {
                 String pubkeyHash = d.getString("pubkey");
                 Validate.notNull(pubkeyHash);
 
-                Document trustPath = collection("trustPaths_loading").find(s,
-                        new Document("agent", agentId).append("pubkey", pubkeyHash).append("type", "extended").append("depth", depth - 1)
-                ).sort(orderBy(descending("ratio"), ascending("sorthash"))).first();
+                // This task's writes are not rolled back when it fails, and it is then run again
+                // (issue #238). A run that got as far as marking this account's trust path as
+                // 'primary' has handed out its ratio and inserted the child paths already. Doing
+                // it again would expand the next of the account's paths, or, if it has no other,
+                // move the account on to the next depth without ever expanding it. So only the
+                // last step is left to do. Nothing else marks a path at this depth as 'primary'.
+                if (has(s, "trustPaths_loading",
+                        new Document("agent", agentId).append("pubkey", pubkeyHash).append("type", "primary").append("depth", depth - 1))) {
+                    logger.info("Account {}/{} was expanded by an interrupted run; marking it as expanded", agentId, pubkeyHash);
+                    set(s, "accounts_loading", d.append("status", expanded.getValue()));
+                    continue;
+                }
+
+                Document trustPath = frontierTrustPath(s, agentId, pubkeyHash, depth - 1);
 
                 if (trustPath == null) {
                     // Check it again in next iteration:
@@ -521,17 +538,39 @@ public enum Task implements Serializable {
                     for (String pathId : newPaths.keySet()) {
                         Document pd = newPaths.get(pathId);
                         // first divide by agents; then for each agent, divide by number of pubkeys:
-                        double newRatio = (trustPath.getDouble("ratio") * 0.9) / pubkeySets.size() / pubkeySets.get(pd.getString("agent")).size();
-                        insert(s, "trustPaths_loading", pd.append("ratio", newRatio));
+                        double newRatio = (trustPath.getDouble("ratio") * (1 - SELF_SHARE)) / pubkeySets.size() / pubkeySets.get(pd.getString("agent")).size();
+                        // Replaced, not inserted: an interrupted run may have inserted some of
+                        // these already, and the parent's ratio they come from is still the same.
+                        collection("trustPaths_loading").replaceOne(s, new Document("_id", pathId),
+                                pd.append("ratio", newRatio), new ReplaceOptions().upsert(true));
+                        // An account that LOAD_CORE skipped at an earlier depth, for a path below
+                        // MIN_TRUST_PATH_RATIO or for having no path there, is considered again at
+                        // this depth now that it has a path here: IDEBT's frontier at a depth takes
+                        // every account its paths of that depth reach that has not been expanded
+                        // (issue #124). Done before the parent's path is marked as expanded, so a
+                        // run that is interrupted and run again has not left any out.
+                        collection("accounts_loading").updateOne(s,
+                                new Document("agent", pd.getString("agent"))
+                                        .append("pubkey", pd.getString("pubkey"))
+                                        .append("status", skipped.getValue()),
+                                new Document("$set", new Document("status", seen.getValue()).append("depth", depth)));
                     }
-                    // Retain only 10% of the ratio — the other 90% was distributed to children
-                    double retainedRatio = trustPath.getDouble("ratio") * 0.1;
+                    // Retain only the self share of the ratio; the rest was distributed to the children
+                    double retainedRatio = trustPath.getDouble("ratio") * SELF_SHARE;
                     set(s, "trustPaths_loading", trustPath.append("type", "primary").append("ratio", retainedRatio));
                     set(s, "accounts_loading", d.append("status", expanded.getValue()));
                 }
             }
             logger.info("EXPAND_TRUST_PATHS at depth {} complete.", depth);
-            schedule(s, LOAD_CORE.with("depth", depth).append("load-count", 0));
+            scheduleUnlessQueued(s, LOAD_CORE.with("depth", depth).append("load-count", 0));
+        }
+
+        @Override
+        public boolean runAsTransaction() {
+            // Goes through every account of a depth, which takes seconds and grows with the
+            // network, towards MongoDB's time limit for a transaction. A run that fails is
+            // completed by the next one instead (see above, issue #238).
+            return false;
         }
 
         // At the end of this step, trust paths are updated to include
@@ -580,11 +619,7 @@ public enum Task implements Serializable {
                 Validate.notNull(agentId);
                 pubkeyHash = agentAccount.getString("pubkey");
                 Validate.notNull(pubkeyHash);
-                trustPath = getOne(s, "trustPaths_loading",
-                        new Document("depth", depth)
-                                .append("agent", agentId)
-                                .append("pubkey", pubkeyHash)
-                );
+                trustPath = frontierTrustPath(s, agentId, pubkeyHash, depth);
             } else {
                 agentId = null;
                 pubkeyHash = null;
@@ -596,11 +631,17 @@ public enum Task implements Serializable {
                 schedule(s, FINISH_ITERATION.with("depth", depth).append("load-count", loadCount));
             } else if (trustPath == null) {
                 logger.debug("Account {}/{} has no trust path at depth {}; marking skipped", agentId, pubkeyHash, depth);
-                // Account was seen but has no trust path at this depth; skip it
+                // Account was seen but has no trust path at this depth (e.g. it was only reached
+                // over an invalidated trust edge); skip it. Like an account skipped for a low
+                // ratio, it is considered again if a later depth gives it a path (see
+                // EXPAND_TRUST_PATHS).
                 set(s, "accounts_loading", agentAccount.append("status", skipped.getValue()));
                 schedule(s, LOAD_CORE.with("depth", depth).append("load-count", loadCount));
             } else if (trustPath.getDouble("ratio") < MIN_TRUST_PATH_RATIO) {
                 logger.debug("Pubkey {}: trust path ratio {} below minimum {}; skipping core load, marking encountered", pubkeyHash, trustPath.getDouble("ratio"), MIN_TRUST_PATH_RATIO);
+                // Tested on the account's best path at this depth (frontierTrustPath). A path at a
+                // later depth can carry more ratio than this one, and the account is then
+                // considered again (see EXPAND_TRUST_PATHS).
                 set(s, "accounts_loading", agentAccount.append("status", skipped.getValue()));
                 Document d = new Document("pubkey", pubkeyHash).append("type", INTRO_TYPE_HASH);
                 if (!has(s, "lists", d)) {
@@ -743,35 +784,48 @@ public enum Task implements Serializable {
         public void run(ClientSession s, Document taskDoc) {
             logger.info("Running CALCULATE_TRUST_SCORES task");
 
+            // Each account is written once, with everything computed for it, and is then no
+            // longer 'expanded'. The trust paths it is computed from are not written here. So a
+            // run that follows a failed one picks up where that one stopped (issue #238).
+            Map<QuotaGrant.Target, Integer> granted = QuotaGrant.readGranted(s);
             while (true) {
                 Document d = getOne(s, "accounts_loading", new Document("status", expanded.getValue()));
                 if (d == null) {
                     break;
                 }
 
+                List<Document> trustPaths = new ArrayList<>();
+                try (MongoCursor<Document> cursor = collection("trustPaths_loading").find(s,
+                        new Document("agent", d.get("agent").toString()).append("pubkey", d.get("pubkey").toString())
+                ).cursor()) {
+                    while (cursor.hasNext()) {
+                        trustPaths.add(cursor.next());
+                    }
+                }
+                // Ordered by depth, then by the ratio that actually counts (so the primary path
+                // leads its depth group), then by sorthash to make the independent-path count
+                // deterministic:
+                trustPaths.sort(Comparator.comparingInt((Document p) -> p.getInteger("depth"))
+                        .thenComparing(Comparator.comparingDouble(Task::effectiveRatio).reversed())
+                        .thenComparing(p -> p.getString("sorthash")));
                 double ratio = 0.0;
                 Map<String, Boolean> seenPathElements = new HashMap<>();
                 int pathCount = 0;
-                try (MongoCursor<Document> trustPaths = collection("trustPaths_loading").find(s,
-                        new Document("agent", d.get("agent").toString()).append("pubkey", d.get("pubkey").toString())
-                ).sort(orderBy(ascending("depth"), descending("ratio"), ascending("sorthash"))).cursor()) {
-                    while (trustPaths.hasNext()) {
-                        Document trustPath = trustPaths.next();
-                        ratio += trustPath.getDouble("ratio");
-                        boolean independentPath = true;
-                        String[] pathElements = trustPath.getString("_id").split(" ");
-                        // Iterate over path elements, ignoring first (root) and last (this agent/pubkey):
-                        for (int i = 1; i < pathElements.length - 1; i++) {
-                            String p = pathElements[i];
-                            if (seenPathElements.containsKey(p)) {
-                                independentPath = false;
-                                break;
-                            }
-                            seenPathElements.put(p, true);
+                for (Document trustPath : trustPaths) {
+                    ratio += effectiveRatio(trustPath);
+                    boolean independentPath = true;
+                    String[] pathElements = trustPath.getString("_id").split(" ");
+                    // Iterate over path elements, ignoring first (root) and last (this agent/pubkey):
+                    for (int i = 1; i < pathElements.length - 1; i++) {
+                        String p = pathElements[i];
+                        if (seenPathElements.containsKey(p)) {
+                            independentPath = false;
+                            break;
                         }
-                        if (independentPath) {
-                            pathCount += 1;
-                        }
+                        seenPathElements.put(p, true);
+                    }
+                    if (independentPath) {
+                        pathCount += 1;
                     }
                 }
                 double rawQuota = GLOBAL_QUOTA * ratio;
@@ -784,19 +838,46 @@ public enum Task implements Serializable {
                 // An explicitly configured quota wins over the computed one, as it does in
                 // AgentFilter.getQuota. Applying it here too keeps the number this registry
                 // enforces the same as the one it records, publishes and shows on its pages.
-                Integer explicitQuota = AgentFilter.getExplicitQuota(d.get("pubkey").toString());
+                // A granted quota (issue #220) sits in between: it overrides the computed one
+                // but yields to the operator's own configuration. A grant names the account,
+                // agent and pubkey, and is only ever applied here, to an account the trust
+                // network reached: it sets a quota and approves nothing.
+                String pubkeyHash = d.get("pubkey").toString();
+                Integer explicitQuota = AgentFilter.getExplicitQuota(pubkeyHash);
+                QuotaGrant.Target account = new QuotaGrant.Target(d.get("agent").toString(), pubkeyHash);
+                Integer grantedQuota = granted.get(account);
                 if (explicitQuota != null) {
                     quota = explicitQuota;
+                } else if (grantedQuota != null) {
+                    quota = grantedQuota;
                 }
-                set(s, "accounts_loading",
-                        d.append("status", processed.getValue())
-                                .append("ratio", ratio)
-                                .append("pathCount", pathCount)
-                                .append("quota", quota)
-                );
+                d.append("status", processed.getValue())
+                        .append("ratio", ratio)
+                        .append("pathCount", pathCount)
+                        .append("quota", quota);
+                set(s, "accounts_loading", d);
+            }
+            // A grant waiting for its account to be approved is in order, and one with a
+            // mistyped agent or key looks exactly the same: say which ones found no account.
+            // Looked up rather than noted along the way, so that the accounts an earlier, failed
+            // run processed count too.
+            for (QuotaGrant.Target target : granted.keySet()) {
+                if (!has(s, "accounts_loading", new Document("agent", target.agent())
+                        .append("pubkey", target.pubkeyHash()).append("status", processed.getValue()))) {
+                    logger.info("Quota grant for agent {} with pubkey {} applies to no account the trust network reaches",
+                            target.agent(), target.pubkeyHash());
+                }
             }
             logger.info("CALCULATE_TRUST_SCORES complete");
-            schedule(s, AGGREGATE_AGENTS);
+            scheduleUnlessQueued(s, AGGREGATE_AGENTS.asDocument());
+        }
+
+        @Override
+        public boolean runAsTransaction() {
+            // Goes through every account, which takes seconds and grows with the network,
+            // towards MongoDB's time limit for a transaction. A run that fails is completed by
+            // the next one instead (see above, issue #238).
+            return false;
         }
 
     },
@@ -813,7 +894,11 @@ public enum Task implements Serializable {
                     break;
                 }
 
-                Document agentId = new Document("agent", a.get("agent").toString()).append("status", processed.getValue());
+                String agent = a.get("agent").toString();
+                // The agent's accounts that a failed run has marked 'aggregated' already count as
+                // well: marking them all is several writes, and a failed run can stop half-way.
+                Document agentAccountsFilter = new Document("agent", agent).append("status",
+                        new Document("$in", List.of(processed.getValue(), aggregated.getValue())));
                 int count = 0;
                 int pathCountSum = 0;
                 double totalRatio = 0.0d;
@@ -823,7 +908,7 @@ public enum Task implements Serializable {
                 // "latest declaring intro wins"; this layer just folds across keys.
                 String chosenName = null;
                 double chosenRatio = Double.NEGATIVE_INFINITY;
-                try (MongoCursor<Document> agentAccounts = collection("accounts_loading").find(s, agentId).cursor()) {
+                try (MongoCursor<Document> agentAccounts = collection("accounts_loading").find(s, agentAccountsFilter).cursor()) {
                     while (agentAccounts.hasNext()) {
                         Document d = agentAccounts.next();
                         count++;
@@ -838,18 +923,32 @@ public enum Task implements Serializable {
                         }
                     }
                 }
-                collection("accounts_loading").updateMany(s, agentId, new Document("$set",
-                        new DbEntryWrapper(aggregated).getDocument()));
-                insert(s, "agents_loading",
-                        agentId.append("accountCount", count)
+                // The agent first and its accounts after, and replaced rather than inserted: a run
+                // that follows a failed one then finds the accounts still to mark and writes the
+                // agent again, instead of failing on it or leaving it out (issue #238).
+                collection("agents_loading").replaceOne(s, new Document("agent", agent),
+                        new Document("agent", agent)
+                                .append("status", processed.getValue())
+                                .append("accountCount", count)
                                 .append("avgPathCount", (double) pathCountSum / count)
                                 .append("totalRatio", totalRatio)
-                                .append("name", chosenName)
-                );
+                                .append("name", chosenName),
+                        new ReplaceOptions().upsert(true));
+                collection("accounts_loading").updateMany(s,
+                        new Document("agent", agent).append("status", processed.getValue()),
+                        new Document("$set", new DbEntryWrapper(aggregated).getDocument()));
             }
             logger.info("AGGREGATE_AGENTS complete");
-            schedule(s, ASSIGN_PUBKEYS);
+            scheduleUnlessQueued(s, ASSIGN_PUBKEYS.asDocument());
 
+        }
+
+        @Override
+        public boolean runAsTransaction() {
+            // Goes through every agent, which takes seconds and grows with the network, towards
+            // MongoDB's time limit for a transaction. A run that fails is completed by the next
+            // one instead (see above, issue #238).
+            return false;
         }
 
     },
@@ -862,28 +961,55 @@ public enum Task implements Serializable {
             int approvedCount = 0;
             int contestedCount = 0;
 
+            // A pubkey is approved if exactly one of the accounts that claim it has a trust path,
+            // and contested if more than one has, as in IDEBT (A_k is the set of agents a trust
+            // path reaches with key k). Accounts that claim it without a path, such as one reached
+            // only over an invalidated edge, take no part and keep their status (issue #256).
+            // The decision depends on which accounts claim the pubkey and have a path, which this
+            // task does not change, so a run that follows a failed one decides the same for the
+            // pubkeys that one did not finish (issue #238).
             while (true) {
                 Document a = getOne(s, "accounts_loading", new DbEntryWrapper(aggregated).getDocument());
                 if (a == null) {
                     break;
                 }
 
-                Document pubkeyId = new Document("pubkey", a.get("pubkey").toString());
-                if (collection("accounts_loading").countDocuments(s, pubkeyId) == 1) {
-                    collection("accounts_loading").updateMany(s, pubkeyId,
+                String pubkeyHash = a.get("pubkey").toString();
+                // The account at hand was expanded, so it has a path. Counted as such without a
+                // lookup, it is always among the accounts updated below, which ends the loop.
+                String agentId = a.get("agent").toString();
+                List<String> claimants = new ArrayList<>(List.of(agentId));
+                for (Document claimant : collection("accounts_loading").find(s,
+                        new Document("pubkey", pubkeyHash).append("agent", new Document("$ne", agentId)))) {
+                    String agent = claimant.getString("agent");
+                    if (has(s, "trustPaths_loading", new Document("agent", agent).append("pubkey", pubkeyHash))) {
+                        claimants.add(agent);
+                    }
+                }
+                Document claimantsFilter = new Document("pubkey", pubkeyHash).append("agent", new Document("$in", claimants));
+                if (claimants.size() == 1) {
+                    collection("accounts_loading").updateMany(s, claimantsFilter,
                             new Document("$set", new DbEntryWrapper(approved).getDocument()));
                     approvedCount++;
                 } else {
                     // TODO At the moment all get marked as 'contested'; implement more nuanced algorithm
-                    logger.debug("Pubkey {} is claimed by multiple accounts; marking contested", pubkeyId.getString("pubkey"));
-                    collection("accounts_loading").updateMany(s, pubkeyId, new Document("$set",
+                    logger.debug("Pubkey {} is claimed by {} accounts with a trust path; marking contested", pubkeyHash, claimants.size());
+                    collection("accounts_loading").updateMany(s, claimantsFilter, new Document("$set",
                             new DbEntryWrapper(contested).getDocument()));
                     contestedCount++;
                 }
             }
             logger.info("ASSIGN_PUBKEYS complete: {} approved, {} contested", approvedCount, contestedCount);
-            schedule(s, DETERMINE_UPDATES);
+            scheduleUnlessQueued(s, DETERMINE_UPDATES.asDocument());
 
+        }
+
+        @Override
+        public boolean runAsTransaction() {
+            // Goes through every account, which takes seconds and grows with the network,
+            // towards MongoDB's time limit for a transaction. A run that fails is completed by
+            // the next one instead (see above, issue #238).
+            return false;
         }
 
     },
@@ -894,46 +1020,40 @@ public enum Task implements Serializable {
         public void run(ClientSession s, Document taskDoc) {
             logger.info("Running DETERMINE_UPDATES task");
 
+            // Each account is written once and is then no longer 'approved', so a run that
+            // follows a failed one picks up where that one stopped (issue #238).
             // TODO Handle contested accounts properly:
             for (Document d : collection("accounts_loading").find(s,
                     new DbEntryWrapper(approved).getDocument())) {
-                String pubkeyHash = d.get("pubkey").toString();
-                Document accountId = new Document("agent", d.get("agent").toString()).append("pubkey", pubkeyHash);
-                if (collection(Collection.ACCOUNTS.toString()) == null) {
-                    set(s, "accounts_loading", d.append("status", toLoad.getValue()));
-                    continue;
-                }
-                if (has(s, Collection.ACCOUNTS.toString(), new Document(accountId).append("status", loaded.getValue()))) {
-                    set(s, "accounts_loading", d.append("status", loaded.getValue()));
-                } else if (has(s, Collection.ACCOUNTS.toString(), new Document(accountId).append("status", capped.getValue()))
-                        && !hasQuotaRoom(s, pubkeyHash, d.getInteger("quota"))) {
-                    // Still full, so there is nothing to load and no reason to stage this account
-                    // as 'toLoad': that status is for accounts that are not servable yet, and it
-                    // would drop a perfectly servable account out of the published trust state.
-                    set(s, "accounts_loading", d.append("status", capped.getValue()));
-                } else {
-                    // Either not loaded yet, or capped under a quota that has since grown — in
-                    // which case LOAD_FULL picks it up again and loads the rest.
-                    set(s, "accounts_loading", d.append("status", toLoad.getValue()));
-                }
+                set(s, "accounts_loading", stageApprovedAccount(s, d));
             }
-            logger.info("DETERMINE_UPDATES complete");
-            schedule(s, FINALIZE_TRUST_STATE);
 
+            recordAccountsNewlyToLoad(s);
+            warnAboutQuotaAuthoritiesNotLoadedInFull(s);
+            logger.info("DETERMINE_UPDATES complete");
+            scheduleUnlessQueued(s, FINALIZE_TRUST_STATE.asDocument());
+
+        }
+
+        @Override
+        public boolean runAsTransaction() {
+            // Goes through every approved account, which takes seconds and grows with the
+            // network, towards MongoDB's time limit for a transaction. A run that fails is
+            // completed by the next one instead (see above, issue #238).
+            return false;
         }
 
     },
     FINALIZE_TRUST_STATE {
-        // We do this is a separate task/transaction, because if we do it at the beginning of RELEASE_DATA, that task hangs and cannot
-        // properly re-run (as some renaming outside of transactions will have taken place).
+        // The trust state hash used to be computed here, from the loading collections. It is now
+        // taken in PUBLISH_TRUST_STATE, from the very data that is stored as the snapshot (issue
+        // #223), which leaves this task with recording when the calculation finished. It stays a
+        // step of its own because a document of it may sit in the queue across an upgrade.
         public void run(ClientSession s, Document taskDoc) {
             logger.info("Running FINALIZE_TRUST_STATE task");
-            String newTrustStateHash = RegistryDB.calculateTrustStateHash(s);
-            String previousTrustStateHash = (String) getValue(s, Collection.SERVER_INFO.toString(), "trustStateHash");  // may be null
-            logger.info("Computed new trust state hash {} (previous: {})", newTrustStateHash, previousTrustStateHash);
             setValue(s, Collection.SERVER_INFO.toString(), "lastTrustStateUpdate", ZonedDateTime.now().toString());
 
-            schedule(s, RELEASE_DATA.with("newTrustStateHash", newTrustStateHash).append("previousTrustStateHash", previousTrustStateHash));
+            schedule(s, RELEASE_DATA);
         }
 
     },
@@ -954,16 +1074,20 @@ public enum Task implements Serializable {
         public void run(ClientSession s, Document taskDoc) {
             logger.info("Running RELEASE_DATA task (current status: {})", getServerStatus(s));
 
-            String newTrustStateHash = taskDoc.get("newTrustStateHash").toString();
-            String previousTrustStateHash = taskDoc.getString("previousTrustStateHash");  // may be null
-
             // Renaming collections is run outside of a transaction, but is idempotent operation, so can safely be retried if task fails:
             logger.debug("Renaming loading collections into live collections");
             promoteLoadingCollections();
 
-            schedule(s, PUBLISH_TRUST_STATE
-                    .with("newTrustStateHash", newTrustStateHash)
-                    .append("previousTrustStateHash", previousTrustStateHash));
+            // What gets published has to be the state this cycle computed. The runner picks the
+            // task with the smallest 'not-before' across the trust cycle and the loading chain, so
+            // without the line below a LOAD_FULL could run first and move an account on (to
+            // 'loaded', or to 'skipped' on a registry that covers only some agents), and the
+            // published content, and with it the trust state hash, would depend on that timing
+            // (issue #223). This task was the one with the smallest value when it was picked, so
+            // one below its own puts the successor ahead of everything queued.
+            Long ownNotBefore = taskDoc.getLong("not-before");
+            long notBefore = (ownNotBefore == null ? System.currentTimeMillis() : ownNotBefore) - 1;
+            schedule(s, PUBLISH_TRUST_STATE.asDocument().append("not-before", notBefore));
         }
 
         @Override
@@ -981,32 +1105,64 @@ public enum Task implements Serializable {
         private static final int TRUST_STATE_SNAPSHOT_RETENTION = 100;
 
         /**
-         * Records the newly released trust state: the counter, the debug row,
-         * the hash-keyed snapshot, the retention pruning and the server status
-         * transition. Transactional — every write here is an ordinary document
-         * write on collections {@link #RELEASE_DATA} has already renamed into
-         * place.
+         * Records the newly released trust state: the trust network hash, and,
+         * if what this registry publishes has changed, the trust state hash,
+         * the counter, the debug row, the snapshot stored under that hash and
+         * the retention pruning; then the server status transition. Every
+         * write here is an ordinary document write on collections
+         * {@link #RELEASE_DATA} has already renamed into place.
+         *
+         * <p>
+         * The trust state hash is taken over the content of the snapshot
+         * itself, so whatever is published is covered by it, and comparing it
+         * with the recorded one is all it takes to tell whether there is
+         * something new to publish (issue #223).
          *
          * <p>
          * The very first state of a fresh registry is held back: nothing is
          * recorded until a cycle finds the initial full load complete, so
          * consumers never see the near-empty bootstrap state (see below).
+         * A changed state is also held back, for one cycle, when the cycle
+         * has handed newly approved accounts to the loader and publishing
+         * would add no account, so that such an account and the scores it
+         * moves are published as one state. Capped accounts whose quota has
+         * grown count as handed to the loader as well.
          */
         public void run(ClientSession s, Document taskDoc) {
             ServerStatus status = getServerStatus(s);
             logger.info("Running PUBLISH_TRUST_STATE task (current status: {})", status);
 
-            String newTrustStateHash = taskDoc.get("newTrustStateHash").toString();
-            String previousTrustStateHash = taskDoc.getString("previousTrustStateHash");  // may be null
-            String storedTrustStateHash = (String) getValue(s, Collection.SERVER_INFO.toString(), "trustStateHash");  // null until the first publication
+            // The trust network hash says which network this registry computed, whatever it then
+            // publishes about it, so it is recorded on every cycle, also while the first trust
+            // state is still held back. A registry without trust paths has none, and must not
+            // keep showing the one from a time when it had.
+            String trustNetworkHash = RegistryDB.calculateTrustNetworkHash(s);
+            if (trustNetworkHash == null) {
+                collection(Collection.SERVER_INFO.toString()).deleteOne(s, new Document("_id", "trustNetworkHash"));
+            } else {
+                setValue(s, Collection.SERVER_INFO.toString(), "trustNetworkHash", trustNetworkHash);
+            }
 
+            // Read once, and used for both the hash and the snapshot, so the hash is exactly that
+            // of the content stored under it (issue #223).
+            List<Document> snapshotAccounts = readPublishedAccounts(s);
+            List<Document> snapshotEdges = readPublishedEdges(s, snapshotAccounts);
+            String newTrustStateHash = RegistryDB.calculateTrustStateHash(snapshotAccounts, snapshotEdges);
+            String storedTrustStateHash = (String) getValue(s, Collection.SERVER_INFO.toString(), "trustStateHash");  // null until the first publication
+            logger.info("Computed trust state hash {} (published: {}); trust network hash {}", newTrustStateHash, storedTrustStateHash, trustNetworkHash);
+
+            boolean changed = !newTrustStateHash.equals(storedTrustStateHash);
+            boolean fullLoad = !"false".equals(Utils.getEnv("REGISTRY_PERFORM_FULL_LOAD", null));
+            // Identifies the cycle this run belongs to; set by FINALIZE_TRUST_STATE.
+            String cycle = (String) getValue(s, Collection.SERVER_INFO.toString(), "lastTrustStateUpdate");
+            String heldBackAt = (String) getValue(s, Collection.SERVER_INFO.toString(), "trustStateHeldBackAt");
             if (storedTrustStateHash == null
-                    && !"false".equals(Utils.getEnv("REGISTRY_PERFORM_FULL_LOAD", null))
+                    && fullLoad
                     && has(s, Collection.ACCOUNTS.toString(), new DbEntryWrapper(toLoad).getDocument())) {
                 // Bootstrap: nothing has ever been published and the just-released accounts are
                 // still waiting for their initial full load, so the computed state is the
-                // near-empty bootstrap one — every account still 'toLoad' is excluded from the
-                // hash and the snapshot (issue #119, calculateTrustStateHash). Publishing it would
+                // near-empty bootstrap one — every account still 'toLoad' is left out of what is
+                // published (issue #119, readPublishedAccounts). Publishing it would
                 // hand consumers a trust state containing essentially nobody, replaced as soon as
                 // loading finishes without any change in the network. Hold off instead until a
                 // cycle finds the initial load complete. Checked against the database rather than
@@ -1015,140 +1171,111 @@ public enum Task implements Serializable {
                 // Once something has been published, 'toLoad' accounts are normal between-cycles
                 // state (#119) and must not suppress publication.
                 logger.info("Initial full load not complete yet; not publishing bootstrap trust state {}", newTrustStateHash);
-            } else if (previousTrustStateHash == null || !previousTrustStateHash.equals(newTrustStateHash)) {
-                logger.info("Trust state changed ({} -> {}); recording new state and snapshot", previousTrustStateHash, newTrustStateHash);
-                // Bump the counter and record the hash only once per distinct trust state. This
-                // task is transactional, so it cannot half-apply — but RELEASE_DATA is not, and an
-                // interrupted run of it enqueues this task a second time with the same hashes. The
-                // check has to be against the stored hash rather than against
-                // previousTrustStateHash from the task document, which still holds the value from
-                // before the first run and would let the counter drift on every duplicate.
-                if (newTrustStateHash.equals(storedTrustStateHash)) {
-                    logger.info("Trust state {} was already recorded by an earlier run of this task; not bumping the counter again", newTrustStateHash);
-                } else {
-                    increaseStateCounter(s);
-                    setValue(s, Collection.SERVER_INFO.toString(), "trustStateHash", newTrustStateHash);
+            } else if (changed && fullLoad && awaitsNewlyApprovedAccounts(s, cycle, heldBackAt)
+                    && addsNoAccount(s, storedTrustStateHash, snapshotAccounts)) {
+                // A newly approved account is left out of what is published until it is loaded,
+                // but the scores of the accounts next to it move in the cycle that approves it:
+                // an endorser's share is divided among all it endorses. Publishing now would
+                // make two trust states of one event, this one with the moved scores and the
+                // next with the account, and consumers rebuild on each. So this cycle publishes
+                // nothing and leaves the account to the loader; the next one publishes both
+                // together (issue #223).
+                //
+                // Only if publishing now would add no account, though: one that has been loaded
+                // in the meantime is not kept waiting because the next one has arrived, so
+                // while accounts keep arriving, each is published in the cycle after its own,
+                // as it would be without any of this. Never for two cycles in a row either. And
+                // an account holds things back only in the cycle that hands it to the loader,
+                // so one that takes long, or cannot be loaded at all, delays nothing after that.
+                //
+                // A capped account whose quota has grown is handed to the loader too. It stays
+                // in what is published, as capped (issue #242), and holding back has the next
+                // cycle publish its new quota together with the status the load ends in.
+                logger.info("Accounts handed to the loader in this cycle are waiting to be loaded; holding trust state {} back for one cycle", newTrustStateHash);
+                setValue(s, Collection.SERVER_INFO.toString(), "trustStateHeldBackAt", cycle);
+            } else {
+                if (heldBackAt != null) {
+                    collection(Collection.SERVER_INFO.toString()).deleteOne(s, new Document("_id", "trustStateHeldBackAt"));
                 }
-                Object trustStateCounter = getValue(s, Collection.SERVER_INFO.toString(), "trustStateCounter");
-                // Keyed on the counter, which is stable across retries thanks to the guard above,
-                // so a retry replaces this row instead of appending a duplicate. The
-                // trustStateCounter field is kept because DebugPage queries on it.
-                collection("debug_trustPaths").replaceOne(s,
-                        new Document("_id", trustStateCounter),
-                        new Document("_id", trustStateCounter)
-                                .append("trustStateTxt", DebugPage.getTrustPathsTxt(s))
-                                .append("trustStateHash", newTrustStateHash)
-                                .append("trustStateCounter", trustStateCounter),
-                        new ReplaceOptions().upsert(true));
+                if (changed || !has(s, Collection.TRUST_STATE_SNAPSHOTS.toString(), new Document("_id", newTrustStateHash))) {
+                    Long recordedCounter = (Long) getValue(s, Collection.SERVER_INFO.toString(), "trustStateCounter");
+                    long trustStateCounter;
+                    if (changed) {
+                        logger.info("Trust state changed ({} -> {}); recording new state and snapshot", storedTrustStateHash, newTrustStateHash);
+                        // The value increaseStateCounter gives it below.
+                        trustStateCounter = recordedCounter == null ? 0L : recordedCounter + 1;
+                    } else {
+                        // The hash is recorded but there is no snapshot under it. The order of
+                        // the writes below does not leave that behind, but an earlier version
+                        // recorded the hash first and could. Consumers would be pointed at a
+                        // snapshot that does not exist, so write it.
+                        logger.warn("Trust state {} is recorded but has no snapshot; writing it", newTrustStateHash);
+                        trustStateCounter = recordedCounter == null ? 0L : recordedCounter;
+                    }
+                    // Keyed on the counter, so a retry replaces this row instead of appending a
+                    // duplicate. The trustStateCounter field is kept because DebugPage queries on it.
+                    // The text lists the trust paths as they are when this trust state is
+                    // published. The trust state hash names the state the row belongs to, but is
+                    // taken over the snapshot, not over these paths; the trust network hash is
+                    // the one taken over them (issue #245).
+                    collection("debug_trustPaths").replaceOne(s,
+                            new Document("_id", trustStateCounter),
+                            new Document("_id", trustStateCounter)
+                                    .append("trustStateTxt", DebugPage.getTrustPathsTxt(s))
+                                    .append("trustStateHash", newTrustStateHash)
+                                    .append("trustNetworkHash", trustNetworkHash)
+                                    .append("trustStateCounter", trustStateCounter),
+                            new ReplaceOptions().upsert(true));
 
-                // Structured hash-keyed snapshot for consumer mirroring (#107).
-                // Reads the accounts collection just renamed from accounts_loading above (:697).
-                List<Document> snapshotAccounts = new ArrayList<>();
-                for (Document a : collection(Collection.ACCOUNTS.toString()).find(s)) {
-                    String pubkey = a.getString("pubkey");
-                    if ("$".equals(pubkey)) {
-                        continue;
+                    // Structured hash-keyed snapshot for consumer mirroring (#107).
+                    Document snapshot = new Document()
+                            .append("_id", newTrustStateHash)
+                            .append("trustStateCounter", trustStateCounter)
+                            .append("createdAt", ZonedDateTime.now().toString())
+                            .append("trustNetworkHash", trustNetworkHash)
+                            .append("accounts", snapshotAccounts)
+                            .append("edges", snapshotEdges);
+                    collection(Collection.TRUST_STATE_SNAPSHOTS.toString()).replaceOne(
+                            s,
+                            new Document("_id", newTrustStateHash),
+                            snapshot,
+                            new ReplaceOptions().upsert(true));
+                    logger.debug("Saved trust state snapshot {} with {} account(s) and {} edge(s)", newTrustStateHash, snapshotAccounts.size(), snapshotEdges.size());
+
+                    if (changed) {
+                        // Recorded only now that the snapshot is there: consumers fetch it as
+                        // soon as they see the hash, and on a MongoDB that cannot run
+                        // transactions this task's writes do not commit together. Comparing
+                        // with the stored hash is also what makes a second run harmless: an
+                        // interrupted RELEASE_DATA enqueues this task again, and that run then
+                        // finds the state it computes already recorded and does not bump the
+                        // counter again. A run that stops before this point is repeated in
+                        // full and writes the same snapshot under the same counter.
+                        increaseStateCounter(s);
+                        setValue(s, Collection.SERVER_INFO.toString(), "trustStateHash", newTrustStateHash);
                     }
-                    // 'toLoad' is an internal-only staging status (not yet servable). Excluding it here
-                    // — together with the matching exclusion in calculateTrustStateHash — keeps transient
-                    // 'toLoad' accounts out of the published snapshot, so an account enters the public
-                    // trust state exactly when it becomes loaded, never stuck at 'toLoad' (issue #119).
-                    if (toLoad.getValue().equals(a.getString("status"))) {
-                        continue;
-                    }
-                    snapshotAccounts.add(new Document()
-                            .append("pubkey", pubkey)
-                            .append("agent", a.getString("agent"))
-                            .append("name", a.getString("name"))
-                            .append("nameCreatedAt", a.get("nameCreatedAt"))
-                            .append("introNanopub", a.getString("introNanopub"))
-                            .append("status", a.getString("status"))
-                            .append("depth", a.get("depth"))
-                            .append("pathCount", a.get("pathCount"))
-                            .append("ratio", a.get("ratio"))
-                            .append("quota", a.get("quota")));
-                }
-                // Agent-level endorsement edges between published accounts
-                // (nanopub-query#184). trustEdges is cumulative across cycles and
-                // never rebuilt, so membership in this state comes from filtering:
-                // only non-invalidated edges whose endpoints are both in the account
-                // set published above. The bootstrap seed rows (agent "$") fall out
-                // of the same filter, as "$" accounts are excluded from the snapshot.
-                // Additive envelope field, like 'name' (#113) and 'introNanopub'
-                // (#117/#118): older consumers ignore it.
-                Set<String> publishedAccountKeys = new HashSet<>();
-                for (Document a : snapshotAccounts) {
-                    publishedAccountKeys.add(a.getString("agent") + "|" + a.getString("pubkey"));
-                }
-                List<Document> publishedEdges = new ArrayList<>();
-                Set<String> edgeSourceAcs = new HashSet<>();
-                for (Document e : collection("trustEdges").find(s, new Document("invalidated", false))) {
-                    if (!publishedAccountKeys.contains(e.getString("fromAgent") + "|" + e.getString("fromPubkey"))
-                            || !publishedAccountKeys.contains(e.getString("toAgent") + "|" + e.getString("toPubkey"))) {
-                        continue;
-                    }
-                    publishedEdges.add(e);
-                    edgeSourceAcs.add(e.getString("source"));
-                }
-                // An edge's 'source' is the endorsement nanopub's artifact code; the
-                // envelope carries its full URI (matching the introNanopub field),
-                // resolved from the local nanopub store. An endorsement was by
-                // definition loaded, so the fallback for a missing local copy is a
-                // resolver-form URI rather than dropping the edge.
-                Map<String, String> sourceUriByAc = new HashMap<>();
-                if (!edgeSourceAcs.isEmpty()) {
-                    for (Document d : collection(Collection.NANOPUBS.toString())
-                            .find(s, new Document("_id", new Document("$in", new ArrayList<>(edgeSourceAcs))))
-                            .projection(new Document("fullId", 1))) {
-                        if (d.getString("fullId") != null) {
-                            sourceUriByAc.put(d.getString("_id"), d.getString("fullId"));
+
+                    // Prune beyond retention: collect _ids of snapshots past the Nth most recent, delete them.
+                    // trustStateCounter is monotonically increasing (see increaseStateCounter above), so ordering is well-defined.
+                    List<Object> toPrune = new ArrayList<>();
+                    try (MongoCursor<Document> stale = collection(Collection.TRUST_STATE_SNAPSHOTS.toString())
+                            .find(s)
+                            .sort(descending("trustStateCounter"))
+                            .skip(TRUST_STATE_SNAPSHOT_RETENTION)
+                            .projection(new Document("_id", 1))
+                            .cursor()) {
+                        while (stale.hasNext()) {
+                            toPrune.add(stale.next().get("_id"));
                         }
                     }
-                }
-                List<Document> snapshotEdges = new ArrayList<>(publishedEdges.size());
-                for (Document e : publishedEdges) {
-                    String sourceAc = e.getString("source");
-                    snapshotEdges.add(new Document()
-                            .append("fromAgent", e.getString("fromAgent"))
-                            .append("fromPubkey", e.getString("fromPubkey"))
-                            .append("toAgent", e.getString("toAgent"))
-                            .append("toPubkey", e.getString("toPubkey"))
-                            .append("viaNanopub", sourceUriByAc.getOrDefault(sourceAc, "https://w3id.org/np/" + sourceAc)));
-                }
-
-                Document snapshot = new Document()
-                        .append("_id", newTrustStateHash)
-                        .append("trustStateCounter", trustStateCounter)
-                        .append("createdAt", ZonedDateTime.now().toString())
-                        .append("accounts", snapshotAccounts)
-                        .append("edges", snapshotEdges);
-                collection(Collection.TRUST_STATE_SNAPSHOTS.toString()).replaceOne(
-                        s,
-                        new Document("_id", newTrustStateHash),
-                        snapshot,
-                        new ReplaceOptions().upsert(true));
-                logger.debug("Saved trust state snapshot {} with {} account(s) and {} edge(s)", newTrustStateHash, snapshotAccounts.size(), snapshotEdges.size());
-
-                // Prune beyond retention: collect _ids of snapshots past the Nth most recent, delete them.
-                // trustStateCounter is monotonically increasing (see increaseStateCounter above), so ordering is well-defined.
-                List<Object> toPrune = new ArrayList<>();
-                try (MongoCursor<Document> stale = collection(Collection.TRUST_STATE_SNAPSHOTS.toString())
-                        .find(s)
-                        .sort(descending("trustStateCounter"))
-                        .skip(TRUST_STATE_SNAPSHOT_RETENTION)
-                        .projection(new Document("_id", 1))
-                        .cursor()) {
-                    while (stale.hasNext()) {
-                        toPrune.add(stale.next().get("_id"));
+                    if (!toPrune.isEmpty()) {
+                        logger.info("Pruning {} trust state snapshot(s) beyond retention limit of {}", toPrune.size(), TRUST_STATE_SNAPSHOT_RETENTION);
+                        collection(Collection.TRUST_STATE_SNAPSHOTS.toString()).deleteMany(
+                                s, new Document("_id", new Document("$in", toPrune)));
                     }
+                } else {
+                    logger.info("Trust state unchanged ({}); skipping snapshot and pruning", newTrustStateHash);
                 }
-                if (!toPrune.isEmpty()) {
-                    logger.info("Pruning {} trust state snapshot(s) beyond retention limit of {}", toPrune.size(), TRUST_STATE_SNAPSHOT_RETENTION);
-                    collection(Collection.TRUST_STATE_SNAPSHOTS.toString()).deleteMany(
-                            s, new Document("_id", new Document("$in", toPrune)));
-                }
-            } else {
-                logger.info("Trust state unchanged ({}); skipping snapshot and pruning", newTrustStateHash);
             }
 
             if (status == coreLoading) {
@@ -1203,7 +1330,12 @@ public enum Task implements Serializable {
 
             Document a = getOne(s, Collection.ACCOUNTS.toString(), new DbEntryWrapper(toLoad).getDocument());
             if (a == null) {
-                logger.info("No accounts left with status={}; full load pass complete", toLoad);
+                // Then the capped accounts whose quota has grown (see DETERMINE_UPDATES), which
+                // are served already, as far as their earlier quota went.
+                a = getOne(s, Collection.ACCOUNTS.toString(), resumingLoad());
+            }
+            if (a == null) {
+                logger.info("No accounts left to load; full load pass complete");
                 if (status == coreReady) {
                     logger.info("Server status transitioning coreReady -> ready; full load finished");
                     setServerStatus(s, ready);
@@ -1217,7 +1349,7 @@ public enum Task implements Serializable {
                 if (!ph.equals("$")) {
                     if (!AgentFilter.isAllowed(s, ph)) {
                         logger.info("Pubkey {} is not covered by the agent filter; marking account as skipped", ph);
-                        set(s, Collection.ACCOUNTS.toString(), a.append("status", skipped.getValue()));
+                        recordLoadOutcome(s, a, skipped);
                         schedule(s, LOAD_FULL.withDelay(100));
                         return;
                     }
@@ -1228,29 +1360,42 @@ public enum Task implements Serializable {
                         long startTime = System.nanoTime();
                         AtomicLong totalLoaded = new AtomicLong(0);
 
-                        // Load per covered type (or "$" if no restriction) with checksum skip-ahead
-                        for (String typeHash : getLoadTypeHashes(s, ph)) {
+                        // Load per covered type (or "$" if no restriction) with checksum skip-ahead,
+                        // list by list from the shortest when the quota cannot take them all
+                        // (see loadOrder).
+                        for (String typeHash : loadOrder(s, ph)) {
+                            boolean maintenanceList = AgentFilter.isMaintenanceList(typeHash, ph);
+                            if (!maintenanceList && AgentFilter.isOverQuota(s, ph)) {
+                                logger.info("Pubkey {} has reached its quota; not loading its list {}", ph, typeHash);
+                                continue;
+                            }
                             logger.debug("Pubkey {}: starting load for typeHash={}", ph, typeHash);
                             String checksums = buildChecksumFallbacks(s, ph, typeHash);
                             logger.debug("Pubkey {}, typeHash={}: checksum fallbacks={}", ph, typeHash, checksums);
+                            // Set once the quota is reached, after which the rest of the list is
+                            // not downloaded. A list of maintenance nanopubs is read to the end,
+                            // as they have a margin beyond the quota.
+                            AtomicBoolean full = new AtomicBoolean(false);
                             try (var stream = NanopubLoader.retrieveNanopubsFromPeers(typeHash, ph, checksums)) {
-                                NanopubLoader.loadStreamInParallel(stream, np -> {
-                                    if (!CoverageFilter.isCovered(np)) {
-                                        logger.debug("Pubkey {}: nanopub {} not covered; skipping", ph, np);
-                                        return;
-                                    }
+                                NanopubLoader.loadStreamInParallel(stream.takeWhile(m -> !full.get()), np -> {
                                     try (ClientSession ws = RegistryDB.getClient().startSession()) {
-                                        if (!AgentFilter.isOverQuota(ws, ph)) {
+                                        if (!CoverageFilter.isCovered(ws, np)) {
+                                            logger.debug("Pubkey {}: nanopub {} not covered; skipping", ph, np);
+                                            return;
+                                        }
+                                        if (!AgentFilter.isOverQuotaFor(ws, ph, np)) {
                                             loadNanopub(ws, np, ph, "$");
                                             totalLoaded.incrementAndGet();
-                                        } else {
-                                            logger.debug("Pubkey {} hit quota mid-stream; skipping nanopub {}", ph, np);
+                                        } else if (!maintenanceList) {
+                                            logger.debug("Pubkey {} hit quota mid-stream; not reading on after {}", ph, np.getUri());
+                                            full.set(true);
                                         }
                                     }
                                 });
                             }
                             logger.debug("Pubkey {}: finished load for typeHash={}", ph, typeHash);
                         }
+                        listStoredNanopubs(s, ph, totalLoaded);
 
                         double timeSeconds = (System.nanoTime() - startTime) * 1e-9;
                         logger.info("Pubkey {}: loaded {} nanopubs in {}s ({} np/s)",
@@ -1278,7 +1423,7 @@ public enum Task implements Serializable {
                     a.append("quota", effectiveQuota);
                 }
                 logger.info("Pubkey {}: account load complete, status={}", ph, accountStatus);
-                set(s, Collection.ACCOUNTS.toString(), a.append("status", accountStatus.getValue()));
+                recordLoadOutcome(s, a, accountStatus);
 
                 schedule(s, LOAD_FULL.withDelay(100));
             }
@@ -1298,6 +1443,17 @@ public enum Task implements Serializable {
 
         public void run(ClientSession s, Document taskDoc) {
             if ("false".equals(Utils.getEnv("REGISTRY_ENABLE_OPTIONAL_LOAD", null))) {
+                schedule(s, CHECK_NEW.withDelay(500));
+                return;
+            }
+            if (AgentFilter.isQuotaEnforced()) {
+                // Optional loading takes whole lists of pubkeys that are not approved, which
+                // under quota enforcement is what peer sync is kept from taking: only recent
+                // nanopubs of such pubkeys, out of the shared allowance (issue #221). A list in
+                // list order cannot be fetched by date, so there is no cheaper way to keep to
+                // that than not loading it. What peer sync takes is put on the lists of its
+                // pubkey when the pubkey is approved (see LOAD_FULL).
+                logger.debug("Quota enforcement is on; optional loading is off");
                 schedule(s, CHECK_NEW.withDelay(500));
                 return;
             }
@@ -1364,10 +1520,10 @@ public enum Task implements Serializable {
                     String checksums = buildChecksumFallbacks(s, pubkeyHash, typeHash);
                     try (var stream = NanopubLoader.retrieveNanopubsFromPeers(typeHash, pubkeyHash, checksums)) {
                         NanopubLoader.loadStreamInParallel(stream, np -> {
-                            if (!CoverageFilter.isCovered(np)) {
-                                return;
-                            }
                             try (ClientSession ws = RegistryDB.getClient().startSession()) {
+                                if (!CoverageFilter.isCovered(ws, np)) {
+                                    return;
+                                }
                                 loadNanopub(ws, np, pubkeyHash, "$");
                                 totalLoaded.incrementAndGet();
                             }
@@ -1390,7 +1546,7 @@ public enum Task implements Serializable {
                         }
                         try (ClientSession ws = RegistryDB.getClient().startSession()) {
                             Nanopub np = NanopubLoader.retrieveLocalNanopub(ws, fullId);
-                            if (np != null && CoverageFilter.isCovered(np)) {
+                            if (np != null && CoverageFilter.isCovered(ws, np)) {
                                 loadNanopub(ws, np, pubkeyHash, "$");
                                 totalLoaded.incrementAndGet();
                             }
@@ -1440,7 +1596,8 @@ public enum Task implements Serializable {
             // Keep legacy connection during transition period:
             logger.debug("Checking legacy connector for new nanopubs");
             LegacyConnector.checkForNewNanopubs(s);
-            // TODO Somehow throttle the loading of such potentially non-approved nanopubs
+            // Under quota enforcement, both take only what this registry would take in a POST
+            // (see PublishPolicy.admitFromPeer, issue #221).
 
             // If any of what just arrived (here or through the POST endpoint) can change the
             // trust state, run the next update early rather than waiting out the full interval.
@@ -1463,6 +1620,19 @@ public enum Task implements Serializable {
     private static final Logger logger = LoggerFactory.getLogger(Task.class);
 
     public abstract void run(ClientSession s, Document taskDoc) throws Exception;
+
+    /**
+     * The trust path that IDEBT's frontier selection picks for an account at a depth: of the
+     * account's paths of that depth that have not been expanded, the one with the highest ratio,
+     * and of equal ones the one with the smallest sorthash. {@link #LOAD_CORE} tests this path
+     * against {@link #MIN_TRUST_PATH_RATIO} and {@link #EXPAND_TRUST_PATHS} expands it at the next
+     * depth, so both act on the same path, whatever order the paths are stored in (issue #124).
+     */
+    private static Document frontierTrustPath(ClientSession s, String agentId, String pubkeyHash, int depth) {
+        return collection("trustPaths_loading").find(s,
+                new Document("agent", agentId).append("pubkey", pubkeyHash).append("type", "extended").append("depth", depth)
+        ).sort(orderBy(descending("ratio"), ascending("sorthash"))).first();
+    }
 
     /**
      * Which trust edges out of {@code (agentId, pubkeyHash)} the trust
@@ -1553,6 +1723,76 @@ public enum Task implements Serializable {
     }
 
     /**
+     * The lists {@link #LOAD_FULL} loads for a pubkey, in the order it loads them.
+     *
+     * <p>
+     * Without quota enforcement, or when the pubkey's lists on a peer fit into the quota it
+     * has left, these are the ones of {@link #getLoadTypeHashes}: the list of all its
+     * nanopubs, in the order the peer has them. A pubkey that will reach its quota is loaded
+     * list by list instead, so that it is the longest lists it is short of, rather than
+     * whatever the peer happens to list last (issue #260). See {@link #orderLists}.
+     *
+     * @param s          the MongoDB client session
+     * @param pubkeyHash the pubkey
+     * @return the type hashes of the lists to load, "$" for the list of all nanopubs
+     */
+    private static List<String> loadOrder(ClientSession s, String pubkeyHash) {
+        List<String> typeHashes = getLoadTypeHashes(s, pubkeyHash);
+        if (!AgentFilter.isQuotaEnforced()) {
+            return typeHashes;
+        }
+        Map<String, Long> peerSizes = NanopubLoader.retrieveListSizesFromPeers(pubkeyHash);
+        if (peerSizes == null) {
+            return typeHashes;
+        }
+        long room = AgentFilter.getQuota(s, pubkeyHash) - AgentFilter.getPublishedCount(s, pubkeyHash);
+        return orderLists(typeHashes, peerSizes, room, typeHash -> AgentFilter.isMaintenanceList(typeHash, pubkeyHash));
+    }
+
+    /**
+     * Orders the lists of a pubkey for loading, given their sizes on a peer and the room its
+     * quota has left.
+     *
+     * <ul>
+     *   <li>Where all types are covered and the peer's list of all nanopubs fits into the room,
+     *       just that list, which keeps the peer's order and so the checksums for skipping
+     *       ahead in later loads.</li>
+     *   <li>Otherwise the lists of maintenance nanopubs first (see
+     *       {@link AgentFilter#isMaintenanceList}), then the others from the shortest to the
+     *       longest, and those of equal length by type hash. A type the peer has no list of
+     *       counts as the longest. Where all types are covered, the list of all nanopubs comes
+     *       last, for nanopubs without a type.</li>
+     * </ul>
+     *
+     * @param typeHashes    the lists to load, as {@link #getLoadTypeHashes} gives them
+     * @param peerSizes     the sizes of the pubkey's lists on a peer, by type hash
+     * @param room          how many more nanopubs the pubkey's quota takes
+     * @param isMaintenance which type hashes are lists of maintenance nanopubs
+     * @return the type hashes in the order to load them
+     */
+    static List<String> orderLists(List<String> typeHashes, Map<String, Long> peerSizes, long room,
+                                   java.util.function.Predicate<String> isMaintenance) {
+        boolean allTypes = typeHashes.equals(List.of("$"));
+        List<String> ordered;
+        if (allTypes) {
+            if (peerSizes.getOrDefault("$", 0L) <= room) {
+                return typeHashes;
+            }
+            ordered = new ArrayList<>(peerSizes.keySet());
+            ordered.remove("$");
+        } else {
+            ordered = new ArrayList<>(typeHashes);
+        }
+        ordered.sort(Comparator.comparing((String t) -> !isMaintenance.test(t))
+                .thenComparingLong(t -> peerSizes.getOrDefault(t, Long.MAX_VALUE))
+                .thenComparing(Comparator.naturalOrder()));
+        if (allTypes) {
+            ordered.add("$");
+        }
+        return ordered;
+    }
+
+    /**
      * How long after the end of a trust state cycle the next one starts.
      */
     static final long UPDATE_INTERVAL_MS = 1000L * Long.parseLong(
@@ -1575,10 +1815,57 @@ public enum Task implements Serializable {
     static final long UPDATE_TRIGGER_JITTER_MS = 1000L * Long.parseLong(
             Utils.getEnv("REGISTRY_UPDATE_TRIGGER_JITTER", "30"));
 
+    /**
+     * The part of a trust path's ratio that counts towards the account the path ends at. A primary
+     * path was already reduced to {@link #SELF_SHARE} when it was expanded, with the remainder
+     * handed on to the endorsed accounts. An extended path is never expanded, so it still carries
+     * its full incoming ratio and is reduced to the same share here instead (issue #196).
+     */
+    static double effectiveRatio(Document trustPath) {
+        double ratio = trustPath.getDouble("ratio");
+        return "primary".equals(trustPath.getString("type")) ? ratio : ratio * SELF_SHARE;
+    }
+
+    /**
+     * Warns about each quota authority whose nanopublications this registry does not load in
+     * full from the peers, as the cycle leaves it: one without an approved account, one that
+     * REGISTRY_COVERAGE_AGENTS does not cover, and one whose account is capped at its quota
+     * (unless that quota has just grown). Being listed as an authority makes a pubkey's
+     * grants count, but it does not make the pubkey an account, and only an account with
+     * quota room is loaded in full. The grants of any other key reach this registry only as
+     * far as they happen to be published here or picked up among the recent
+     * nanopublications, and registries may then disagree on them.
+     *
+     * @param s the MongoDB client session
+     */
+    static void warnAboutQuotaAuthoritiesNotLoadedInFull(ClientSession s) {
+        for (String authority : AgentFilter.getQuotaAuthorities()) {
+            if (has(s, "accounts_loading", and(eq("pubkey", authority),
+                    or(eq("status", loaded.getValue()), awaitingFullLoad())))) {
+                continue;
+            }
+            if (has(s, "accounts_loading", new Document("pubkey", authority).append("status", capped.getValue()))) {
+                logger.warn("Quota authority {} is capped at its quota, so its grants are not loaded in full from the peers;" +
+                            " it needs a larger quota for its grants to be complete here", authority);
+            } else if (!AgentFilter.loadsApprovedAccount(authority)) {
+                logger.warn("Quota authority {} is not covered by REGISTRY_COVERAGE_AGENTS, so its grants are not loaded from the peers;" +
+                            " it has to be listed there for its grants to be complete here", authority);
+            } else {
+                logger.warn("Quota authority {} has no approved account, so its grants are not loaded from the peers;" +
+                            " it has to be approved through the trust network for its grants to be complete here", authority);
+            }
+        }
+    }
+
     // TODO Move these to setting:
     private static final int MAX_TRUST_PATH_DEPTH = 10;
     private static final double MIN_TRUST_PATH_RATIO = 0.0000000001;
     //private static final double MIN_TRUST_PATH_RATIO = 0.01; // For testing
+    /**
+     * The share of a trust path's ratio that stays with the account the path ends at. When a path
+     * is expanded, the remaining {@code 1 - SELF_SHARE} is distributed among the endorsed accounts.
+     */
+    static final double SELF_SHARE = 0.1;
     private static final int GLOBAL_QUOTA = Integer.parseInt(
             Utils.getEnv("REGISTRY_GLOBAL_QUOTA", "1000000000"));
     private static final int MIN_USER_QUOTA = Integer.parseInt(
@@ -1608,6 +1895,14 @@ public enum Task implements Serializable {
      */
     private static final Set<Task> TRUST_CYCLE_TAIL_TASKS = EnumSet.of(RELEASE_DATA, PUBLISH_TRUST_STATE);
 
+    /**
+     * The tasks of the loading loop, which {@link #LOAD_SETTING} starts once and in which each
+     * task queues the next.
+     *
+     * @see #dropDuplicateLoadingLoops
+     */
+    private static final Set<Task> LOADING_LOOP_TASKS = EnumSet.of(LOAD_FULL, RUN_OPTIONAL_LOAD, CHECK_NEW);
+
     private static volatile String currentTaskName;
     private static volatile long currentTaskStartTime;
 
@@ -1624,11 +1919,12 @@ public enum Task implements Serializable {
      * can recover on its own (issue #50).
      *
      * <p>
-     * Task writes are not atomic with the removal of the task from the queue,
-     * so a task that was running when the process died is picked up again on
-     * restart and re-executes writes it already performed. For most of the
-     * cycle that is harmless — the tasks pick their work by entry status — but
-     * the unconditional inserts in {@link #INIT_COLLECTIONS} then fail on
+     * The writes of a non-transactional task are not atomic with the removal
+     * of the task from the queue (and no task's are on a MongoDB that cannot
+     * run transactions), so a task that was running when the process died is
+     * picked up again on restart and re-executes writes it already performed.
+     * For most of the cycle that is harmless — the tasks pick their work by
+     * entry status — but the unconditional inserts in {@link #INIT_COLLECTIONS} then fail on
      * duplicate keys, and that task retries forever without ever getting past
      * them. A crash can also leave both a task and the successor it scheduled
      * in the queue, making the rest of the cycle run twice.
@@ -1681,6 +1977,35 @@ public enum Task implements Serializable {
     }
 
     /**
+     * Keeps a single copy of the loading loop in the queue (issue #250).
+     *
+     * <p>
+     * {@link #LOAD_SETTING} starts the loop once, and each of its tasks queues exactly one
+     * successor, so one of them is queued at any time. They are not transactional, though: a
+     * loop task stopped after it had queued its successor but before it was removed from the
+     * queue is still queued on restart, next to that successor. Both would carry the loop on,
+     * each copy polling the peers and the legacy source, and nothing would ever merge them, so
+     * every such restart would add a copy. The task due first is therefore kept and the others
+     * are dropped. That is the stopped task, which then runs again, as it would have without a
+     * copy.
+     *
+     * @param mongoSession the MongoDB client session
+     */
+    static void dropDuplicateLoadingLoops(ClientSession mongoSession) {
+        List<String> loopNames = LOADING_LOOP_TASKS.stream().map(Task::name).toList();
+        List<Document> queued = tasksCollection.find(mongoSession, in("action", loopNames))
+                .sort(ascending("not-before", "_id"))
+                .into(new ArrayList<>());
+        if (queued.size() < 2) {
+            return;
+        }
+        List<Object> duplicates = queued.subList(1, queued.size()).stream().map(d -> d.get("_id")).toList();
+        long removed = tasksCollection.deleteMany(mongoSession, in("_id", duplicates)).getDeletedCount();
+        logger.info("Found {} copies of the loading loop in the queue: kept {}, dropped {} queued task(s)",
+                queued.size(), queued.getFirst().getString("action"), removed);
+    }
+
+    /**
      * The super important base entry point!
      */
     static void runTasks() {
@@ -1690,6 +2015,7 @@ public enum Task implements Serializable {
             } else {
                 DataRepair.runIfNeeded(s);
                 recoverInterruptedCycle(s);
+                dropDuplicateLoadingLoops(s);
             }
 
             logger.info("Task runner started");
@@ -1701,29 +2027,7 @@ public enum Task implements Serializable {
                     Task task = valueOf(taskDoc.getString("action"));
                     Object taskId = taskDoc.getOrDefault("_id", null);
                     logger.info("Picked task to run: {} (docId={})", task.name(), taskId);
-
-                    if (task.runAsTransaction()) {
-                        try {
-                            s.startTransaction();
-                            logger.debug("Transaction started for task {}", task.name());
-                            runTask(task, taskDoc);
-                            s.commitTransaction();
-                            logger.info("Transaction committed for task {}", task.name());
-                        } catch (Exception ex) {
-                            logger.warn("Transactional task {} failed, aborting: {}", task.name(), ex.getMessage(), ex);
-                            abortTransaction(s, ex.getMessage());
-                            logger.info("Transaction aborted for task {}", task.name());
-                            sleepTime = 1000;
-                        } finally {
-                            cleanTransactionWithRetry(s);
-                        }
-                    } else {
-                        try {
-                            runTask(task, taskDoc);
-                        } catch (Exception ex) {
-                            logger.warn("Non-transactional task {} failed: {}", task.name(), ex.getMessage(), ex);
-                        }
-                    }
+                    sleepTime = runQueuedTask(s, task, taskDoc);
                 }
                 try {
                     Thread.sleep(sleepTime);
@@ -1736,25 +2040,75 @@ public enum Task implements Serializable {
     }
 
     /**
-     * Runs a single task on the given session.
+     * Runs a task taken from the queue, on the task runner's session. A task with
+     * {@link #runAsTransaction()} runs inside a transaction, so that its writes and its
+     * removal from the queue commit together, or, if it fails, not at all and it stays
+     * queued. On a MongoDB that cannot run transactions
+     * ({@link RegistryDB#transactionsSupported()}), it runs without one, like every other
+     * task.
      *
-     * <p>
-     * The session belongs to the caller and carries the transaction, if any:
-     * for a task with {@link #runAsTransaction()}, {@link #runTasks} has
-     * already called {@code startTransaction()} on it, so the task's writes and
-     * the removal of the task from the queue below both join that transaction
-     * and commit together. Opening a session here instead would silently place
-     * both outside it (issue #128).
+     * @param s       the task runner's session, with no transaction open
+     * @param task    the task to run
+     * @param taskDoc the queue document describing this invocation
+     * @return how long to wait before picking the next task, in milliseconds
+     */
+    static long runQueuedTask(ClientSession s, Task task, Document taskDoc) {
+        if (task.runAsTransaction() && RegistryDB.transactionsSupported()) {
+            try {
+                s.startTransaction();
+                logger.debug("Transaction started for task {}", task.name());
+                runTask(s, task, taskDoc);
+                s.commitTransaction();
+                logger.info("Transaction committed for task {}", task.name());
+            } catch (Exception ex) {
+                logger.warn("Transactional task {} failed, aborting: {}", task.name(), ex.getMessage(), ex);
+                abortTransaction(s, ex.getMessage());
+                logger.info("Transaction aborted for task {}", task.name());
+                return 1000;
+            } finally {
+                cleanTransactionWithRetry(s);
+            }
+        } else {
+            try {
+                runTask(s, task, taskDoc);
+            } catch (Exception ex) {
+                logger.warn("Task {} failed: {}", task.name(), ex.getMessage(), ex);
+            }
+        }
+        return 10;
+    }
+
+    /**
+     * Runs a single task on a session of its own, without a transaction.
      *
-     * @param task the task to run
+     * @param task    the task to run
      * @param taskDoc the queue document describing this invocation
      */
     static void runTask(Task task, Document taskDoc) throws Exception {
+        try (ClientSession s = RegistryDB.getClient().startSession()) {
+            runTask(s, task, taskDoc);
+        }
+    }
+
+    /**
+     * Runs a single task on the given session and removes it from the queue.
+     *
+     * <p>
+     * The session belongs to the caller and carries the transaction, if any: the
+     * task's writes and the removal of the task from the queue both join it and
+     * commit together. Opening a session here instead would silently place both
+     * outside it (issues #128 and #238).
+     *
+     * @param s       the session to run the task on
+     * @param task    the task to run
+     * @param taskDoc the queue document describing this invocation
+     */
+    static void runTask(ClientSession s, Task task, Document taskDoc) throws Exception {
         currentTaskName = task.name();
         currentTaskStartTime = System.currentTimeMillis();
         logger.info("Starting task {} with request: {}", currentTaskName, taskDoc);
 
-        try (ClientSession s = RegistryDB.getClient().startSession()) {
+        try {
             task.run(s, taskDoc);
             long duration = System.currentTimeMillis() - currentTaskStartTime;
             tasksCollection.deleteOne(s, eq("_id", taskDoc.get("_id")));
@@ -1810,6 +2164,22 @@ public enum Task implements Serializable {
         }
     }
 
+    /**
+     * The creation time of an agent introduction, or null if it has none that can be read. The
+     * registry stores a nanopublication whose timestamp does not parse, and reading it throws;
+     * the endorsement of an introduction like that must not stop the trust calculation (issue
+     * #244), so it counts as undated, which {@link #introTakesPrecedence} ranks behind every
+     * dated introduction.
+     */
+    private static Calendar getIntroCreationTime(Nanopub intro) {
+        try {
+            return SimpleTimestampPattern.getCreationTime(intro);
+        } catch (RuntimeException ex) {
+            logger.warn("Agent introduction {} has a malformed timestamp; taking it as undated", intro.getUri());
+            return null;
+        }
+    }
+
     private static IntroNanopub getAgentIntro(ClientSession mongoSession, String nanopubId) {
         IntroNanopub agentIntro = new IntroNanopub(NanopubLoader.retrieveNanopub(mongoSession, nanopubId));
         if (agentIntro.getUser() == null) {
@@ -1840,6 +2210,150 @@ public enum Task implements Serializable {
         return AgentFilter.getPublishedCount(mongoSession, pubkeyHash) < stagedQuota;
     }
 
+    /**
+     * Gives an account this cycle approves the status it is staged with, from what the live
+     * accounts say about its load: it stays 'loaded' or 'capped' if it is that already, and is
+     * otherwise handed to the loader, or marked 'skipped' if the loader would pass it over.
+     * Used by {@link #DETERMINE_UPDATES}, and by {@link #SEED_TRUST_STATE} for the explicit
+     * pubkeys of a registry without trust calculation.
+     *
+     * @param mongoSession the MongoDB client session
+     * @param account      the account to stage, with the quota computed for it in this cycle
+     * @return the same document, with its status set
+     */
+    private static Document stageApprovedAccount(ClientSession mongoSession, Document account) {
+        String pubkeyHash = account.get("pubkey").toString();
+        Document accountId = new Document("agent", account.get("agent").toString()).append("pubkey", pubkeyHash);
+        if (has(mongoSession, Collection.ACCOUNTS.toString(), new Document(accountId).append("status", loaded.getValue()))) {
+            return account.append("status", loaded.getValue());
+        }
+        if (has(mongoSession, Collection.ACCOUNTS.toString(), new Document(accountId).append("status", capped.getValue()))) {
+            // Loaded as far as its quota allows, which makes it servable, so it stays 'capped',
+            // and in the published trust state, also when the quota computed in this cycle
+            // leaves room again. Staged as 'toLoad', the status of accounts that are not
+            // servable yet, it would drop out of that state until loaded (issue #242). The mark
+            // has LOAD_FULL load the rest.
+            if (hasQuotaRoom(mongoSession, pubkeyHash, account.getInteger("quota"))) {
+                account.append(RESUME_LOAD, true);
+            }
+            return account.append("status", capped.getValue());
+        }
+        if ("$".equals(pubkeyHash) || AgentFilter.loadsApprovedAccount(pubkeyHash)) {
+            // Not loaded yet. (The synthetic root is attended to by LOAD_FULL whatever the agent
+            // filter says.)
+            return account.append("status", toLoad.getValue());
+        }
+        // Under quota enforcement, an approved account that REGISTRY_COVERAGE_AGENTS does not
+        // cover is not loaded: LOAD_FULL would mark it 'skipped'. Staged as 'toLoad' instead, it
+        // would be that again after every release, which replaces what LOAD_FULL made of it, and
+        // an account that is always 'toLoad' keeps a fresh registry from ever publishing its
+        // first trust state (issue #242).
+        return account.append("status", skipped.getValue());
+    }
+
+    /**
+     * Records how many accounts this cycle hands to the loader: staged accounts in 'toLoad',
+     * and capped ones marked to resume, that were not waiting for it already.
+     * {@link #PUBLISH_TRUST_STATE} holds a changed trust state back for one cycle on their
+     * account (see there).
+     *
+     * <p>
+     * Counted over what is staged rather than along the way, so that the accounts an earlier,
+     * failed run staged count too. An account that was waiting already has had a cycle's worth
+     * of time to be loaded, and one the loader would pass over is staged as 'skipped' (see
+     * {@link #stageApprovedAccount}).
+     *
+     * @param mongoSession the MongoDB client session
+     */
+    private static void recordAccountsNewlyToLoad(ClientSession mongoSession) {
+        int newlyToLoad = 0;
+        for (Document d : collection("accounts_loading").find(mongoSession, awaitingFullLoad())) {
+            Document accountId = new Document("agent", d.get("agent").toString())
+                    .append("pubkey", d.get("pubkey").toString());
+            if (!has(mongoSession, Collection.ACCOUNTS.toString(), and(accountId, awaitingFullLoad()))) {
+                newlyToLoad++;
+            }
+        }
+        setValue(mongoSession, Collection.SERVER_INFO.toString(), "accountsNewlyToLoad", newlyToLoad);
+    }
+
+    /**
+     * The field that marks a capped account whose quota has grown, for {@link #LOAD_FULL} to
+     * load the rest of its nanopubs. Set by {@link #DETERMINE_UPDATES}, and only together with
+     * the status {@code capped}: such an account is servable, and stays in the published trust
+     * state while it is loaded (issue #242).
+     */
+    static final String RESUME_LOAD = "resumeLoad";
+
+    /**
+     * Matches the capped accounts marked to resume loading (see {@link #RESUME_LOAD}).
+     */
+    private static Bson resumingLoad() {
+        return and(eq("status", capped.getValue()), eq(RESUME_LOAD, true));
+    }
+
+    /**
+     * Matches the accounts {@link #LOAD_FULL} has yet to attend to: the ones in {@code toLoad},
+     * and the capped ones marked to resume loading.
+     */
+    private static Bson awaitingFullLoad() {
+        return or(eq("status", toLoad.getValue()), resumingLoad());
+    }
+
+    /**
+     * Records what {@link #LOAD_FULL} made of an account, which also ends a resumed load of it.
+     * {@link RegistryDB#set} only adds and changes fields, so the mark is removed separately.
+     *
+     * @param mongoSession the MongoDB client session
+     * @param account      the account as LOAD_FULL picked it
+     * @param status       the status it ends up with
+     */
+    private static void recordLoadOutcome(ClientSession mongoSession, Document account, EntryStatus status) {
+        boolean resumed = account.remove(RESUME_LOAD) != null;
+        set(mongoSession, Collection.ACCOUNTS.toString(), account.append("status", status.getValue()));
+        if (resumed) {
+            collection(Collection.ACCOUNTS.toString()).updateOne(mongoSession,
+                    new Document("_id", account.get("_id")), new Document("$unset", new Document(RESUME_LOAD, "")));
+        }
+    }
+
+    /**
+     * Puts the nanopubs of a pubkey that this registry holds but has not listed onto the
+     * pubkey's lists, as far as its quota allows. Called by {@link #LOAD_FULL} after it has
+     * loaded the pubkey's lists from the peers.
+     *
+     * <p>
+     * A nanopub of a pubkey that is not approved yet is stored without being listed, whether
+     * it was POSTed here or taken from a peer. Once the pubkey is approved, the peers' lists of
+     * it do not necessarily have it either: the peers stored it the same way. Optional loading
+     * used to list such nanopubs, when it got to their pubkey before the pubkey was approved,
+     * and does not run at all under quota enforcement (issue #221).
+     *
+     * @param mongoSession the MongoDB client session
+     * @param pubkeyHash   the pubkey
+     * @param listed       counts the nanopubs listed here
+     */
+    private static void listStoredNanopubs(ClientSession mongoSession, String pubkeyHash, AtomicLong listed) {
+        try (MongoCursor<Document> stored = collection(Collection.NANOPUBS.toString())
+                .find(mongoSession, new Document("pubkey", pubkeyHash))
+                .projection(new Document("_id", 1).append("fullId", 1)).cursor()) {
+            while (stored.hasNext()) {
+                Document d = stored.next();
+                if (has(mongoSession, "listEntries", new Document("pubkey", pubkeyHash).append("type", "$").append("np", d.getString("_id")))) {
+                    continue;
+                }
+                Nanopub np = NanopubLoader.retrieveLocalNanopub(mongoSession, d.getString("fullId"));
+                if (np == null || AgentFilter.isOverQuotaFor(mongoSession, pubkeyHash, np)) {
+                    continue;
+                }
+                if (CoverageFilter.isCovered(mongoSession, np)) {
+                    loadNanopub(mongoSession, np, pubkeyHash, "$");
+                    listed.incrementAndGet();
+                }
+            }
+        }
+    }
+
     private static void setServerStatus(ClientSession mongoSession, ServerStatus status) {
         setValue(mongoSession, Collection.SERVER_INFO.toString(), "status", status.toString());
     }
@@ -1850,6 +2364,199 @@ public enum Task implements Serializable {
             throw new RuntimeException("Illegal DB state: serverInfo status unavailable");
         }
         return ServerStatus.valueOf(status.toString());
+    }
+
+    /**
+     * Decides whether an introduction replaces the one an account currently takes its name,
+     * name timestamp and authorizing introduction from.
+     *
+     * <p>
+     * An account can have several introductions, and they are met in an order that depends
+     * on how the endorsements happen to be listed. The choice must not depend on that order:
+     * the three values are published in the trust state, so a choice that flips from one
+     * cycle to the next would publish a new state each time (issue #223). This is therefore a
+     * total order: an introduction with a name comes before one without, then the one created
+     * later (a dated one before an undated one), then the one with the smaller URI.
+     *
+     * @param name      the name the candidate introduction gives, or null
+     * @param createdAt when the candidate introduction was created, or null
+     * @param nanopub   the URI of the candidate introduction
+     * @param current   the account as recorded so far
+     * @return true if the candidate comes before the introduction recorded on the account
+     */
+    static boolean introTakesPrecedence(String name, Date createdAt, String nanopub, Document current) {
+        boolean currentHasName = current.getString("name") != null;
+        if ((name != null) != currentHasName) {
+            return name != null;
+        }
+        Date currentCreatedAt = current.getDate("nameCreatedAt");
+        if (!Objects.equals(createdAt, currentCreatedAt)) {
+            if (createdAt == null || currentCreatedAt == null) {
+                return createdAt != null;
+            }
+            return createdAt.after(currentCreatedAt);
+        }
+        String currentNanopub = current.getString("introNanopub");
+        if (nanopub == null || currentNanopub == null) {
+            return nanopub != null && currentNanopub == null;
+        }
+        return nanopub.compareTo(currentNanopub) < 0;
+    }
+
+    /**
+     * Whether a changed trust state is to be held back in this cycle because the cycle has
+     * handed accounts to the loader (see {@link #PUBLISH_TRUST_STATE}).
+     *
+     * @param s          the MongoDB client session
+     * @param cycle      what identifies the current cycle, or null if unknown
+     * @param heldBackAt the cycle a trust state was last held back in, if the run before
+     *                   this one did so, otherwise null
+     * @return true if nothing is to be published in this cycle
+     */
+    private static boolean awaitsNewlyApprovedAccounts(ClientSession s, String cycle, String heldBackAt) {
+        if (cycle == null) {
+            return false;
+        }
+        if (heldBackAt != null && !heldBackAt.equals(cycle)) {
+            // The cycle before this one held back already. (A value equal to this cycle is
+            // from an earlier run of this task in the same cycle, which decides the same.)
+            return false;
+        }
+        Object newlyToLoad = getValue(s, Collection.SERVER_INFO.toString(), "accountsNewlyToLoad");
+        if (!(newlyToLoad instanceof Number n) || n.intValue() <= 0) {
+            return false;
+        }
+        // A count left behind by an earlier version, which did not record it on a registry
+        // without trust calculation, must hold nothing back, so make sure it is about accounts
+        // that are in fact waiting.
+        return has(s, Collection.ACCOUNTS.toString(), awaitingFullLoad());
+    }
+
+    /**
+     * Whether every one of the given accounts is already part of the trust state recorded
+     * under the given hash, so that publishing them would not add an account to it.
+     *
+     * @param s            the MongoDB client session
+     * @param recordedHash the hash of the recorded trust state, or null if there is none
+     * @param accounts     the accounts that would be published
+     * @return true if no account would be added; false also if that cannot be told, for want
+     * of the recorded snapshot
+     */
+    private static boolean addsNoAccount(ClientSession s, String recordedHash, List<Document> accounts) {
+        if (recordedHash == null) {
+            return false;
+        }
+        Document recorded = collection(Collection.TRUST_STATE_SNAPSHOTS.toString())
+                .find(s, new Document("_id", recordedHash))
+                .projection(new Document("accounts.agent", 1).append("accounts.pubkey", 1))
+                .first();
+        if (recorded == null || recorded.get("accounts") == null) {
+            return false;
+        }
+        Set<String> recordedKeys = new HashSet<>();
+        for (Document a : recorded.getList("accounts", Document.class)) {
+            recordedKeys.add(a.getString("agent") + "|" + a.getString("pubkey"));
+        }
+        for (Document a : accounts) {
+            if (!recordedKeys.contains(a.getString("agent") + "|" + a.getString("pubkey"))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Reads the accounts a trust state publishes, in the order they are hashed and stored in.
+     *
+     * <p>
+     * Left out are the synthetic root and every account still in {@code toLoad}, which is an
+     * internal staging status for accounts that cannot be served yet: an account enters the
+     * published trust state when it becomes loaded, which is then a change of that state
+     * (issue #119).
+     *
+     * @param s the MongoDB client session
+     * @return the published accounts
+     */
+    private static List<Document> readPublishedAccounts(ClientSession s) {
+        List<Document> accounts = new ArrayList<>();
+        for (Document a : collection(Collection.ACCOUNTS.toString()).find(s)) {
+            String pubkey = a.getString("pubkey");
+            if ("$".equals(pubkey)) {
+                continue;
+            }
+            if (toLoad.getValue().equals(a.getString("status"))) {
+                continue;
+            }
+            accounts.add(new Document()
+                    .append("pubkey", pubkey)
+                    .append("agent", a.getString("agent"))
+                    .append("name", a.getString("name"))
+                    .append("nameCreatedAt", a.get("nameCreatedAt"))
+                    .append("introNanopub", a.getString("introNanopub"))
+                    .append("status", a.getString("status"))
+                    .append("depth", a.get("depth"))
+                    .append("pathCount", a.get("pathCount"))
+                    .append("ratio", a.get("ratio"))
+                    .append("quota", a.get("quota")));
+        }
+        accounts.sort(RegistryDB.TRUST_STATE_ACCOUNT_ORDER);
+        return accounts;
+    }
+
+    /**
+     * Reads the agent-level endorsement edges a trust state publishes, in the order they are
+     * hashed and stored in (nanopub-query#184).
+     *
+     * <p>
+     * trustEdges is cumulative across cycles and never rebuilt, so membership in a state
+     * comes from filtering: only non-invalidated edges whose endpoints are both among the
+     * published accounts. The bootstrap seed rows (agent "$") fall out of the same filter.
+     *
+     * @param s        the MongoDB client session
+     * @param accounts the published accounts
+     * @return the published edges
+     */
+    private static List<Document> readPublishedEdges(ClientSession s, List<Document> accounts) {
+        Set<String> publishedAccountKeys = new HashSet<>();
+        for (Document a : accounts) {
+            publishedAccountKeys.add(a.getString("agent") + "|" + a.getString("pubkey"));
+        }
+        List<Document> publishedEdges = new ArrayList<>();
+        Set<String> edgeSourceAcs = new HashSet<>();
+        for (Document e : collection("trustEdges").find(s, new Document("invalidated", false))) {
+            if (!publishedAccountKeys.contains(e.getString("fromAgent") + "|" + e.getString("fromPubkey"))
+                    || !publishedAccountKeys.contains(e.getString("toAgent") + "|" + e.getString("toPubkey"))) {
+                continue;
+            }
+            publishedEdges.add(e);
+            edgeSourceAcs.add(e.getString("source"));
+        }
+        // An edge's 'source' is the endorsement nanopub's artifact code; the envelope carries
+        // its full URI (matching the introNanopub field), resolved from the local nanopub
+        // store. An endorsement was by definition loaded, so the fallback for a missing local
+        // copy is a resolver-form URI rather than dropping the edge.
+        Map<String, String> sourceUriByAc = new HashMap<>();
+        if (!edgeSourceAcs.isEmpty()) {
+            for (Document d : collection(Collection.NANOPUBS.toString())
+                    .find(s, new Document("_id", new Document("$in", new ArrayList<>(edgeSourceAcs))))
+                    .projection(new Document("fullId", 1))) {
+                if (d.getString("fullId") != null) {
+                    sourceUriByAc.put(d.getString("_id"), d.getString("fullId"));
+                }
+            }
+        }
+        List<Document> edges = new ArrayList<>(publishedEdges.size());
+        for (Document e : publishedEdges) {
+            String sourceAc = e.getString("source");
+            edges.add(new Document()
+                    .append("fromAgent", e.getString("fromAgent"))
+                    .append("fromPubkey", e.getString("fromPubkey"))
+                    .append("toAgent", e.getString("toAgent"))
+                    .append("toPubkey", e.getString("toPubkey"))
+                    .append("viaNanopub", sourceUriByAc.getOrDefault(sourceAc, "https://w3id.org/np/" + sourceAc)));
+        }
+        edges.sort(RegistryDB.TRUST_STATE_EDGE_ORDER);
+        return edges;
     }
 
     private static void schedule(ClientSession mongoSession, Task task) {
@@ -1917,6 +2624,25 @@ public enum Task implements Serializable {
     private static void schedule(ClientSession mongoSession, Document taskDoc) {
         logger.info("Scheduling task: {}", taskDoc.getString("action"));
         tasksCollection.insertOne(mongoSession, taskDoc);
+    }
+
+    /**
+     * Queues a task unless the same task, with the same parameters, is queued already. A task
+     * that is run again after it had queued its successor (because it failed after that, for
+     * instance while being removed from the queue) must not queue a second one, which would
+     * run the rest of the cycle twice (issue #238).
+     *
+     * @param mongoSession the MongoDB client session
+     * @param taskDoc      the task to queue, as {@link #schedule(ClientSession, Document)} takes it
+     */
+    private static void scheduleUnlessQueued(ClientSession mongoSession, Document taskDoc) {
+        Document sameTask = new Document(taskDoc);
+        sameTask.remove("not-before");
+        if (tasksCollection.find(mongoSession, sameTask).first() != null) {
+            logger.info("Not scheduling task {}: it is queued already", taskDoc.getString("action"));
+            return;
+        }
+        schedule(mongoSession, taskDoc);
     }
 
 }

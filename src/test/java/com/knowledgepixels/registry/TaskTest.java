@@ -6,22 +6,39 @@ import com.knowledgepixels.registry.utils.TestUtils;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.model.Sorts;
 import org.bson.Document;
+import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 import org.nanopub.Nanopub;
+import org.nanopub.NanopubCreator;
+import net.trustyuri.TrustyUriUtils;
 import org.nanopub.NanopubImpl;
+import org.nanopub.NanopubUtils;
+import org.nanopub.SimpleTimestampPattern;
 import org.nanopub.extra.index.IndexUtils;
 import org.nanopub.extra.security.KeyDeclaration;
+import org.nanopub.extra.security.SignNanopub;
+import org.nanopub.extra.security.SignatureAlgorithm;
+import org.nanopub.extra.security.TransformContext;
 import org.nanopub.extra.setting.IntroNanopub;
 import org.nanopub.testsuite.NanopubTestSuite;
+import org.nanopub.vocabulary.NPX;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
 
 import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
 import java.util.ArrayList;
+import java.util.Base64;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -34,6 +51,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mockStatic;
 
 /**
@@ -44,21 +63,17 @@ import static org.mockito.Mockito.mockStatic;
  * writes, and which task it hands over to. Peer URLs are pinned to an empty list, which
  * makes {@code retrieveNanopubsFromPeers} return an empty stream — the tasks therefore
  * run their full logic without any network access.
- * <p>
- * Branches gated on {@code System.getenv} directly (rather than the injectable
- * {@code Utils.getEnv}) are not reachable from here: {@code REGISTRY_ENABLE_TRUST_CALCULATION},
- * {@code REGISTRY_ENABLE_OPTIONAL_LOAD}, {@code REGISTRY_PERFORM_FULL_LOAD} and
- * {@code REGISTRY_PRIORITIZE_ALL_PUBKEYS}.
  */
 @Testcontainers
 class TaskTest {
 
     /**
      * Shared across the class; each test gets a clean database because {@link #tearDown}
-     * drops it and {@link #setUp} re-initialises the schema.
+     * drops it and {@link #setUp} re-initialises the schema. A replica set, as in production,
+     * so that the task runner's transactions are real.
      */
     @Container
-    private static final MongoDBContainer mongoDBContainer = new MongoDBContainer("mongo:7.0.0");
+    private static final MongoDBContainer mongoDBContainer = new MongoDBContainer("mongo:7.0.0").withReplicaSet();
 
     /**
      * Stands in for the artifact code of the setting nanopub in fixtures.
@@ -213,6 +228,44 @@ class TaskTest {
         clearQueue();
     }
 
+    /**
+     * What the tasks of the trust calculation leave behind for the next one: the staged
+     * accounts and agents, and the server info, each in a fixed order.
+     */
+    private Map<String, List<Document>> trustCalculationState() {
+        Map<String, List<Document>> state = new HashMap<>();
+        for (String name : List.of("accounts_loading", "agents_loading", Collection.SERVER_INFO.toString())) {
+            state.put(name, collection(name).find(session).sort(Sorts.ascending("_id")).into(new ArrayList<>()));
+        }
+        return state;
+    }
+
+    /**
+     * Runs a task, puts part of what it wrote back the way a run that failed part-way would
+     * have left it, and runs it again. A task that does not run in a transaction is run again
+     * on top of a failed run (issue #238), so the second run has to come to the same result as
+     * the first, and must not queue the successor the first one queued already.
+     */
+    private void assertRunningAgainCompletesAPartialRun(Task task, Runnable undoPartOfTheRun) throws Exception {
+        assertFalse(task.runAsTransaction(), "only a task without a transaction is run again on top of its own writes");
+        clearQueue();
+        Task.runTask(task, task.asDocument());
+        Map<String, List<Document>> result = trustCalculationState();
+        List<String> queued = queuedActions();
+        assertEquals(1, queued.size());
+
+        undoPartOfTheRun.run();
+        Task.runTask(task, task.asDocument());
+
+        assertEquals(result, trustCalculationState());
+        assertEquals(queued, queuedActions(), "the successor is queued once");
+    }
+
+    private void setStatusOf(String collectionName, Document filter, EntryStatus status) {
+        collection(collectionName).updateMany(session, filter,
+                new Document("$set", new Document("status", status.getValue())));
+    }
+
     // ------------------------------------------------------- INIT_DB / config
 
     @Test
@@ -242,7 +295,10 @@ class TaskTest {
         assertNull(RegistryDB.getValue(session, Collection.SERVER_INFO.toString(), "coverageTypes"));
         assertNull(RegistryDB.getValue(session, Collection.SERVER_INFO.toString(), "coverageAgents"));
 
-        assertEquals(RegistryDB.collection(Collection.TASKS.toString()).find(session).sort(Sorts.descending("not-before")).first().getString("action"), Task.LOAD_SETTING.asDocument().getString("action"));
+        // The queue holds the LOAD_CONFIG that INIT_DB scheduled and the LOAD_SETTING that
+        // LOAD_CONFIG scheduled. Both can carry the same not-before millisecond, so the queue
+        // is checked by what is in it, not by its order.
+        assertEquals(List.of(Task.LOAD_CONFIG.name(), Task.LOAD_SETTING.name()), queuedActions().stream().sorted().toList());
     }
 
     @Test
@@ -354,6 +410,39 @@ class TaskTest {
         assertEquals(1, all("accounts_loading").size());
     }
 
+    /**
+     * Seeded as 'toLoad' on every cycle, explicit pubkeys were that again after every release,
+     * and none was ever published (issue #241).
+     */
+    @Test
+    void seedTrustStateKeepsWhatTheLoaderMadeOfExplicitPubkeysWhenTrustCalculationIsDisabled() throws Exception {
+        bootstrap();
+        fakeEnv.addVariable("REGISTRY_ENABLE_TRUST_CALCULATION", "false")
+                .addVariable("REGISTRY_COVERAGE_AGENTS", "PK1:500 PK2:900 PK3:100").build();
+        AgentFilter.init();
+        seed(Collection.ACCOUNTS.toString(), new Document("agent", "").append("pubkey", "PK1")
+                .append("status", EntryStatus.loaded.getValue()).append("depth", 0).append("quota", 500));
+        // PK2 holds ten nanopubs, which was its quota until it was configured higher.
+        seed(Collection.ACCOUNTS.toString(), new Document("agent", "").append("pubkey", "PK2")
+                .append("status", EntryStatus.capped.getValue()).append("depth", 0).append("quota", 10));
+        seed("lists", new Document("pubkey", "PK2").append("type", "$").append("maxPosition", 9L));
+        setStatus(ServerStatus.updating);
+        clearQueue();
+
+        Task.runTask(Task.INIT_COLLECTIONS, Task.INIT_COLLECTIONS.asDocument());
+        runQueuedSuccessor(Task.INIT_COLLECTIONS, Task.SEED_TRUST_STATE);
+
+        assertEquals(EntryStatus.loaded.getValue(), one("accounts_loading", new Document("pubkey", "PK1")).getString("status"));
+        Document pk2 = one("accounts_loading", new Document("pubkey", "PK2"));
+        assertEquals(EntryStatus.capped.getValue(), pk2.getString("status"));
+        assertEquals(900, pk2.getInteger("quota"));
+        assertEquals(true, pk2.get(Task.RESUME_LOAD), "the rest of PK2 is to be loaded");
+        assertEquals(EntryStatus.toLoad.getValue(), one("accounts_loading", new Document("pubkey", "PK3")).getString("status"));
+        assertEquals(2, getValue(session, Collection.SERVER_INFO.toString(), "accountsNewlyToLoad"),
+                "PK2 and PK3 are handed to the loader");
+        assertEquals(List.of(Task.FINALIZE_TRUST_STATE.name()), queuedActions());
+    }
+
     @Test
     void initCollectionsSeedsTheRootFromTheAgentIntroCollection() throws Exception {
         bootstrap();
@@ -389,6 +478,66 @@ class TaskTest {
         Document next = queuedTask(Task.LOAD_DECLARATIONS);
         assertNotNull(next);
         assertEquals(1, next.getInteger("depth"), "the iteration starts one level below the root");
+    }
+
+
+    private Nanopub seededAgentIndex;
+
+    /**
+     * Prepares the run of SEED_TRUST_STATE that INIT_COLLECTIONS queues, and returns its task
+     * document.
+     */
+    private Document queuedSeedTrustState() throws Exception {
+        bootstrap();
+        useTestSuiteSettingFile();
+        RegistryDB.setValue(session, Collection.SETTING.toString(), "current", SETTING_ID);
+        seededAgentIndex = seedTestSuiteNanopub(AGENT_INDEX_AC);
+        setStatus(ServerStatus.coreLoading);
+        clearQueue();
+        Task.runTask(Task.INIT_COLLECTIONS, Task.INIT_COLLECTIONS.asDocument());
+        Document seedTask = queuedTask(Task.SEED_TRUST_STATE);
+        assertNotNull(seedTask);
+        return seedTask;
+    }
+
+    private void assertSeededOnce() throws Exception {
+        assertEquals(1, all("trustPaths_loading").size(), "one root trust path");
+        assertEquals(1.0, one("trustPaths_loading", new Document("_id", "$")).getDouble("ratio"), 1e-12);
+        assertEquals(1, all("accounts_loading").size(), "one root account");
+        int elementCount = IndexUtils.castToIndex(seededAgentIndex).getElements().size();
+        assertEquals(elementCount, all("endorsements_loading").size(), "one endorsement per element of the intro collection");
+        assertEquals(List.of(Task.LOAD_DECLARATIONS.name()), queuedActions(), "and the next step queued once");
+    }
+
+    /**
+     * SEED_TRUST_STATE's writes are not rolled back when it fails, and it is then run again
+     * (issue #238). A run that fails after its last write, e.g. while the task is being
+     * removed from the queue, leaves everything in place: the next run must not trip over it.
+     */
+    @Test
+    void seedTrustStateCanBeRunAgainAfterItsWritesWereMade() throws Exception {
+        Document seedTask = queuedSeedTrustState();
+
+        Task.runTask(Task.SEED_TRUST_STATE, seedTask);
+        Task.runTask(Task.SEED_TRUST_STATE, seedTask);
+
+        assertSeededOnce();
+    }
+
+    /**
+     * A run that fails after inserting the root trust path, its first write, used to leave a
+     * task that failed on that same insert every time it was run again (issue #238).
+     */
+    @Test
+    void seedTrustStateCompletesARunThatFailedAfterItsFirstWrite() throws Exception {
+        Document seedTask = queuedSeedTrustState();
+        seed("trustPaths_loading", new Document("_id", "$").append("sorthash", "")
+                .append("agent", "$").append("pubkey", "$").append("depth", 0)
+                .append("ratio", 1.0d).append("type", "extended"));
+
+        Task.runTask(Task.SEED_TRUST_STATE, seedTask);
+
+        assertSeededOnce();
     }
 
     // ------------------------------------------------------ LOAD_DECLARATIONS
@@ -459,10 +608,162 @@ class TaskTest {
         assertEquals(2, all("trustEdges").size());
         assertEquals(1, all("accounts_loading").stream()
                 .filter(d -> agent.equals(d.getString("agent"))).count());
-        // The second pass sees the same creation time, which is not strictly newer, so the
-        // recorded name is left as it was.
+        // The second pass meets the very same introduction, which does not take precedence
+        // over itself, so the recorded name is left as it was.
         assertEquals(Utils.extractIntroName(new IntroNanopub(introNp)),
                 one("accounts_loading", new Document("agent", agent)).getString("name"));
+    }
+
+    private static final IRI INTRODUCED = SimpleValueFactory.getInstance().createIRI("http://example.org/introduced");
+
+    private static KeyPair introducedKey;
+
+    /**
+     * Stores an introduction of {@link #INTRODUCED} that declares one and the same key each
+     * time, with the given name (or none) and creation time.
+     */
+    private Nanopub storeIntro(String name, long createdAt) throws Exception {
+        return storeIntro(name, creator -> creator.addTimestamp(new Date(createdAt)));
+    }
+
+    /**
+     * Adds the creation time to an introduction that {@link #storeIntro(String, Timestamping)}
+     * makes.
+     */
+    private interface Timestamping {
+        void addTo(NanopubCreator creator) throws Exception;
+    }
+
+    /**
+     * Stores an introduction of {@link #INTRODUCED} that declares one and the same key each
+     * time, with the given name (or none), and its creation time written as given.
+     */
+    private Nanopub storeIntro(String name, Timestamping timestamping) throws Exception {
+        if (introducedKey == null) {
+            KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+            generator.initialize(2048);
+            introducedKey = generator.generateKeyPair();
+        }
+        SimpleValueFactory vf = SimpleValueFactory.getInstance();
+        NanopubCreator creator = new NanopubCreator("http://example.org/intro" + System.nanoTime() + "/");
+        IRI keyDeclaration = vf.createIRI(creator.getNanopubUri() + "key");
+        creator.addAssertionStatement(keyDeclaration, NPX.DECLARED_BY, INTRODUCED);
+        creator.addAssertionStatement(keyDeclaration, NPX.HAS_ALGORITHM, vf.createLiteral("RSA"));
+        creator.addAssertionStatement(keyDeclaration, NPX.HAS_PUBLIC_KEY,
+                vf.createLiteral(Base64.getEncoder().encodeToString(introducedKey.getPublic().getEncoded())));
+        if (name != null) {
+            creator.addAssertionStatement(INTRODUCED, vf.createIRI("http://xmlns.com/foaf/0.1/name"), vf.createLiteral(name));
+        }
+        creator.addProvenanceStatement(vf.createIRI("http://www.w3.org/ns/prov#wasAttributedTo"), INTRODUCED);
+        creator.addPubinfoStatement(vf.createIRI("http://purl.org/dc/terms/creator"), INTRODUCED);
+        timestamping.addTo(creator);
+        Nanopub intro = SignNanopub.signAndTransform(creator.finalizeNanopub(),
+                new TransformContext(SignatureAlgorithm.RSA, introducedKey, INTRODUCED, false, false, false));
+        assertTrue(RegistryDB.loadNanopub(session, intro));
+        return intro;
+    }
+
+    /**
+     * Runs LOAD_DECLARATIONS over the given introductions, endorsed in the given order, and
+     * returns the account they declare.
+     */
+    private Document accountDeclaredBy(Nanopub... introsInOrder) throws Exception {
+        for (String c : List.of("accounts_loading", "endorsements_loading", "trustEdges")) {
+            collection(c).deleteMany(session, new Document());
+        }
+        clearQueue();
+        for (Nanopub intro : introsInOrder) {
+            seedIntroEndorsement(TrustyUriUtils.getArtifactCode(intro.getUri().stringValue()), SETTING_ID);
+        }
+        Task.runTask(Task.LOAD_DECLARATIONS, Task.LOAD_DECLARATIONS.asDocument().append("depth", 1));
+        Document account = one("accounts_loading", new Document("agent", INTRODUCED.stringValue()));
+        assertNotNull(account, "the introductions declare an account");
+        return account;
+    }
+
+    private static void assertTakenFrom(Nanopub intro, String name, Document account) {
+        assertEquals(intro.getUri().stringValue(), account.getString("introNanopub"));
+        assertEquals(name, account.getString("name"));
+        assertEquals(SimpleTimestampPattern.getCreationTime(intro).getTime(), account.getDate("nameCreatedAt"),
+                "name, creation time and introduction come from the same one introduction");
+    }
+
+    /**
+     * An account's name, name timestamp and introduction are published, so which of several
+     * introductions they are taken from must not depend on the order the endorsements happen
+     * to be processed in: that order is not fixed from one cycle to the next, and a choice
+     * that flipped with it would publish a new trust state each time (issue #223).
+     */
+    @Test
+    void loadDeclarationsTakesTheLaterIntroductionWhateverTheOrder() throws Exception {
+        prepareLoadingCollections();
+        Nanopub earlier = storeIntro("Earlier Name", 1_600_000_000_000L);
+        Nanopub later = storeIntro("Later Name", 1_700_000_000_000L);
+
+        assertTakenFrom(later, "Later Name", accountDeclaredBy(earlier, later));
+        assertTakenFrom(later, "Later Name", accountDeclaredBy(later, earlier));
+    }
+
+    /**
+     * The registry stores an introduction whose creation time is typed {@code xsd:dateTime}
+     * but does not parse. Reading that time throws, and an endorsement of such an
+     * introduction must not stop the trust calculation (issue #244): the introduction counts
+     * as undated instead.
+     */
+    @Test
+    void loadDeclarationsTakesAnIntroductionWithAMalformedTimestampAsUndated() throws Exception {
+        prepareLoadingCollections();
+        SimpleValueFactory vf = SimpleValueFactory.getInstance();
+        Nanopub malformed;
+        // nanopub-java refuses to sign a nanopublication with an ill-typed literal, but ones
+        // signed before it did, or signed by other tools, exist, and the registry stores them.
+        // Signing here is made to skip that check to get one.
+        try (MockedStatic<NanopubUtils> utils = mockStatic(NanopubUtils.class, Mockito.CALLS_REAL_METHODS)) {
+            utils.when(() -> NanopubUtils.getIllTypedLiteralStatements(any())).thenReturn(List.of());
+            malformed = storeIntro("Malformed Name", creator -> creator.addPubinfoStatement(
+                    vf.createIRI("http://purl.org/dc/terms/created"),
+                    vf.createLiteral("the day before yesterday", vf.createIRI("http://www.w3.org/2001/XMLSchema#dateTime"))));
+        }
+        assertThrows(IllegalArgumentException.class, () -> SimpleTimestampPattern.getCreationTime(malformed),
+                "the timestamp does not parse");
+
+        Document account = accountDeclaredBy(malformed);
+        assertEquals(malformed.getUri().stringValue(), account.getString("introNanopub"));
+        assertEquals("Malformed Name", account.getString("name"));
+        assertNull(account.get("nameCreatedAt"), "the introduction counts as undated");
+        assertEquals(EntryStatus.retrieved.getValue(),
+                one("endorsements_loading", new Document()).getString("status"),
+                "the endorsement is processed like any other");
+
+        // As undated, it ranks behind a dated introduction, whatever the order.
+        Nanopub dated = storeIntro("Dated Name", 1_600_000_000_000L);
+        assertTakenFrom(dated, "Dated Name", accountDeclaredBy(malformed, dated));
+        assertTakenFrom(dated, "Dated Name", accountDeclaredBy(dated, malformed));
+    }
+
+    @Test
+    void loadDeclarationsBreaksATieBetweenIntroductionsWhateverTheOrder() throws Exception {
+        prepareLoadingCollections();
+        // Created at the same time: the one with the smaller URI is taken.
+        Nanopub one = storeIntro("One Name", 1_700_000_000_000L);
+        Nanopub other = storeIntro("Other Name", 1_700_000_000_000L);
+        boolean oneFirst = one.getUri().stringValue().compareTo(other.getUri().stringValue()) < 0;
+        Nanopub expected = oneFirst ? one : other;
+        String expectedName = oneFirst ? "One Name" : "Other Name";
+
+        assertTakenFrom(expected, expectedName, accountDeclaredBy(one, other));
+        assertTakenFrom(expected, expectedName, accountDeclaredBy(other, one));
+    }
+
+    @Test
+    void loadDeclarationsPrefersAnIntroductionWithANameWhateverTheOrder() throws Exception {
+        prepareLoadingCollections();
+        Nanopub named = storeIntro("A Name", 1_600_000_000_000L);
+        // Later, but it gives no name.
+        Nanopub unnamed = storeIntro(null, 1_700_000_000_000L);
+
+        assertTakenFrom(named, "A Name", accountDeclaredBy(named, unnamed));
+        assertTakenFrom(named, "A Name", accountDeclaredBy(unnamed, named));
     }
 
     @Test
@@ -573,6 +874,95 @@ class TaskTest {
         assertEquals(1, account.getInteger("depth"));
     }
 
+
+    /**
+     * EXPAND_TRUST_PATHS's writes are not rolled back when it fails, and it is then run again
+     * (issue #238). A run that fails after inserting some of an account's child paths used to
+     * fail on the same inserts every time it was run again.
+     */
+    @Test
+    void expandTrustPathsCompletesARunThatInsertedSomeChildPaths() throws Exception {
+        prepareLoadingCollections();
+        seedRootTrustPath(1.0);
+        seedTrustEdge("B", "Q1", false);
+        seedTrustEdge("B", "Q2", false);
+        seedTrustEdge("C", "R", false);
+        // What the failed run had inserted before it stopped:
+        seed("trustPaths_loading", new Document("_id", "$ C|R").append("sorthash", "x")
+                .append("agent", "C").append("pubkey", "R").append("depth", 1)
+                .append("ratio", 0.45).append("type", "extended"));
+
+        Task.runTask(Task.EXPAND_TRUST_PATHS, Task.EXPAND_TRUST_PATHS.asDocument().append("depth", 1));
+
+        assertEquals(4, all("trustPaths_loading").size(), "the root and its three children, once each");
+        assertEquals(0.225, one("trustPaths_loading", new Document("_id", "$ B|Q1")).getDouble("ratio"), 1e-12);
+        assertEquals(0.225, one("trustPaths_loading", new Document("_id", "$ B|Q2")).getDouble("ratio"), 1e-12);
+        assertEquals(0.45, one("trustPaths_loading", new Document("_id", "$ C|R")).getDouble("ratio"), 1e-12);
+        assertEquals(0.1, one("trustPaths_loading", new Document("_id", "$")).getDouble("ratio"), 1e-12);
+        assertEquals(EntryStatus.expanded.getValue(),
+                one("accounts_loading", new Document("agent", "$")).getString("status"));
+    }
+
+    /**
+     * A run that fails after marking an account's trust path as expanded, but before marking
+     * the account, has handed out the path's ratio already. Running it again must not do that
+     * a second time, nor expand another of the account's paths (issue #238).
+     */
+    @Test
+    void expandTrustPathsDoesNotExpandAnAccountASecondTime() throws Exception {
+        prepareLoadingCollections();
+        // Account A|P was reached over two paths; only the one with the higher ratio is expanded.
+        seed("accounts_loading", new Document("agent", "A").append("pubkey", "P")
+                .append("status", EntryStatus.visited.getValue()).append("depth", 1));
+        seedTrustPath("$ A|P", 1, 0.5, "extended");
+        seedTrustPath("$ X|Y A|P", 1, 0.3, "extended");
+        seed("trustEdges", new Document("fromAgent", "A").append("fromPubkey", "P")
+                .append("toAgent", "D").append("toPubkey", "S")
+                .append("source", "RAsourceNanopub").append("invalidated", false));
+        Task.runTask(Task.EXPAND_TRUST_PATHS, Task.EXPAND_TRUST_PATHS.asDocument().append("depth", 2));
+        assertEquals(0.45, one("trustPaths_loading", new Document("_id", "$ A|P D|S")).getDouble("ratio"), 1e-12);
+
+        // As the failed run would have left it: the path is marked, the account is not, and
+        // nothing is queued yet.
+        collection("accounts_loading").updateOne(session, new Document("agent", "A"),
+                new Document("$set", new Document("status", EntryStatus.visited.getValue())));
+        clearQueue();
+
+        Task.runTask(Task.EXPAND_TRUST_PATHS, Task.EXPAND_TRUST_PATHS.asDocument().append("depth", 2));
+
+        Document expandedPath = one("trustPaths_loading", new Document("_id", "$ A|P"));
+        assertEquals("primary", expandedPath.getString("type"));
+        assertEquals(0.05, expandedPath.getDouble("ratio"), 1e-12, "the self share is taken once");
+        assertEquals(0.45, one("trustPaths_loading", new Document("_id", "$ A|P D|S")).getDouble("ratio"), 1e-12);
+        assertEquals("extended", one("trustPaths_loading", new Document("_id", "$ X|Y A|P")).getString("type"),
+                "the account's other path is not expanded");
+        assertNull(one("trustPaths_loading", new Document("_id", "$ X|Y A|P D|S")));
+        Document account = one("accounts_loading", new Document("agent", "A"));
+        assertEquals(EntryStatus.expanded.getValue(), account.getString("status"));
+        assertEquals(1, account.getInteger("depth"), "and the account stays at its depth");
+        assertEquals(List.of(Task.LOAD_CORE.name()), queuedActions());
+    }
+
+    /**
+     * A run that fails after queuing its successor, e.g. while the task is being removed from
+     * the queue, must not queue a second one when it is run again: the rest of the cycle would
+     * run twice (issue #238).
+     */
+    @Test
+    void expandTrustPathsQueuesItsSuccessorOnce() throws Exception {
+        prepareLoadingCollections();
+        seedRootTrustPath(1.0);
+        seedTrustEdge("B", "Q", false);
+        Document expandTask = Task.EXPAND_TRUST_PATHS.asDocument().append("depth", 1);
+
+        Task.runTask(Task.EXPAND_TRUST_PATHS, expandTask);
+        Task.runTask(Task.EXPAND_TRUST_PATHS, expandTask);
+
+        assertEquals(List.of(Task.LOAD_CORE.name()), queuedActions());
+        assertEquals(0.1, one("trustPaths_loading", new Document("_id", "$")).getDouble("ratio"), 1e-12);
+        assertEquals(0.9, one("trustPaths_loading", new Document("_id", "$ B|Q")).getDouble("ratio"), 1e-12);
+    }
+
     // ------------------------------------------------------------- LOAD_CORE
 
     @Test
@@ -647,6 +1037,87 @@ class TaskTest {
         assertEquals(1, queuedTask(Task.LOAD_CORE).getInteger("load-count"));
     }
 
+    /**
+     * An account reached over several paths of its depth is tested against the minimum ratio on
+     * the best of them, the one EXPAND_TRUST_PATHS expands at the next depth, as in IDEBT's
+     * frontier selection. It used to be tested on whichever path MongoDB returned first (issue
+     * #124). The weak path has the smaller sorthash, so that neither the order of insertion nor
+     * that of the index on the trust paths puts the strong one first.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void loadCoreTestsTheBestPathOfAnAccountAgainstTheMinimumRatio(boolean weakPathStoredFirst) throws Exception {
+        prepareLoadingCollections();
+        seed("accounts_loading", new Document("agent", "A").append("pubkey", "P")
+                .append("status", EntryStatus.seen.getValue()).append("depth", 2));
+        Document weakPath = new Document("_id", "$ X|1 A|P").append("sorthash", "a")
+                .append("agent", "A").append("pubkey", "P").append("depth", 2)
+                .append("ratio", 1e-12).append("type", "extended");
+        Document strongPath = new Document("_id", "$ Y|1 A|P").append("sorthash", "b")
+                .append("agent", "A").append("pubkey", "P").append("depth", 2)
+                .append("ratio", 0.2).append("type", "extended");
+        for (Document path : weakPathStoredFirst ? List.of(weakPath, strongPath) : List.of(strongPath, weakPath)) {
+            seed("trustPaths_loading", path);
+        }
+
+        Task.runTask(Task.LOAD_CORE, Task.LOAD_CORE.asDocument().append("depth", 2).append("load-count", 0));
+
+        assertEquals(EntryStatus.visited.getValue(),
+                one("accounts_loading", new Document("agent", "A")).getString("status"));
+    }
+
+    /**
+     * An account that LOAD_CORE skipped at one depth, for a path below the minimum ratio or for
+     * having no path there, is considered again at a later depth that gives it a path. IDEBT's
+     * frontier at a depth takes every account its paths of that depth reach that has not been
+     * expanded. A skipped account used to stay skipped for good, even when it was reached later
+     * over a path with more ratio, or over its first valid trust edge (issue #124).
+     */
+    @Test
+    void aSkippedAccountIsConsideredAgainAtALaterDepthThatGivesItAPath() throws Exception {
+        prepareLoadingCollections();
+        // A, loaded at depth 1, endorses B, C and D. At depth 1, B was skipped for a weak path, C
+        // for having no path (it was reached over an invalidated edge only), and D was expanded.
+        seed("accounts_loading", new Document("agent", "A").append("pubkey", "P")
+                .append("status", EntryStatus.visited.getValue()).append("depth", 1));
+        seedTrustPath("$ A|P", 1, 0.5, "extended");
+        seed("accounts_loading", new Document("agent", "B").append("pubkey", "Q")
+                .append("status", EntryStatus.skipped.getValue()).append("depth", 1));
+        seed("trustPaths_loading", new Document("_id", "$ X|1 B|Q").append("sorthash", "$ X|1 B|Q")
+                .append("agent", "B").append("pubkey", "Q").append("depth", 1)
+                .append("ratio", 1e-12).append("type", "extended"));
+        seed("accounts_loading", new Document("agent", "C").append("pubkey", "R")
+                .append("status", EntryStatus.skipped.getValue()).append("depth", 1));
+        seed("accounts_loading", new Document("agent", "D").append("pubkey", "S")
+                .append("status", EntryStatus.expanded.getValue()).append("depth", 1));
+        for (String to : List.of("B|Q", "C|R", "D|S")) {
+            seed("trustEdges", new Document("fromAgent", "A").append("fromPubkey", "P")
+                    .append("toAgent", to.split("\\|")[0]).append("toPubkey", to.split("\\|")[1])
+                    .append("source", "RAsourceNanopub").append("invalidated", false));
+        }
+
+        Task.runTask(Task.EXPAND_TRUST_PATHS, Task.EXPAND_TRUST_PATHS.asDocument().append("depth", 2));
+
+        for (String agent : List.of("B", "C")) {
+            Document account = one("accounts_loading", new Document("agent", agent));
+            assertEquals(EntryStatus.seen.getValue(), account.getString("status"), agent);
+            assertEquals(2, account.getInteger("depth"), agent);
+        }
+        Document expandedAccount = one("accounts_loading", new Document("agent", "D"));
+        assertEquals(EntryStatus.expanded.getValue(), expandedAccount.getString("status"),
+                "an account expanded already is not considered again");
+        assertEquals(1, expandedAccount.getInteger("depth"));
+
+        // LOAD_CORE at depth 2 then tests them on their new paths, which pass, and loads them.
+        for (int i = 0; queuedTask(Task.LOAD_CORE) != null; i++) {
+            assertTrue(i < 10, "LOAD_CORE comes to an end");
+            runQueuedSuccessor(Task.EXPAND_TRUST_PATHS, Task.LOAD_CORE);
+        }
+        assertEquals(EntryStatus.visited.getValue(), one("accounts_loading", new Document("agent", "B")).getString("status"));
+        assertEquals(EntryStatus.visited.getValue(), one("accounts_loading", new Document("agent", "C")).getString("status"));
+        assertEquals(2, queuedTask(Task.FINISH_ITERATION).getInteger("load-count"));
+    }
+
     // -------------------------------------------------------- FINISH_ITERATION
 
     @Test
@@ -688,9 +1159,13 @@ class TaskTest {
     }
 
     private void seedTrustPath(String id, int depth, double ratio) {
+        seedTrustPath(id, depth, ratio, "primary");
+    }
+
+    private void seedTrustPath(String id, int depth, double ratio, String type) {
         seed("trustPaths_loading", new Document("_id", id).append("sorthash", id)
                 .append("agent", "A").append("pubkey", "P").append("depth", depth)
-                .append("ratio", ratio).append("type", "primary"));
+                .append("ratio", ratio).append("type", type));
     }
 
     @Test
@@ -722,6 +1197,44 @@ class TaskTest {
         Document account = one("accounts_loading", new Document("agent", "A"));
         assertEquals(0.5, account.getDouble("ratio"), 1e-12, "the ratio still accumulates over both paths");
         assertEquals(1, account.getInteger("pathCount"));
+    }
+
+    /**
+     * A primary path has already been reduced to the self share when it was expanded; an
+     * extended path never is, so the self share has to be applied when it is scored (issue #196).
+     */
+    @Test
+    void calculateTrustScoresAppliesTheSelfShareToExtendedPaths() throws Exception {
+        prepareLoadingCollections();
+        seedExpandedAccount();
+        seedTrustPath("$ X|1 A|P", 2, 0.05, "primary");
+        seedTrustPath("$ Y|1 A|P", 2, 0.5, "extended");
+
+        Task.runTask(Task.CALCULATE_TRUST_SCORES, Task.CALCULATE_TRUST_SCORES.asDocument());
+
+        Document account = one("accounts_loading", new Document("agent", "A"));
+        assertEquals(0.05 + 0.5 * Task.SELF_SHARE, account.getDouble("ratio"), 1e-12,
+                "the extended path counts only its self share, the primary one its stored ratio");
+        assertEquals(2, account.getInteger("pathCount"));
+    }
+
+    @Test
+    void calculateTrustScoresCountsIndependentPathsInOrderOfEffectiveRatio() throws Exception {
+        prepareLoadingCollections();
+        seedExpandedAccount();
+        // Effective ratios: primary 0.01, then 0.005 and 0.004 for the extended paths. Taken in
+        // that order the primary path claims X and Y, and both extended paths overlap with it.
+        // Ordered by stored ratio instead, the extended paths would come first and two of the
+        // three would count as independent.
+        seedTrustPath("$ X|1 Y|2 A|P", 3, 0.01, "primary");
+        seedTrustPath("$ Z|1 Y|2 A|P", 3, 0.05, "extended");
+        seedTrustPath("$ X|1 W|2 A|P", 3, 0.04, "extended");
+
+        Task.runTask(Task.CALCULATE_TRUST_SCORES, Task.CALCULATE_TRUST_SCORES.asDocument());
+
+        Document account = one("accounts_loading", new Document("agent", "A"));
+        assertEquals(0.019, account.getDouble("ratio"), 1e-12);
+        assertEquals(1, account.getInteger("pathCount"), "the primary path leads its depth group");
     }
 
     @Test
@@ -779,6 +1292,188 @@ class TaskTest {
                 "the configured quota wins over the ratio-derived one, bounds and all");
     }
 
+    @Test
+    void calculateTrustScoresCompletesARunThatFailedPartway() throws Exception {
+        prepareLoadingCollections();
+        seedExpandedAccount();
+        seedTrustPath("$ X|1 A|P", 2, 0.25);
+        seed("accounts_loading", new Document("agent", "B").append("pubkey", "Q")
+                .append("status", EntryStatus.expanded.getValue()).append("depth", 1));
+        seed("trustPaths_loading", new Document("_id", "$ Y|1 B|Q").append("sorthash", "$ Y|1 B|Q")
+                .append("agent", "B").append("pubkey", "Q").append("depth", 2)
+                .append("ratio", 0.5).append("type", "primary"));
+
+        // The failed run got as far as account A.
+        assertRunningAgainCompletesAPartialRun(Task.CALCULATE_TRUST_SCORES, () ->
+                collection("accounts_loading").updateOne(session, new Document("agent", "B"), new Document()
+                        .append("$set", new Document("status", EntryStatus.expanded.getValue()))
+                        .append("$unset", new Document("ratio", "").append("pathCount", "").append("quota", ""))));
+    }
+
+    // ----------------------------------------------------- quota grants (#220)
+
+    private static final IRI SOMEONE = SimpleValueFactory.getInstance().createIRI("http://example.org/someone");
+
+    private static KeyPair authorityKey;
+
+    /**
+     * Publishes a grant of the given quota for the given account, signed with a key that is
+     * then configured as this registry's one quota authority, and stores it the way the
+     * loaders do: on the "$" list and the type lists of its pubkey.
+     *
+     * @return the pubkey hash of the authority
+     */
+    private String storeGrant(String agent, String pubkeyHash, int quota) throws Exception {
+        if (authorityKey == null) {
+            KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+            generator.initialize(2048);
+            authorityKey = generator.generateKeyPair();
+        }
+        SimpleValueFactory vf = SimpleValueFactory.getInstance();
+        NanopubCreator creator = new NanopubCreator("http://example.org/grant" + System.nanoTime() + "/");
+        IRI subject = vf.createIRI(creator.getNanopubUri() + "grant");
+        creator.addAssertionStatement(subject, QuotaGrant.FOR_AGENT, vf.createIRI(agent));
+        creator.addAssertionStatement(subject, QuotaGrant.HAS_PUBLIC_KEY_HASH, vf.createLiteral(pubkeyHash));
+        creator.addAssertionStatement(subject, QuotaGrant.HAS_QUOTA, vf.createLiteral(quota));
+        creator.addProvenanceStatement(vf.createIRI("http://www.w3.org/ns/prov#wasAttributedTo"), SOMEONE);
+        creator.addPubinfoStatement(vf.createIRI("http://purl.org/dc/terms/creator"), SOMEONE);
+        creator.addPubinfoStatement(NPX.HAS_NANOPUB_TYPE, QuotaGrant.QUOTA_GRANT);
+        creator.addTimestampNow();
+        Nanopub grant = SignNanopub.signAndTransform(creator.finalizeNanopub(),
+                new TransformContext(SignatureAlgorithm.RSA, authorityKey, SOMEONE, false, false, false));
+        String authority = Utils.getHash(RegistryDB.getPubkey(grant));
+        assertTrue(RegistryDB.loadNanopub(session, grant, authority, "$"));
+        fakeEnv.addVariable("REGISTRY_QUOTA_AUTHORITIES", authority).build();
+        AgentFilter.init();
+        return authority;
+    }
+
+    /** The account the grant tests are about: a grant names an agent IRI and a pubkey hash. */
+    private static final String GRANTEE_AGENT = "http://example.org/grantee";
+    private static final String GRANTEE = "403d674304853131343af2fd56c48a808c8754d0a7aa32ffb35aa0960cdbd97b";
+
+    /** An expanded account of the grantee with a negligible trust path. */
+    private void seedExpandedGrantee() {
+        seed("accounts_loading", new Document("agent", GRANTEE_AGENT).append("pubkey", GRANTEE)
+                .append("status", EntryStatus.expanded.getValue()).append("depth", 1));
+        seed("trustPaths_loading", new Document("_id", "$ X|1 " + GRANTEE_AGENT + "|" + GRANTEE).append("sorthash", "x")
+                .append("agent", GRANTEE_AGENT).append("pubkey", GRANTEE).append("depth", 2)
+                .append("ratio", 1e-9).append("type", "primary"));
+    }
+
+    @Test
+    void calculateTrustScoresAppliesAGrantedQuota() throws Exception {
+        prepareLoadingCollections();
+        storeGrant(GRANTEE_AGENT, GRANTEE, 20000);
+        seedExpandedGrantee();
+
+        Task.runTask(Task.CALCULATE_TRUST_SCORES, Task.CALCULATE_TRUST_SCORES.asDocument());
+
+        Document account = one("accounts_loading", new Document("agent", GRANTEE_AGENT));
+        assertEquals(20000, account.getInteger("quota"), "the granted quota replaces the ratio-derived one");
+    }
+
+    @Test
+    void calculateTrustScoresPrefersAnExplicitEntryOverAGrant() throws Exception {
+        prepareLoadingCollections();
+        fakeEnv.addVariable("REGISTRY_COVERAGE_AGENTS", "viaSetting " + GRANTEE + ":250000").build();
+        storeGrant(GRANTEE_AGENT, GRANTEE, 20000);
+        seedExpandedGrantee();
+
+        Task.runTask(Task.CALCULATE_TRUST_SCORES, Task.CALCULATE_TRUST_SCORES.asDocument());
+
+        Document account = one("accounts_loading", new Document("agent", GRANTEE_AGENT));
+        assertEquals(250000, account.getInteger("quota"),
+                "the operator's own configuration has the final say on their instance");
+    }
+
+    /**
+     * A grant is for one account. Another agent declaring the same key does not come by the
+     * quota that way.
+     */
+    @Test
+    void calculateTrustScoresLeavesAGrantForAnotherAgentOfTheSameKeyAside() throws Exception {
+        prepareLoadingCollections();
+        storeGrant("http://example.org/someone-else", GRANTEE, 20000);
+        seedExpandedGrantee();
+
+        Task.runTask(Task.CALCULATE_TRUST_SCORES, Task.CALCULATE_TRUST_SCORES.asDocument());
+
+        Document account = one("accounts_loading", new Document("agent", GRANTEE_AGENT));
+        assertEquals(1000, account.getInteger("quota"), "the ratio-derived quota, here the minimum, stays");
+    }
+
+    /**
+     * A grant sets a quota and approves nothing: an account the trust network does not reach
+     * is not created by it, and neither is one for the authority that signed it.
+     */
+    @Test
+    void aGrantCreatesNoAccount() throws Exception {
+        prepareLoadingCollections();
+        String authority = storeGrant(GRANTEE_AGENT, GRANTEE, 20000);
+
+        Task.runTask(Task.CALCULATE_TRUST_SCORES, Task.CALCULATE_TRUST_SCORES.asDocument());
+        clearQueue();
+        Task.runTask(Task.DETERMINE_UPDATES, Task.DETERMINE_UPDATES.asDocument());
+
+        assertNull(one("accounts_loading", new Document("pubkey", GRANTEE)));
+        assertNull(one("accounts_loading", new Document("pubkey", authority)));
+    }
+
+    /**
+     * Nor does a grant lift an account the trust network leaves contested or skipped: those
+     * carry no quota, and a grant does not decide whose key it is.
+     */
+    @Test
+    void aGrantLeavesAContestedOrSkippedAccountAsItIs() throws Exception {
+        prepareLoadingCollections();
+        seed("accounts_loading", new Document("agent", GRANTEE_AGENT).append("pubkey", GRANTEE)
+                .append("status", EntryStatus.contested.getValue()));
+        seed("accounts_loading", new Document("agent", "B").append("pubkey", GRANTEE)
+                .append("status", EntryStatus.skipped.getValue()));
+        storeGrant(GRANTEE_AGENT, GRANTEE, 20000);
+
+        Task.runTask(Task.DETERMINE_UPDATES, Task.DETERMINE_UPDATES.asDocument());
+
+        List<Document> accounts = collection("accounts_loading").find(session, new Document("pubkey", GRANTEE)).into(new ArrayList<>());
+        assertEquals(2, accounts.size(), "no account is added next to them");
+        assertEquals(EntryStatus.contested.getValue(), one("accounts_loading", new Document("agent", GRANTEE_AGENT)).getString("status"));
+        assertEquals(EntryStatus.skipped.getValue(), one("accounts_loading", new Document("agent", "B")).getString("status"));
+    }
+
+    /**
+     * An explicit entry is no different with the trust network on: it sets the quota of an
+     * account the network reaches, and is honoured for publishing by {@link AgentFilter},
+     * but it is not turned into an account without an agent.
+     */
+    @Test
+    void determineUpdatesCreatesNoAccountForAnExplicitPubkey() throws Exception {
+        prepareLoadingCollections();
+        fakeEnv.addVariable("REGISTRY_COVERAGE_AGENTS", "viaSetting PK1:500").build();
+        AgentFilter.init();
+
+        Task.runTask(Task.DETERMINE_UPDATES, Task.DETERMINE_UPDATES.asDocument());
+
+        assertNull(one("accounts_loading", new Document("pubkey", "PK1")));
+    }
+
+    @Test
+    void seedTrustStateSeedsNoGrantedAccountWhenTrustCalculationIsDisabled() throws Exception {
+        bootstrap();
+        String authority = storeGrant(GRANTEE_AGENT, GRANTEE, 20000);
+        fakeEnv.addVariable("REGISTRY_ENABLE_TRUST_CALCULATION", "false").build();
+        setStatus(ServerStatus.coreLoading);
+        clearQueue();
+
+        Task.runTask(Task.INIT_COLLECTIONS, Task.INIT_COLLECTIONS.asDocument());
+        runQueuedSuccessor(Task.INIT_COLLECTIONS, Task.SEED_TRUST_STATE);
+
+        // Without a trust network there is no approved account for a grant to apply to.
+        assertNull(one("accounts_loading", new Document("pubkey", GRANTEE)));
+        assertNull(one("accounts_loading", new Document("pubkey", authority)));
+        assertEquals(List.of(Task.FINALIZE_TRUST_STATE.name()), queuedActions());
+    }
+
     // ------------------------------------------------------- AGGREGATE_AGENTS
 
     private void seedProcessedAccount(String agent, String pubkey, int pathCount, double ratio, String name) {
@@ -828,13 +1523,48 @@ class TaskTest {
         assertEquals("Alice", one("agents_loading", new Document("agent", "A")).getString("name"));
     }
 
+    @Test
+    void aggregateAgentsCompletesARunThatFailedPartway() throws Exception {
+        prepareLoadingCollections();
+        seedProcessedAccount("A", "P1", 2, 0.25, "Alice");
+        seedProcessedAccount("A", "P2", 4, 0.5, "Alice");
+        seedProcessedAccount("B", "Q", 1, 0.125, "Bob");
+
+        assertRunningAgainCompletesAPartialRun(Task.AGGREGATE_AGENTS, () -> {
+            // The failed run wrote both agents, marked one key of A, and stopped before it
+            // marked the key of B.
+            setStatusOf("accounts_loading", new Document("pubkey", "P2"), EntryStatus.processed);
+            setStatusOf("accounts_loading", new Document("agent", "B"), EntryStatus.processed);
+        });
+
+        Document agent = one("agents_loading", new Document("agent", "A"));
+        assertEquals(2, agent.getInteger("accountCount"), "the key the failed run marked counts as well");
+        assertEquals(0.75, agent.getDouble("totalRatio"), 1e-12);
+    }
+
     // --------------------------------------------------------- ASSIGN_PUBKEYS
+
+    /**
+     * Seeds an account as CALCULATE_TRUST_SCORES and AGGREGATE_AGENTS leave it, with the trust
+     * path every account they score has: it was expanded along it.
+     */
+    private void seedAggregatedAccount(String agent, String pubkey) {
+        seed("accounts_loading", new Document("agent", agent).append("pubkey", pubkey)
+                .append("status", EntryStatus.aggregated.getValue()));
+        seedTrustPathTo(agent, pubkey, 0.05, "primary");
+    }
+
+    private void seedTrustPathTo(String agent, String pubkey, double ratio, String type) {
+        String id = "$ X|1 " + agent + "|" + pubkey;
+        seed("trustPaths_loading", new Document("_id", id).append("sorthash", id)
+                .append("agent", agent).append("pubkey", pubkey).append("depth", 2)
+                .append("ratio", ratio).append("type", type));
+    }
 
     @Test
     void assignPubkeysApprovesUniquelyClaimedKeys() throws Exception {
         prepareLoadingCollections();
-        seed("accounts_loading", new Document("agent", "A").append("pubkey", "P")
-                .append("status", EntryStatus.aggregated.getValue()));
+        seedAggregatedAccount("A", "P");
 
         Task.runTask(Task.ASSIGN_PUBKEYS, Task.ASSIGN_PUBKEYS.asDocument());
 
@@ -847,16 +1577,86 @@ class TaskTest {
     void assignPubkeysContestsKeysClaimedByMoreThanOneAgent() throws Exception {
         prepareLoadingCollections();
         // The same key declared by two agents cannot be attributed to either of them.
-        seed("accounts_loading", new Document("agent", "A").append("pubkey", "P")
-                .append("status", EntryStatus.aggregated.getValue()));
-        seed("accounts_loading", new Document("agent", "B").append("pubkey", "P")
-                .append("status", EntryStatus.aggregated.getValue()));
+        seedAggregatedAccount("A", "P");
+        seedAggregatedAccount("B", "P");
 
         Task.runTask(Task.ASSIGN_PUBKEYS, Task.ASSIGN_PUBKEYS.asDocument());
 
         for (Document d : all("accounts_loading")) {
             assertEquals(EntryStatus.contested.getValue(), d.getString("status"));
         }
+    }
+
+    @Test
+    void assignPubkeysApprovesAKeyWhoseOtherClaimantNoTrustPathReaches() throws Exception {
+        prepareLoadingCollections();
+        // B declares A's key too, but no trust path reaches B, e.g. because B was reached over
+        // an invalidated edge only: LOAD_CORE skipped it for having no path. As in IDEBT, where
+        // only the agents a trust path reaches count (A_k), it does not contest the key (#256).
+        seedAggregatedAccount("A", "P");
+        seed("accounts_loading", new Document("agent", "B").append("pubkey", "P")
+                .append("status", EntryStatus.skipped.getValue()).append("depth", 2));
+
+        Task.runTask(Task.ASSIGN_PUBKEYS, Task.ASSIGN_PUBKEYS.asDocument());
+
+        assertEquals(EntryStatus.approved.getValue(),
+                one("accounts_loading", new Document("agent", "A")).getString("status"));
+        assertEquals(EntryStatus.skipped.getValue(),
+                one("accounts_loading", new Document("agent", "B")).getString("status"),
+                "an account no trust path reaches keeps its status");
+    }
+
+    @Test
+    void assignPubkeysContestsAKeyAlsoClaimedByAnAccountReachedBelowTheMinimumRatio() throws Exception {
+        prepareLoadingCollections();
+        // B's path is too weak for its core to be loaded, but it is a trust path, and IDEBT
+        // counts every agent a trust path reaches with the key.
+        seedAggregatedAccount("A", "P");
+        seed("accounts_loading", new Document("agent", "B").append("pubkey", "P")
+                .append("status", EntryStatus.skipped.getValue()).append("depth", 2));
+        seedTrustPathTo("B", "P", 1e-12, "extended");
+
+        Task.runTask(Task.ASSIGN_PUBKEYS, Task.ASSIGN_PUBKEYS.asDocument());
+
+        for (Document d : all("accounts_loading")) {
+            assertEquals(EntryStatus.contested.getValue(), d.getString("status"), d.getString("agent"));
+        }
+    }
+
+    @Test
+    void assignPubkeysContestsAKeyClaimedByTwoReachedAccountsAndLeavesAThirdWithoutAPath() throws Exception {
+        prepareLoadingCollections();
+        seedAggregatedAccount("A", "P");
+        seedAggregatedAccount("B", "P");
+        seed("accounts_loading", new Document("agent", "C").append("pubkey", "P")
+                .append("status", EntryStatus.skipped.getValue()).append("depth", 2));
+
+        Task.runTask(Task.ASSIGN_PUBKEYS, Task.ASSIGN_PUBKEYS.asDocument());
+
+        assertEquals(EntryStatus.contested.getValue(), one("accounts_loading", new Document("agent", "A")).getString("status"));
+        assertEquals(EntryStatus.contested.getValue(), one("accounts_loading", new Document("agent", "B")).getString("status"));
+        assertEquals(EntryStatus.skipped.getValue(), one("accounts_loading", new Document("agent", "C")).getString("status"));
+    }
+
+    @Test
+    void assignPubkeysCompletesARunThatFailedPartway() throws Exception {
+        prepareLoadingCollections();
+        for (String[] account : new String[][]{{"A", "P"}, {"B", "P"}, {"C", "R"}}) {
+            seedAggregatedAccount(account[0], account[1]);
+        }
+        // D claims R without a path: the second run must not count it either.
+        seed("accounts_loading", new Document("agent", "D").append("pubkey", "R")
+                .append("status", EntryStatus.skipped.getValue()).append("depth", 2));
+
+        assertRunningAgainCompletesAPartialRun(Task.ASSIGN_PUBKEYS, () -> {
+            // The failed run marked one of the two accounts that claim P, and did not get to R.
+            setStatusOf("accounts_loading", new Document("agent", "B"), EntryStatus.aggregated);
+            setStatusOf("accounts_loading", new Document("agent", "C"), EntryStatus.aggregated);
+        });
+
+        assertEquals(EntryStatus.contested.getValue(), one("accounts_loading", new Document("agent", "B")).getString("status"));
+        assertEquals(EntryStatus.approved.getValue(), one("accounts_loading", new Document("agent", "C")).getString("status"));
+        assertEquals(EntryStatus.skipped.getValue(), one("accounts_loading", new Document("agent", "D")).getString("status"));
     }
 
     // ------------------------------------------------------- DETERMINE_UPDATES
@@ -871,7 +1671,68 @@ class TaskTest {
 
         assertEquals(EntryStatus.toLoad.getValue(),
                 one("accounts_loading", new Document("agent", "A")).getString("status"));
+        assertEquals(1, newlyToLoad(), "the account is handed to the loader in this cycle");
         assertEquals(List.of(Task.FINALIZE_TRUST_STATE.name()), queuedActions());
+    }
+
+    private Object newlyToLoad() {
+        return getValue(session, Collection.SERVER_INFO.toString(), "accountsNewlyToLoad");
+    }
+
+    /**
+     * An account holds publication back only in the cycle that hands it to the loader. One
+     * that was waiting before has had its cycle, whether it takes long or cannot be loaded.
+     */
+    @Test
+    void determineUpdatesDoesNotCountAnAccountThatWasWaitingAlready() throws Exception {
+        prepareLoadingCollections();
+        seed("accounts_loading", new Document("agent", "A").append("pubkey", "P")
+                .append("status", EntryStatus.approved.getValue()));
+        seed(Collection.ACCOUNTS.toString(), new Document("agent", "A").append("pubkey", "P")
+                .append("status", EntryStatus.toLoad.getValue()));
+
+        Task.runTask(Task.DETERMINE_UPDATES, Task.DETERMINE_UPDATES.asDocument());
+
+        assertEquals(EntryStatus.toLoad.getValue(),
+                one("accounts_loading", new Document("agent", "A")).getString("status"));
+        assertEquals(0, newlyToLoad());
+    }
+
+    /**
+     * Under quota enforcement the loader passes over an approved account that the agent filter
+     * does not cover. Staged as 'toLoad', the status of an account that is not servable yet,
+     * it would be that again in every cycle, and a fresh registry would never publish its first
+     * trust state (issue #242). Nor is it a reason to hold any other state back.
+     */
+    @Test
+    void determineUpdatesStagesAnAccountTheLoaderPassesOverAsSkipped() throws Exception {
+        prepareLoadingCollections();
+        TestUtils.clearStaticFields(AgentFilter.class, Map.of("enforceQuota", true, "viaSetting", false));
+        seed("accounts_loading", new Document("agent", "A").append("pubkey", "P")
+                .append("status", EntryStatus.approved.getValue()).append("quota", 1000));
+
+        Task.runTask(Task.DETERMINE_UPDATES, Task.DETERMINE_UPDATES.asDocument());
+
+        assertEquals(EntryStatus.skipped.getValue(),
+                one("accounts_loading", new Document("agent", "A")).getString("status"));
+        assertEquals(0, newlyToLoad());
+    }
+
+    /**
+     * LOAD_FULL attends to the synthetic root whatever the agent filter says, so it is staged
+     * for loading as before.
+     */
+    @Test
+    void determineUpdatesStagesTheRootForLoadingOnARegistryThatCoversOnlySomeAgents() throws Exception {
+        prepareLoadingCollections();
+        TestUtils.clearStaticFields(AgentFilter.class, Map.of("enforceQuota", true, "viaSetting", false));
+        seed("accounts_loading", new Document("agent", "$").append("pubkey", "$")
+                .append("status", EntryStatus.approved.getValue()));
+
+        Task.runTask(Task.DETERMINE_UPDATES, Task.DETERMINE_UPDATES.asDocument());
+
+        assertEquals(EntryStatus.toLoad.getValue(),
+                one("accounts_loading", new Document("agent", "$")).getString("status"));
     }
 
     @Test
@@ -887,6 +1748,7 @@ class TaskTest {
         // Its nanopubs are already in the registry, so there is nothing to fetch.
         assertEquals(EntryStatus.loaded.getValue(),
                 one("accounts_loading", new Document("agent", "A")).getString("status"));
+        assertEquals(0, newlyToLoad());
     }
 
     /**
@@ -906,10 +1768,17 @@ class TaskTest {
 
         Task.runTask(Task.DETERMINE_UPDATES, Task.DETERMINE_UPDATES.asDocument());
 
-        assertEquals(EntryStatus.capped.getValue(),
-                one("accounts_loading", new Document("agent", "A")).getString("status"));
+        Document staged = one("accounts_loading", new Document("agent", "A"));
+        assertEquals(EntryStatus.capped.getValue(), staged.getString("status"));
+        assertFalse(staged.containsKey(Task.RESUME_LOAD), "there is nothing more to load");
+        assertEquals(0, newlyToLoad());
     }
 
+    /**
+     * A capped account whose quota has grown stays capped, and so in the published trust
+     * state, while LOAD_FULL loads the rest. Staged as 'toLoad' it dropped out of that state
+     * until it was loaded (issue #242).
+     */
     @Test
     void determineUpdatesLetsACappedAccountResumeOnceItsQuotaGrows() throws Exception {
         prepareLoadingCollections();
@@ -922,15 +1791,50 @@ class TaskTest {
 
         Task.runTask(Task.DETERMINE_UPDATES, Task.DETERMINE_UPDATES.asDocument());
 
-        assertEquals(EntryStatus.toLoad.getValue(),
-                one("accounts_loading", new Document("agent", "A")).getString("status"),
+        Document staged = one("accounts_loading", new Document("agent", "A"));
+        assertEquals(EntryStatus.capped.getValue(), staged.getString("status"));
+        assertEquals(true, staged.get(Task.RESUME_LOAD),
                 "there is room again, so LOAD_FULL has to pick it up and load the rest");
+        assertEquals(1, newlyToLoad(), "which makes it an account handed to the loader in this cycle");
+    }
+
+    @Test
+    void determineUpdatesDoesNotCountAResumedAccountTwice() throws Exception {
+        prepareLoadingCollections();
+        seed("accounts_loading", new Document("agent", "A").append("pubkey", "P")
+                .append("status", EntryStatus.approved.getValue()).append("quota", 50));
+        // The previous cycle marked it, and LOAD_FULL has not got to it yet.
+        seed(Collection.ACCOUNTS.toString(), new Document("agent", "A").append("pubkey", "P")
+                .append("status", EntryStatus.capped.getValue()).append("quota", 50).append(Task.RESUME_LOAD, true));
+        seed("lists", new Document("pubkey", "P").append("type", "$").append("maxPosition", 9L));
+
+        Task.runTask(Task.DETERMINE_UPDATES, Task.DETERMINE_UPDATES.asDocument());
+
+        assertEquals(true, one("accounts_loading", new Document("agent", "A")).get(Task.RESUME_LOAD));
+        assertEquals(0, newlyToLoad());
+    }
+
+    @Test
+    void determineUpdatesCompletesARunThatFailedPartway() throws Exception {
+        prepareLoadingCollections();
+        seed("accounts_loading", new Document("agent", "A").append("pubkey", "P")
+                .append("status", EntryStatus.approved.getValue()));
+        seed("accounts_loading", new Document("agent", "B").append("pubkey", "Q")
+                .append("status", EntryStatus.approved.getValue()));
+
+        assertRunningAgainCompletesAPartialRun(Task.DETERMINE_UPDATES, () -> {
+            // The failed run staged A and stopped before B and before recording the count.
+            setStatusOf("accounts_loading", new Document("agent", "B"), EntryStatus.approved);
+            collection(Collection.SERVER_INFO.toString()).deleteOne(session, new Document("_id", "accountsNewlyToLoad"));
+        });
+
+        assertEquals(2, newlyToLoad(), "the account the failed run staged counts as well");
     }
 
     // --------------------------------------------------- FINALIZE_TRUST_STATE
 
     @Test
-    void finalizeTrustStateHandsTheComputedHashToReleaseData() throws Exception {
+    void finalizeTrustStateRecordsTheTimeAndHandsOverToReleaseData() throws Exception {
         prepareLoadingCollections();
         seed("accounts_loading", new Document("agent", "A").append("pubkey", "P")
                 .append("status", EntryStatus.approved.getValue()));
@@ -941,29 +1845,70 @@ class TaskTest {
         assertNotNull(getValue(session, Collection.SERVER_INFO.toString(), "lastTrustStateUpdate"));
         Document next = queuedTask(Task.RELEASE_DATA);
         assertNotNull(next);
-        assertEquals(RegistryDB.calculateTrustStateHash(session), next.getString("newTrustStateHash"));
-        assertNull(next.getString("previousTrustStateHash"), "there is no previous state on the first cycle");
+        // The hash is taken where the snapshot is written, from the data that is stored (#223).
+        assertFalse(next.containsKey("newTrustStateHash"), "no hash is computed ahead of the release");
     }
 
-    // ------------------------------------------------------------ RELEASE_DATA
+    // ------------------------------------- RELEASE_DATA / PUBLISH_TRUST_STATE
+
+    private static Document accountA() {
+        return new Document("agent", "A").append("pubkey", "P")
+                .append("status", EntryStatus.loaded.getValue()).append("depth", 1)
+                .append("name", "Alice").append("pathCount", 2).append("ratio", 0.5).append("quota", 1000);
+    }
+
+    private static Document accountB(EntryStatus status) {
+        return new Document("agent", "B").append("pubkey", "Q")
+                .append("status", status.getValue()).append("depth", 1);
+    }
 
     /**
      * Seeds a complete loading state ready to be published.
      */
     private void seedReleasableState() {
-        seed("accounts_loading", new Document("agent", "A").append("pubkey", "P")
-                .append("status", EntryStatus.loaded.getValue()).append("depth", 1)
-                .append("name", "Alice").append("pathCount", 2).append("ratio", 0.5).append("quota", 1000));
-        // The synthetic root and staging accounts are internal and must stay out of snapshots.
+        seedReleasableState(accountA(), accountB(EntryStatus.toLoad));
+    }
+
+    /**
+     * Seeds a complete loading state with the given accounts, as a trust cycle leaves it
+     * behind. Can be called again after a release, for the cycle that follows.
+     */
+    private void seedReleasableState(Document... accounts) {
+        IndexInitializer.initLoadingCollections(session);
+        for (Document account : accounts) {
+            seed("accounts_loading", account);
+        }
+        // The synthetic root is internal and must stay out of snapshots.
         seed("accounts_loading", new Document("agent", "$").append("pubkey", "$")
                 .append("status", EntryStatus.approved.getValue()).append("depth", 0));
-        seed("accounts_loading", new Document("agent", "B").append("pubkey", "Q")
-                .append("status", EntryStatus.toLoad.getValue()).append("depth", 1));
         seedTrustPath("$ A|P", 1, 0.5);
         seed("agents_loading", new Document("agent", "A").append("accountCount", 1)
                 .append("avgPathCount", 2.0).append("totalRatio", 0.5));
         seed("endorsements_loading", new Document("agent", "A").append("pubkey", "P")
                 .append("endorsedNanopub", "RAxyz").append("status", EntryStatus.retrieved.getValue()));
+    }
+
+    /**
+     * Runs the end of a trust cycle on what is in the loading collections.
+     */
+    private void releaseAndPublish() throws Exception {
+        Task.runTask(Task.RELEASE_DATA, Task.RELEASE_DATA.asDocument());
+        runQueuedSuccessor(Task.RELEASE_DATA, Task.PUBLISH_TRUST_STATE);
+    }
+
+    private String publishedHash() {
+        return (String) getValue(session, Collection.SERVER_INFO.toString(), "trustStateHash");
+    }
+
+    private Object publishedCounter() {
+        return getValue(session, Collection.SERVER_INFO.toString(), "trustStateCounter");
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Document> snapshotAccounts(String hash) {
+        Document snapshot = one(Collection.TRUST_STATE_SNAPSHOTS.toString(), new Document("_id", hash));
+        assertNotNull(snapshot, "there is a snapshot for the published hash");
+        return (List<Document>) snapshot.get("accounts");
     }
 
     @Test
@@ -975,9 +1920,7 @@ class TaskTest {
         setStatus(ServerStatus.coreLoading);
         seedReleasableState();
 
-        Task.runTask(Task.RELEASE_DATA,
-                Task.RELEASE_DATA.asDocument().append("newTrustStateHash", "hash1"));
-        runQueuedSuccessor(Task.RELEASE_DATA, Task.PUBLISH_TRUST_STATE);
+        releaseAndPublish();
 
         // The *_loading collections become the live ones.
         assertEquals(3, all(Collection.ACCOUNTS.toString()).size());
@@ -986,17 +1929,32 @@ class TaskTest {
         assertEquals(1, all("endorsements").size());
         assertFalse(RegistryDB.hasCollection("accounts_loading"));
 
-        assertEquals("hash1", getValue(session, Collection.SERVER_INFO.toString(), "trustStateHash"));
-        assertEquals(1L, getValue(session, Collection.SERVER_INFO.toString(), "trustStateCounter"));
+        String hash = publishedHash();
+        assertNotNull(hash);
+        assertEquals(1L, publishedCounter());
         assertEquals(1, all("debug_trustPaths").size());
 
-        Document snapshot = one(Collection.TRUST_STATE_SNAPSHOTS.toString(), new Document("_id", "hash1"));
+        Document snapshot = one(Collection.TRUST_STATE_SNAPSHOTS.toString(), new Document("_id", hash));
         assertNotNull(snapshot);
         @SuppressWarnings("unchecked")
         List<Document> snapshotAccounts = (List<Document>) snapshot.get("accounts");
+        @SuppressWarnings("unchecked")
+        List<Document> snapshotEdges = (List<Document>) snapshot.get("edges");
         assertEquals(1, snapshotAccounts.size(), "only servable accounts are published");
         assertEquals("P", snapshotAccounts.getFirst().getString("pubkey"));
         assertEquals("Alice", snapshotAccounts.getFirst().getString("name"));
+        // The hash is that of the content stored under it, which is what makes it cover
+        // everything that is published (#223).
+        assertEquals(hash, RegistryDB.calculateTrustStateHash(snapshotAccounts, snapshotEdges));
+
+        // The network hash is the trust paths alone, and travels with the snapshot.
+        String networkHash = Utils.getHash("$ A|P (primary)\n");
+        assertEquals(networkHash, getValue(session, Collection.SERVER_INFO.toString(), "trustNetworkHash"));
+        assertEquals(networkHash, snapshot.getString("trustNetworkHash"));
+        // So does the debug row, whose text lists those paths (#245).
+        Document debugRow = all("debug_trustPaths").getFirst();
+        assertEquals(hash, debugRow.getString("trustStateHash"), "the debug row names the trust state it belongs to");
+        assertEquals(networkHash, debugRow.getString("trustNetworkHash"), "and the network its trust paths make up");
 
         // Core loading is finished, but the full backlog has not been fetched yet.
         assertEquals(ServerStatus.coreReady.toString(), getValue(session, Collection.SERVER_INFO.toString(), "status"));
@@ -1006,17 +1964,21 @@ class TaskTest {
     @Test
     void releaseDataSkipsTheSnapshotWhenTheTrustStateIsUnchanged() throws Exception {
         prepareLoadingCollections();
+        fakeEnv.addVariable("REGISTRY_PERFORM_FULL_LOAD", "false").build();
         setStatus(ServerStatus.updating);
         seedReleasableState();
-        RegistryDB.setValue(session, Collection.SERVER_INFO.toString(), "trustStateHash", "hash1");
+        releaseAndPublish();
+        String hash = publishedHash();
 
-        Task.runTask(Task.RELEASE_DATA, Task.RELEASE_DATA.asDocument()
-                .append("newTrustStateHash", "hash1").append("previousTrustStateHash", "hash1"));
-        runQueuedSuccessor(Task.RELEASE_DATA, Task.PUBLISH_TRUST_STATE);
+        // The next cycle computes the very same state.
+        setStatus(ServerStatus.updating);
+        seedReleasableState();
+        releaseAndPublish();
 
         // Consumers poll the hash; re-emitting an identical state would churn their caches.
-        assertTrue(all(Collection.TRUST_STATE_SNAPSHOTS.toString()).isEmpty());
-        assertEquals(0L, getValue(session, Collection.SERVER_INFO.toString(), "trustStateCounter"));
+        assertEquals(hash, publishedHash());
+        assertEquals(1L, publishedCounter());
+        assertEquals(1, all(Collection.TRUST_STATE_SNAPSHOTS.toString()).size());
         // The collections are still published, and an updating registry returns to ready.
         assertEquals(3, all(Collection.ACCOUNTS.toString()).size());
         assertEquals(ServerStatus.ready.toString(), getValue(session, Collection.SERVER_INFO.toString(), "status"));
@@ -1028,9 +1990,7 @@ class TaskTest {
         setStatus(ServerStatus.coreLoading);
         seedReleasableState();
 
-        Task.runTask(Task.RELEASE_DATA,
-                Task.RELEASE_DATA.asDocument().append("newTrustStateHash", "hash1"));
-        runQueuedSuccessor(Task.RELEASE_DATA, Task.PUBLISH_TRUST_STATE);
+        releaseAndPublish();
 
         // Nothing has ever been published and an account is still waiting for the initial full
         // load, so the computed state is the near-empty bootstrap one: publishing it would hand
@@ -1038,9 +1998,679 @@ class TaskTest {
         // still promoted; only the hash, counter and snapshot are held back until a later cycle
         // finds the load complete.
         assertEquals(3, all(Collection.ACCOUNTS.toString()).size());
-        assertNull(getValue(session, Collection.SERVER_INFO.toString(), "trustStateHash"));
-        assertEquals(0L, getValue(session, Collection.SERVER_INFO.toString(), "trustStateCounter"));
+        assertNull(publishedHash());
+        assertEquals(0L, publishedCounter());
         assertTrue(all(Collection.TRUST_STATE_SNAPSHOTS.toString()).isEmpty());
+        // The network is known all the same, and comparable with other registries.
+        assertEquals(Utils.getHash("$ A|P (primary)\n"), getValue(session, Collection.SERVER_INFO.toString(), "trustNetworkHash"));
+    }
+
+    /**
+     * A change to what is published without any change to the trust paths: a quota set by a
+     * grant or by the operator, or ratios moved by a change to the scoring. The latter left a
+     * registry serving a snapshot that disagreed with its own accounts in 80 ratios and 53
+     * quotas, because the hash was computed from the paths and had not moved (issue #223).
+     */
+    @Test
+    void aChangedQuotaOrRatioIsPublishedThoughNoTrustPathChanged() throws Exception {
+        prepareLoadingCollections();
+        fakeEnv.addVariable("REGISTRY_PERFORM_FULL_LOAD", "false").build();
+        seedReleasableState();
+        releaseAndPublish();
+        String before = publishedHash();
+        Object networkBefore = getValue(session, Collection.SERVER_INFO.toString(), "trustNetworkHash");
+
+        seedReleasableState(accountA().append("quota", 20000), accountB(EntryStatus.toLoad));
+        releaseAndPublish();
+        String withQuota = publishedHash();
+        assertFalse(before.equals(withQuota), "a changed quota is a new trust state");
+        assertEquals(2L, publishedCounter());
+        assertEquals(20000, snapshotAccounts(withQuota).getFirst().getInteger("quota"));
+
+        seedReleasableState(accountA().append("quota", 20000).append("ratio", 0.4), accountB(EntryStatus.toLoad));
+        releaseAndPublish();
+        assertFalse(withQuota.equals(publishedHash()), "a changed ratio is a new trust state");
+        assertEquals(3L, publishedCounter());
+
+        assertEquals(networkBefore, getValue(session, Collection.SERVER_INFO.toString(), "trustNetworkHash"),
+                "the network is the same network throughout");
+    }
+
+    /**
+     * An account enters the published state when it becomes loaded, and that has to be a
+     * change of the state, or it would be left out of it indefinitely (issue #119).
+     */
+    @Test
+    void anAccountBecomingLoadedIsPublished() throws Exception {
+        prepareLoadingCollections();
+        fakeEnv.addVariable("REGISTRY_PERFORM_FULL_LOAD", "false").build();
+        seedReleasableState(accountA(), accountB(EntryStatus.toLoad));
+        releaseAndPublish();
+        String before = publishedHash();
+        assertEquals(1, snapshotAccounts(before).size());
+
+        seedReleasableState(accountA(), accountB(EntryStatus.loaded));
+        releaseAndPublish();
+
+        assertFalse(before.equals(publishedHash()));
+        assertEquals(2, snapshotAccounts(publishedHash()).size());
+    }
+
+    /**
+     * Reaching a quota changes an account's published status without touching a trust path.
+     */
+    @Test
+    void anAccountReachingItsQuotaIsPublished() throws Exception {
+        prepareLoadingCollections();
+        fakeEnv.addVariable("REGISTRY_PERFORM_FULL_LOAD", "false").build();
+        seedReleasableState();
+        releaseAndPublish();
+        String before = publishedHash();
+
+        seedReleasableState(accountA().append("status", EntryStatus.capped.getValue()), accountB(EntryStatus.toLoad));
+        releaseAndPublish();
+
+        assertFalse(before.equals(publishedHash()));
+        assertEquals(EntryStatus.capped.getValue(), snapshotAccounts(publishedHash()).getFirst().getString("status"));
+    }
+
+    /**
+     * RELEASE_DATA is not transactional, and an interrupted run of it queues its successor a
+     * second time. The second run finds the state it computes already recorded.
+     */
+    @Test
+    void publishingTheSameStateTwiceCountsItOnce() throws Exception {
+        prepareLoadingCollections();
+        fakeEnv.addVariable("REGISTRY_PERFORM_FULL_LOAD", "false").build();
+        seedReleasableState();
+        releaseAndPublish();
+        String hash = publishedHash();
+
+        Task.runTask(Task.PUBLISH_TRUST_STATE, Task.PUBLISH_TRUST_STATE.asDocument());
+
+        assertEquals(hash, publishedHash());
+        assertEquals(1L, publishedCounter());
+        assertEquals(1, all(Collection.TRUST_STATE_SNAPSHOTS.toString()).size());
+        assertEquals(1, all("debug_trustPaths").size());
+    }
+
+    /**
+     * The hash is recorded before its snapshot is written. If the task stops in between,
+     * consumers are pointed at a snapshot that does not exist, so the next run has to write
+     * it although the state itself is not new.
+     */
+    @Test
+    void aRecordedStateWithoutASnapshotGetsItsSnapshot() throws Exception {
+        prepareLoadingCollections();
+        fakeEnv.addVariable("REGISTRY_PERFORM_FULL_LOAD", "false").build();
+        seedReleasableState();
+        releaseAndPublish();
+        String hash = publishedHash();
+        collection(Collection.TRUST_STATE_SNAPSHOTS.toString()).deleteMany(session, new Document());
+
+        Task.runTask(Task.PUBLISH_TRUST_STATE, Task.PUBLISH_TRUST_STATE.asDocument());
+
+        assertEquals(1, snapshotAccounts(hash).size());
+        assertEquals(hash, publishedHash());
+        assertEquals(1L, publishedCounter(), "the state is not a new one");
+    }
+
+    private static Document accountA(double ratio) {
+        return accountA().append("ratio", ratio);
+    }
+
+    /**
+     * Seeds what the earlier tasks of a cycle leave behind for its end: the loading
+     * collections, what identifies the cycle, and how many accounts it hands to the loader.
+     */
+    private void seedCycle(String cycle, int newlyToLoad, Document... accounts) {
+        seedReleasableState(accounts);
+        RegistryDB.setValue(session, Collection.SERVER_INFO.toString(), "lastTrustStateUpdate", cycle);
+        RegistryDB.setValue(session, Collection.SERVER_INFO.toString(), "accountsNewlyToLoad", newlyToLoad);
+    }
+
+    /**
+     * Publishes a first trust state with account A alone, on a registry that loads accounts.
+     */
+    private String publishFirstState() throws Exception {
+        prepareLoadingCollections();
+        seedCycle("cycle 1", 0, accountA(0.5));
+        releaseAndPublish();
+        assertEquals(1L, publishedCounter());
+        return publishedHash();
+    }
+
+    /**
+     * A newly approved account stays out of what is published until it is loaded, but it
+     * moves the scores of the accounts next to it in the very cycle that approves it.
+     * Published as they come, that makes two trust states of one event, and every consumer
+     * rebuilds twice. Seen on the live registries: one new account, three changed ratios.
+     */
+    @Test
+    void aNewAccountAndTheScoresItMovesArePublishedAsOneState() throws Exception {
+        String first = publishFirstState();
+
+        // The cycle that approves B: A's ratio has moved, B is waiting to be loaded.
+        seedCycle("cycle 2", 1, accountA(0.25), accountB(EntryStatus.toLoad));
+        releaseAndPublish();
+
+        assertEquals(first, publishedHash(), "nothing is published in this cycle");
+        assertEquals(1L, publishedCounter());
+        assertEquals(1, all(Collection.TRUST_STATE_SNAPSHOTS.toString()).size());
+        assertEquals(ServerStatus.ready.toString(), getValue(session, Collection.SERVER_INFO.toString(), "status"),
+                "the cycle ends as usual");
+        assertNotNull(queuedTask(Task.UPDATE));
+
+        // The next one finds B loaded.
+        clearQueue();
+        seedCycle("cycle 3", 0, accountA(0.25), accountB(EntryStatus.loaded));
+        releaseAndPublish();
+
+        assertFalse(first.equals(publishedHash()));
+        assertEquals(2L, publishedCounter(), "one new state for the one event");
+        List<Document> accounts = snapshotAccounts(publishedHash());
+        assertEquals(2, accounts.size());
+        assertEquals(0.25, accounts.getFirst().getDouble("ratio"), 1e-12);
+        assertEquals(2L, one(Collection.TRUST_STATE_SNAPSHOTS.toString(), new Document("_id", publishedHash())).getLong("trustStateCounter"),
+                "the snapshot carries the counter it is recorded under");
+        assertNull(getValue(session, Collection.SERVER_INFO.toString(), "trustStateHeldBackAt"));
+    }
+
+    private static Document account(String agent, String pubkey, EntryStatus status) {
+        return new Document("agent", agent).append("pubkey", pubkey)
+                .append("status", status.getValue()).append("depth", 1);
+    }
+
+    /**
+     * During a run of approvals, each cycle hands a new account to the loader. An account
+     * that has been loaded by then must not be kept waiting for that: people watch for their
+     * approval, and it is to come in the cycle after their own, as it does without holding
+     * anything back.
+     */
+    @Test
+    void anAccountThatHasBeenLoadedIsNotKeptWaitingByTheNextOne() throws Exception {
+        publishFirstState();
+        // B has been waiting for a while, so this state is published without it.
+        seedCycle("cycle 2", 0, accountA(0.25), accountB(EntryStatus.toLoad));
+        releaseAndPublish();
+        assertEquals(2L, publishedCounter());
+
+        // B is loaded, and C has just been approved.
+        seedCycle("cycle 3", 1, accountA(0.2), accountB(EntryStatus.loaded), account("C", "R", EntryStatus.toLoad));
+        releaseAndPublish();
+
+        assertEquals(3L, publishedCounter(), "published at once, as B comes with it");
+        assertEquals(2, snapshotAccounts(publishedHash()).size());
+    }
+
+    /**
+     * Accounts can keep arriving while none of them gets loaded. Holding back every time
+     * would then publish nothing for as long as that goes on.
+     */
+    @Test
+    void aTrustStateIsNotHeldBackForTwoCyclesInARow() throws Exception {
+        String first = publishFirstState();
+        seedCycle("cycle 2", 1, accountA(0.25), accountB(EntryStatus.toLoad));
+        releaseAndPublish();
+        assertEquals(first, publishedHash());
+
+        // B is still not loaded, and the next account has arrived.
+        seedCycle("cycle 3", 1, accountA(0.2), accountB(EntryStatus.toLoad), account("C", "R", EntryStatus.toLoad));
+        releaseAndPublish();
+
+        assertEquals(2L, publishedCounter(), "published, with what there is by now");
+        assertEquals(1, snapshotAccounts(publishedHash()).size());
+
+        // Whereas the cycle after that may hold back again.
+        String second = publishedHash();
+        seedCycle("cycle 4", 1, accountA(0.1), accountB(EntryStatus.toLoad), account("C", "R", EntryStatus.toLoad),
+                account("D", "S", EntryStatus.toLoad));
+        releaseAndPublish();
+
+        assertEquals(second, publishedHash());
+        assertEquals(2L, publishedCounter());
+    }
+
+    /**
+     * Whether publishing would add an account is read off the recorded snapshot. Without it
+     * that cannot be told, and the state is published.
+     */
+    @Test
+    void nothingIsHeldBackWhenTheRecordedSnapshotIsGone() throws Exception {
+        String first = publishFirstState();
+        collection(Collection.TRUST_STATE_SNAPSHOTS.toString()).deleteMany(session, new Document());
+
+        seedCycle("cycle 2", 1, accountA(0.25), accountB(EntryStatus.toLoad));
+        releaseAndPublish();
+
+        assertFalse(first.equals(publishedHash()));
+        assertEquals(2L, publishedCounter());
+    }
+
+    /**
+     * An interrupted RELEASE_DATA queues the publishing task a second time in the same cycle.
+     * The second run has to decide as the first did, not take the first for the cycle before.
+     */
+    @Test
+    void aSecondRunInTheSameCycleHoldsBackAsTheFirstDid() throws Exception {
+        String first = publishFirstState();
+        seedCycle("cycle 2", 1, accountA(0.25), accountB(EntryStatus.toLoad));
+        releaseAndPublish();
+
+        Task.runTask(Task.PUBLISH_TRUST_STATE, Task.PUBLISH_TRUST_STATE.asDocument());
+
+        assertEquals(first, publishedHash());
+        assertEquals(1L, publishedCounter());
+    }
+
+    /**
+     * An account that was waiting already, because it takes long to load or cannot be loaded,
+     * holds nothing back: other changes are published without it, as they always were.
+     */
+    @Test
+    void anAccountThatWasWaitingAlreadyHoldsNothingBack() throws Exception {
+        String first = publishFirstState();
+
+        seedCycle("cycle 2", 0, accountA(0.25), accountB(EntryStatus.toLoad));
+        releaseAndPublish();
+
+        assertFalse(first.equals(publishedHash()));
+        assertEquals(2L, publishedCounter());
+        assertEquals(1, snapshotAccounts(publishedHash()).size());
+    }
+
+    @Test
+    void nothingIsHeldBackOnARegistryThatDoesNotLoadAccounts() throws Exception {
+        String first = publishFirstState();
+        fakeEnv.addVariable("REGISTRY_PERFORM_FULL_LOAD", "false").build();
+
+        seedCycle("cycle 2", 1, accountA(0.25), accountB(EntryStatus.toLoad));
+        releaseAndPublish();
+
+        assertFalse(first.equals(publishedHash()), "waiting would not get the account loaded");
+        assertEquals(2L, publishedCounter());
+    }
+
+    /**
+     * The count comes from DETERMINE_UPDATES, which a registry without trust calculation does
+     * not run, so an old one can be left behind. It must not hold back a state when no
+     * account is waiting.
+     */
+    @Test
+    void aLeftoverCountHoldsNothingBackWhenNoAccountIsWaiting() throws Exception {
+        String first = publishFirstState();
+
+        seedCycle("cycle 2", 1, accountA(0.25));
+        releaseAndPublish();
+
+        assertFalse(first.equals(publishedHash()));
+        assertEquals(2L, publishedCounter());
+    }
+
+    /**
+     * Runs the end of a trust cycle from DETERMINE_UPDATES on, for the given accounts as the
+     * trust calculation has approved them.
+     */
+    private void runCycleEnd(String cycle, Document... approvedAccounts) throws Exception {
+        seedCycle(cycle, 0, approvedAccounts);
+        Task.runTask(Task.DETERMINE_UPDATES, Task.DETERMINE_UPDATES.asDocument());
+        clearQueue();
+        releaseAndPublish();
+        clearQueue();
+    }
+
+    /**
+     * Runs LOAD_FULL until it has attended to every account waiting for it.
+     */
+    private void runFullLoadPass() throws Exception {
+        for (int i = 0; i < 10; i++) {
+            clearQueue();
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+            if (queuedActions().contains(Task.RUN_OPTIONAL_LOAD.name())) {
+                clearQueue();
+                return;
+            }
+        }
+        fail("the full load pass does not complete");
+    }
+
+    private static Document approved(Document account) {
+        return account.append("status", EntryStatus.approved.getValue());
+    }
+
+    /**
+     * Under quota enforcement, a registry that covers only some agents does not load the
+     * others. Staged as 'toLoad' in every cycle, they kept a fresh registry from ever
+     * publishing its first trust state (issue #242).
+     */
+    @Test
+    void aFreshRegistryThatCoversOnlySomeAgentsPublishesItsFirstTrustState() throws Exception {
+        prepareLoadingCollections();
+        setStatus(ServerStatus.coreLoading);
+        fakeEnv.addVariable("REGISTRY_COVERAGE_AGENTS", "Q:500").build();
+        AgentFilter.init();
+        TestUtils.clearStaticFields(AgentFilter.class, Map.of("enforceQuota", true));
+
+        // A is approved but not covered; B's pubkey Q is.
+        runCycleEnd("cycle 1", approved(accountA()), accountB(EntryStatus.approved).append("quota", 500));
+        assertNull(publishedHash(), "the initial full load has yet to be done");
+
+        runFullLoadPass();
+        runCycleEnd("cycle 2", approved(accountA()), accountB(EntryStatus.approved).append("quota", 500));
+
+        assertNotNull(publishedHash(), "the first trust state is published once B is loaded");
+        assertEquals(List.of(EntryStatus.skipped.getValue(), EntryStatus.loaded.getValue()),
+                snapshotAccounts(publishedHash()).stream().map(d -> d.getString("status")).toList());
+    }
+
+    /**
+     * A capped account whose quota grows is servable all along, so it has to stay in the
+     * published trust state while the rest of it is loaded. Staged as 'toLoad', it dropped out
+     * of that state whenever the one-cycle hold-back did not cover the load (issue #242).
+     */
+    @Test
+    void aCappedAccountStaysInTheTrustStateWhileTheRestOfItIsLoaded() throws Exception {
+        prepareLoadingCollections();
+        TestUtils.clearStaticFields(AgentFilter.class, Map.of("enforceQuota", true));
+        seed("lists", new Document("pubkey", "P").append("type", "$").append("maxPosition", 9L));
+        // A holds ten nanopubs, which is its quota.
+        seedCycle("cycle 1", 0, accountA().append("status", EntryStatus.capped.getValue()).append("quota", 10));
+        releaseAndPublish();
+        clearQueue();
+        assertEquals(1L, publishedCounter());
+
+        // The quota grows to fifty, which hands A to the loader and holds this state back.
+        runCycleEnd("cycle 2", approved(accountA()).append("quota", 50));
+        assertEquals(1L, publishedCounter());
+
+        // The load takes longer than a cycle.
+        runCycleEnd("cycle 3", approved(accountA()).append("quota", 50));
+        assertEquals(2L, publishedCounter());
+        Document published = snapshotAccounts(publishedHash()).getFirst();
+        assertEquals(EntryStatus.capped.getValue(), published.getString("status"), "A is still served");
+        assertEquals(50, published.getInteger("quota"));
+
+        runFullLoadPass();
+        runCycleEnd("cycle 4", approved(accountA()).append("quota", 50));
+        assertEquals(3L, publishedCounter());
+        assertEquals(EntryStatus.loaded.getValue(), snapshotAccounts(publishedHash()).getFirst().getString("status"),
+                "the peers had no more, which leaves A below its new quota");
+    }
+
+    /**
+     * Runs a whole trust cycle on a registry without trust calculation.
+     */
+    private void runCycleWithoutTrustCalculation() throws Exception {
+        clearQueue();
+        Task.runTask(Task.INIT_COLLECTIONS, Task.INIT_COLLECTIONS.asDocument());
+        runQueuedSuccessor(Task.INIT_COLLECTIONS, Task.SEED_TRUST_STATE);
+        runQueuedSuccessor(Task.SEED_TRUST_STATE, Task.FINALIZE_TRUST_STATE);
+        runQueuedSuccessor(Task.FINALIZE_TRUST_STATE, Task.RELEASE_DATA);
+        runQueuedSuccessor(Task.RELEASE_DATA, Task.PUBLISH_TRUST_STATE);
+        clearQueue();
+    }
+
+    /**
+     * Without trust calculation, the explicit pubkeys were seeded as 'toLoad' on every cycle,
+     * so whenever a trust state was published, all of them were left out of it, and a fresh
+     * registry published none at all (issue #241).
+     */
+    @Test
+    void aRegistryWithoutTrustCalculationPublishesItsExplicitPubkeysOnceLoaded() throws Exception {
+        bootstrap();
+        fakeEnv.addVariable("REGISTRY_ENABLE_TRUST_CALCULATION", "false")
+                .addVariable("REGISTRY_COVERAGE_AGENTS", "PK1:500 PK2:900").build();
+        AgentFilter.init();
+        setStatus(ServerStatus.coreLoading);
+
+        runCycleWithoutTrustCalculation();
+        assertNull(publishedHash(), "the initial full load has yet to be done");
+
+        runFullLoadPass();
+        setStatus(ServerStatus.updating);
+        runCycleWithoutTrustCalculation();
+
+        assertNotNull(publishedHash(), "the first trust state is published once the pubkeys are loaded");
+        List<Document> published = snapshotAccounts(publishedHash());
+        assertEquals(List.of("PK1", "PK2"), published.stream().map(d -> d.getString("pubkey")).toList());
+        assertEquals(List.of(EntryStatus.loaded.getValue(), EntryStatus.loaded.getValue()),
+                published.stream().map(d -> d.getString("status")).toList());
+        assertEquals(List.of(500, 900), published.stream().map(d -> d.getInteger("quota")).toList());
+        Object counter = publishedCounter();
+
+        setStatus(ServerStatus.updating);
+        runCycleWithoutTrustCalculation();
+
+        assertEquals(counter, publishedCounter(), "an unchanged cycle publishes nothing new");
+        assertEquals(EntryStatus.loaded.getValue(),
+                one(Collection.ACCOUNTS.toString(), new Document("pubkey", "PK1")).getString("status"));
+    }
+
+    /**
+     * The runner picks the queued task with the smallest 'not-before'. A LOAD_FULL that got in
+     * between would move accounts on before they are published, and what is published would
+     * depend on that timing.
+     */
+    @Test
+    void releaseDataQueuesPublishingAheadOfEverythingElse() throws Exception {
+        prepareLoadingCollections();
+        seedReleasableState();
+        long now = System.currentTimeMillis();
+        Document releaseData = Task.RELEASE_DATA.asDocument().append("not-before", now - 5000);
+        // Became due after RELEASE_DATA, and well before it finished.
+        seed(Collection.TASKS.toString(), Task.LOAD_FULL.asDocument().append("not-before", now - 4999));
+
+        Task.runTask(Task.RELEASE_DATA, releaseData);
+
+        Document next = collection(Collection.TASKS.toString()).find(session).sort(Sorts.ascending("not-before")).first();
+        assertEquals(Task.PUBLISH_TRUST_STATE.name(), next.getString("action"));
+    }
+
+    /**
+     * A registry that computes no trust network has no network hash, and must not go on
+     * showing the one from a time when it did.
+     */
+    @Test
+    void theTrustNetworkHashIsRemovedWhenThereAreNoTrustPaths() throws Exception {
+        prepareLoadingCollections();
+        RegistryDB.setValue(session, Collection.SERVER_INFO.toString(), "trustNetworkHash", "from-an-earlier-configuration");
+        IndexInitializer.initLoadingCollections(session);
+        // An explicit pubkey of a registry without trust calculation, as it is staged once loaded.
+        seed("accounts_loading", new Document("agent", "").append("pubkey", "PK1")
+                .append("status", EntryStatus.loaded.getValue()).append("depth", 0).append("quota", 500));
+
+        releaseAndPublish();
+
+        assertNull(getValue(session, Collection.SERVER_INFO.toString(), "trustNetworkHash"));
+        assertNotNull(publishedHash(), "the accounts are published all the same");
+    }
+
+    // ------------------------------------------------- choice of introduction
+
+    private static Document accountWithIntro(String name, java.util.Date createdAt, String nanopub) {
+        return new Document("agent", "A").append("pubkey", "P")
+                .append("name", name).append("nameCreatedAt", createdAt).append("introNanopub", nanopub);
+    }
+
+    /**
+     * Folds introductions onto an account the way LOAD_DECLARATIONS does, in the given order.
+     */
+    private static Document applyIntros(Document... intros) {
+        Document account = intros[0];
+        for (int i = 1; i < intros.length; i++) {
+            Document intro = intros[i];
+            if (Task.introTakesPrecedence(intro.getString("name"), intro.getDate("nameCreatedAt"),
+                    intro.getString("introNanopub"), account)) {
+                account = intro;
+            }
+        }
+        return account;
+    }
+
+    /**
+     * Name and introduction are published in the trust state. Introductions are met in an
+     * order that depends on how peers list them, so a choice that depended on it could flip
+     * from one cycle to the next and publish a new state each time.
+     */
+    @Test
+    void theChoiceOfIntroductionDoesNotDependOnTheOrderTheyAreMetIn() {
+        java.util.Date earlier = new java.util.Date(1700000000000L);
+        java.util.Date later = new java.util.Date(1700000001000L);
+        List<Document> intros = List.of(
+                accountWithIntro("Named, later", later, "https://w3id.org/np/RAb"),
+                accountWithIntro("Named, later too", later, "https://w3id.org/np/RAa"),
+                accountWithIntro("Named, earlier", earlier, "https://w3id.org/np/RAc"),
+                accountWithIntro("Named, undated", null, "https://w3id.org/np/RAd"),
+                accountWithIntro(null, new java.util.Date(1800000000000L), "https://w3id.org/np/RAe"),
+                accountWithIntro(null, null, "https://w3id.org/np/RAf"));
+
+        // A named introduction before an unnamed one, then the later one, then the smaller URI.
+        String expected = "https://w3id.org/np/RAa";
+        for (int rotation = 0; rotation < intros.size(); rotation++) {
+            List<Document> order = new ArrayList<>(intros);
+            java.util.Collections.rotate(order, rotation);
+            assertEquals(expected, applyIntros(order.toArray(new Document[0])).getString("introNanopub"));
+            java.util.Collections.reverse(order);
+            assertEquals(expected, applyIntros(order.toArray(new Document[0])).getString("introNanopub"));
+        }
+
+        // Without any named introduction: the latest, and an undated one last.
+        assertEquals("https://w3id.org/np/RAe", applyIntros(intros.get(5), intros.get(4)).getString("introNanopub"));
+        assertEquals("https://w3id.org/np/RAe", applyIntros(intros.get(4), intros.get(5)).getString("introNanopub"));
+        // An introduction does not replace itself.
+        assertFalse(Task.introTakesPrecedence("Named, later", later, "https://w3id.org/np/RAb", intros.get(0)));
+    }
+
+    // --------------------------------------------- task runner and transactions
+
+    @Test
+    void theTestDatabaseRunsTransactions() {
+        // The container is a single-node replica set, so the tests below run real transactions.
+        assertTrue(RegistryDB.transactionsSupported());
+    }
+
+    @Test
+    void transactionSupportIsReadFromTheHelloResponse() {
+        assertTrue(RegistryDB.supportsTransactions(new Document("isWritablePrimary", true).append("setName", "rs0")));
+        assertTrue(RegistryDB.supportsTransactions(new Document("isWritablePrimary", true).append("msg", "isdbgrid")));
+        assertFalse(RegistryDB.supportsTransactions(new Document("isWritablePrimary", true)), "a standalone server");
+    }
+
+    /**
+     * Queues the INIT_DB task on a database that is set up already. It sets the server status
+     * and increases the trust state counter before it finds that out and fails.
+     */
+    private Document queueFailingInitDb() throws Exception {
+        bootstrap();
+        setStatus(ServerStatus.ready);
+        clearQueue();
+        Document taskDoc = Task.INIT_DB.asDocument();
+        collection(Collection.TASKS.toString()).insertOne(session, taskDoc);
+        return taskDoc;
+    }
+
+    @Test
+    void aTransactionalTaskThatFailsLeavesNothingBehindAndStaysQueued() throws Exception {
+        Document taskDoc = queueFailingInitDb();
+        Object counter = getValue(session, Collection.SERVER_INFO.toString(), "trustStateCounter");
+
+        try (ClientSession runnerSession = RegistryDB.getClient().startSession()) {
+            assertEquals(1000, Task.runQueuedTask(runnerSession, Task.INIT_DB, taskDoc), "a failed transaction is retried after a pause");
+            assertFalse(runnerSession.hasActiveTransaction());
+        }
+
+        assertEquals(ServerStatus.ready.toString(), getValue(session, Collection.SERVER_INFO.toString(), "status"));
+        assertEquals(counter, getValue(session, Collection.SERVER_INFO.toString(), "trustStateCounter"));
+        assertEquals(List.of(Task.INIT_DB.name()), queuedActions());
+    }
+
+    @Test
+    void aTransactionalTaskCommitsItsWritesWithItsRemovalFromTheQueue() throws Exception {
+        bootstrap();
+        clearQueue();
+        Document taskDoc = Task.FINALIZE_TRUST_STATE.asDocument();
+        collection(Collection.TASKS.toString()).insertOne(session, taskDoc);
+
+        try (ClientSession runnerSession = RegistryDB.getClient().startSession()) {
+            assertEquals(10, Task.runQueuedTask(runnerSession, Task.FINALIZE_TRUST_STATE, taskDoc));
+        }
+
+        assertNotNull(getValue(session, Collection.SERVER_INFO.toString(), "lastTrustStateUpdate"));
+        assertEquals(List.of(Task.RELEASE_DATA.name()), queuedActions());
+    }
+
+    @Test
+    void withoutTransactionsATransactionalTaskRunsWithoutOne() throws Exception {
+        Document taskDoc = queueFailingInitDb();
+        TestUtils.clearStaticFields(RegistryDB.class, Map.of("transactionsSupported", false));
+
+        try (ClientSession runnerSession = RegistryDB.getClient().startSession()) {
+            assertEquals(10, Task.runQueuedTask(runnerSession, Task.INIT_DB, taskDoc));
+        }
+
+        // Nothing rolls back what it wrote before it failed.
+        assertEquals(ServerStatus.launching.toString(), getValue(session, Collection.SERVER_INFO.toString(), "status"));
+        assertEquals(List.of(Task.INIT_DB.name()), queuedActions());
+    }
+
+    // ----------------------------------------------------- restart (issue #250)
+
+    private Document queue(Task task, long notBefore) {
+        Document taskDoc = new Document("not-before", notBefore).append("action", task.name());
+        collection(Collection.TASKS.toString()).insertOne(session, taskDoc);
+        return taskDoc;
+    }
+
+    private List<String> queuedActionsByDueTime() {
+        return collection(Collection.TASKS.toString()).find(session).sort(Sorts.ascending("not-before"))
+                .map(d -> d.getString("action")).into(new ArrayList<>());
+    }
+
+    @Test
+    void aRestartKeepsOneCopyOfTheLoadingLoop() {
+        clearQueue();
+        long now = System.currentTimeMillis();
+        Document dueFirst = queue(Task.CHECK_NEW, now);
+        queue(Task.UPDATE, now + 50);
+        queue(Task.LOAD_FULL, now + 100);
+        queue(Task.LOAD_CORE, now + 150);
+        queue(Task.CHECK_NEW, now + 200);
+        queue(Task.RUN_OPTIONAL_LOAD, now + 300);
+
+        Task.dropDuplicateLoadingLoops(session);
+
+        // The tasks of the trust cycle are not part of the loop and stay.
+        assertEquals(List.of(Task.CHECK_NEW.name(), Task.UPDATE.name(), Task.LOAD_CORE.name()), queuedActionsByDueTime());
+        assertEquals(dueFirst.get("_id"), queuedTask(Task.CHECK_NEW).get("_id"), "the copy due first is kept");
+    }
+
+    @Test
+    void aRestartLeavesASingleLoadingLoopAlone() {
+        clearQueue();
+        long now = System.currentTimeMillis();
+        queue(Task.LOAD_FULL, now);
+        queue(Task.UPDATE, now + 50);
+
+        Task.dropDuplicateLoadingLoops(session);
+
+        assertEquals(List.of(Task.LOAD_FULL.name(), Task.UPDATE.name()), queuedActionsByDueTime());
+    }
+
+    @Test
+    void aLoopTaskStoppedAfterQueuingItsSuccessorRunsAgainAsTheOnlyCopy() throws Exception {
+        prepareLoadingCollections();
+        Document checkNew = queue(Task.CHECK_NEW, System.currentTimeMillis());
+        // Run, but not removed from the queue: the process stopped in between.
+        try (MockedStatic<LegacyConnector> legacy = mockStatic(LegacyConnector.class)) {
+            Task.CHECK_NEW.run(session, checkNew);
+        }
+        assertEquals(List.of(Task.CHECK_NEW.name(), Task.LOAD_FULL.name()), queuedActionsByDueTime(),
+                "two copies of the loop");
+
+        Task.dropDuplicateLoadingLoops(session);
+
+        assertEquals(List.of(Task.CHECK_NEW.name()), queuedActionsByDueTime());
+        assertEquals(checkNew.get("_id"), queuedTask(Task.CHECK_NEW).get("_id"));
     }
 
     // ------------------------------------------------------------------ UPDATE
@@ -1114,6 +2744,25 @@ class TaskTest {
                 one("lists", new Document("pubkey", "P").append("type", NanopubLoader.INTRO_TYPE_HASH)).getString("status"));
         assertNull(one("lists", new Document("pubkey", "P").append("type", "$")),
                 "no follow-up lists are created");
+        assertEquals(List.of(Task.CHECK_NEW.name()), queuedActions());
+    }
+
+    /**
+     * Optional loading takes whole lists of pubkeys that are not approved, which quota
+     * enforcement keeps peer sync from doing (issue #221).
+     */
+    @Test
+    void runOptionalLoadLoadsNothingUnderQuotaEnforcement() throws Exception {
+        prepareLoadingCollections();
+        TestUtils.clearStaticFields(AgentFilter.class, Map.of("enforceQuota", true));
+        seed("lists", new Document("pubkey", "P").append("type", NanopubLoader.INTRO_TYPE_HASH)
+                .append("status", EntryStatus.encountered.getValue()));
+
+        Task.runTask(Task.RUN_OPTIONAL_LOAD, Task.RUN_OPTIONAL_LOAD.asDocument());
+
+        assertEquals(EntryStatus.encountered.getValue(),
+                one("lists", new Document("pubkey", "P").append("type", NanopubLoader.INTRO_TYPE_HASH)).getString("status"));
+        assertNull(one("lists", new Document("pubkey", "P").append("type", "$")));
         assertEquals(List.of(Task.CHECK_NEW.name()), queuedActions());
     }
 
@@ -1256,6 +2905,199 @@ class TaskTest {
         // 'capped' distinguishes "allowed but full" from "not allowed at all".
         assertEquals(EntryStatus.capped.getValue(), account.getString("status"));
         assertEquals(0, account.getInteger("quota"), "the effective quota is recorded on the account");
+    }
+
+    /**
+     * A capped account under a quota that has since grown, as DETERMINE_UPDATES marks it.
+     */
+    private static Document resumedAccount() {
+        return new Document("agent", "A").append("pubkey", "P")
+                .append("status", EntryStatus.capped.getValue()).append("quota", 50).append(Task.RESUME_LOAD, true);
+    }
+
+    @Test
+    void loadFullResumesACappedAccountWhoseQuotaHasGrown() throws Exception {
+        prepareLoadingCollections();
+        setStatus(ServerStatus.ready);
+        TestUtils.clearStaticFields(AgentFilter.class, Map.of("enforceQuota", true));
+        seed(Collection.ACCOUNTS.toString(), resumedAccount());
+        // Ten nanopubs held, under the earlier quota of ten.
+        seed("lists", new Document("pubkey", "P").append("type", "$").append("maxPosition", 9L));
+
+        Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+
+        Document account = one(Collection.ACCOUNTS.toString(), new Document("agent", "A"));
+        // The peers have no more, which leaves it below its new quota.
+        assertEquals(EntryStatus.loaded.getValue(), account.getString("status"));
+        assertFalse(account.containsKey(Task.RESUME_LOAD), "the load it was marked for is done");
+        assertEquals(List.of(Task.LOAD_FULL.name()), queuedActions());
+    }
+
+    @Test
+    void loadFullLoadsAccountsThatAreNotServedYetFirst() throws Exception {
+        prepareLoadingCollections();
+        setStatus(ServerStatus.ready);
+        seed(Collection.ACCOUNTS.toString(), resumedAccount());
+        seed(Collection.ACCOUNTS.toString(), new Document("agent", "B").append("pubkey", "Q")
+                .append("status", EntryStatus.toLoad.getValue()));
+
+        Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+
+        assertEquals(EntryStatus.loaded.getValue(),
+                one(Collection.ACCOUNTS.toString(), new Document("agent", "B")).getString("status"));
+        assertEquals(true, one(Collection.ACCOUNTS.toString(), new Document("agent", "A")).get(Task.RESUME_LOAD),
+                "the account that is served already comes next");
+    }
+
+    /**
+     * Two test suite nanopubs signed with the same key.
+     */
+    private static final List<String> SAME_KEY_ACS = List.of(
+            "RArZHDDWzq3MYkBQ5FyWrhJJnfVYuE6Y9BmipJQVLLjNY", "RAjPRftIBK8ZbR2LausQpdsMbI39_eRe07AZwfHTsm2dY");
+
+    private long listedOnTheFullList(String pubkeyHash) {
+        return collection("listEntries").countDocuments(session, new Document("pubkey", pubkeyHash).append("type", "$"));
+    }
+
+    /**
+     * Nanopubs of a pubkey that was not approved yet are stored without being listed. Once it
+     * is approved, the peers may not list them either, as they stored them the same way.
+     */
+    @Test
+    void loadFullListsTheNanopubsItHoldsForTheAccount() throws Exception {
+        prepareLoadingCollections();
+        setStatus(ServerStatus.ready);
+        String pubkeyHash = null;
+        for (String ac : SAME_KEY_ACS) {
+            pubkeyHash = Utils.getHash(RegistryDB.getPubkey(seedTestSuiteNanopub(ac)));
+        }
+        seed(Collection.ACCOUNTS.toString(), new Document("agent", "A").append("pubkey", pubkeyHash)
+                .append("status", EntryStatus.toLoad.getValue()));
+        seed("lists", new Document("pubkey", pubkeyHash).append("type", "$")
+                .append("status", EntryStatus.encountered.getValue()));
+        assertEquals(0, listedOnTheFullList(pubkeyHash));
+
+        Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+
+        assertEquals(2, listedOnTheFullList(pubkeyHash));
+        assertEquals(EntryStatus.loaded.getValue(),
+                one(Collection.ACCOUNTS.toString(), new Document("agent", "A")).getString("status"));
+    }
+
+    @Test
+    void loadFullListsTheNanopubsItHoldsAsFarAsTheQuotaAllows() throws Exception {
+        prepareLoadingCollections();
+        setStatus(ServerStatus.ready);
+        String pubkeyHash = null;
+        for (String ac : SAME_KEY_ACS) {
+            pubkeyHash = Utils.getHash(RegistryDB.getPubkey(seedTestSuiteNanopub(ac)));
+        }
+        fakeEnv.addVariable("REGISTRY_COVERAGE_AGENTS", "viaSetting " + pubkeyHash + ":1").build();
+        AgentFilter.init();
+        TestUtils.clearStaticFields(AgentFilter.class, Map.of("enforceQuota", true));
+        seed(Collection.ACCOUNTS.toString(), new Document("agent", "A").append("pubkey", pubkeyHash)
+                .append("status", EntryStatus.toLoad.getValue()));
+        seed("lists", new Document("pubkey", pubkeyHash).append("type", "$")
+                .append("status", EntryStatus.encountered.getValue()));
+
+        Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+
+        assertEquals(1, listedOnTheFullList(pubkeyHash));
+        assertEquals(EntryStatus.capped.getValue(),
+                one(Collection.ACCOUNTS.toString(), new Document("agent", "A")).getString("status"));
+    }
+
+    // ---------------------------------------------- order of loading (issue #260)
+
+    @Test
+    void anAccountThatFitsIntoItsQuotaIsLoadedFromTheListOfAllItsNanopubs() {
+        assertEquals(List.of("$"), Task.orderLists(List.of("$"), Map.of("$", 5L, "a", 3L, "b", 2L), 5, t -> false),
+                "which keeps the peer's order, and with it the checksums for skipping ahead");
+    }
+
+    @Test
+    void anAccountThatDoesNotFitIsLoadedFromItsShortestListsOn() {
+        Map<String, Long> sizes = Map.of("$", 10L, "big", 8L, "small", 1L, "mid", 4L,
+                NanopubLoader.INTRO_TYPE_HASH, 3L, "alsoSmall", 1L);
+
+        assertEquals(List.of(NanopubLoader.INTRO_TYPE_HASH, "alsoSmall", "small", "mid", "big", "$"),
+                Task.orderLists(List.of("$"), sizes, 5, t -> t.equals(NanopubLoader.INTRO_TYPE_HASH)),
+                "maintenance lists first, then the shortest on, equal ones by type hash, and the"
+                        + " list of all nanopubs last, for the ones without a type");
+    }
+
+    @Test
+    void theCoveredTypesOfARestrictedRegistryAreLoadedFromTheShortestOn() {
+        assertEquals(List.of("y", "x", "z"),
+                Task.orderLists(List.of("x", "y", "z"), Map.of("y", 1L, "x", 5L, "other", 0L), 100, t -> false),
+                "a type the peer has no list of counts as the longest, and uncovered types are not loaded");
+    }
+
+    /**
+     * Three nanopubs of one pubkey, whose quota takes two: the peer lists them as two short
+     * lists of one each and a long one, and in its list of all nanopubs the one of the long
+     * list comes first.
+     */
+    @Test
+    void loadFullFillsAnAccountThatDoesNotFitFromItsShortestListsOn() throws Exception {
+        prepareLoadingCollections();
+        setStatus(ServerStatus.ready);
+        List<Nanopub> nps = new ArrayList<>();
+        for (String ac : List.of("RArZHDDWzq3MYkBQ5FyWrhJJnfVYuE6Y9BmipJQVLLjNY",
+                "RAjPRftIBK8ZbR2LausQpdsMbI39_eRe07AZwfHTsm2dY", "RAl53C75tDbAoDF0RZzKu1DUVtJbWnV2w9UdHXw-oBmOw")) {
+            nps.add(new NanopubImpl(NanopubTestSuite.getLatest().getByArtifactCode(ac).getFirst().toFile()));
+        }
+        String pubkeyHash = Utils.getHash(RegistryDB.getPubkey(nps.getFirst()));
+        fakeEnv.addVariable("REGISTRY_COVERAGE_AGENTS", "viaSetting " + pubkeyHash + ":2").build();
+        AgentFilter.init();
+        TestUtils.clearStaticFields(AgentFilter.class, Map.of("enforceQuota", true));
+        seed(Collection.ACCOUNTS.toString(), new Document("agent", "A").append("pubkey", pubkeyHash)
+                .append("status", EntryStatus.toLoad.getValue()));
+        seed("lists", new Document("pubkey", pubkeyHash).append("type", "$")
+                .append("status", EntryStatus.encountered.getValue()));
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            loader.when(() -> NanopubLoader.retrieveListSizesFromPeers(pubkeyHash))
+                    .thenReturn(Map.of("$", 3L, "typeA", 1L, "typeB", 1L, "typeC", 5L));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeers(Mockito.eq("typeA"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> java.util.stream.Stream.of(new org.nanopub.jelly.MaybeNanopub(nps.get(0))));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeers(Mockito.eq("typeB"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> java.util.stream.Stream.of(new org.nanopub.jelly.MaybeNanopub(nps.get(1))));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeers(Mockito.eq("typeC"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> java.util.stream.Stream.of(new org.nanopub.jelly.MaybeNanopub(nps.get(2))));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeers(Mockito.eq("$"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> java.util.stream.Stream.of(new org.nanopub.jelly.MaybeNanopub(nps.get(2)),
+                            new org.nanopub.jelly.MaybeNanopub(nps.get(1)), new org.nanopub.jelly.MaybeNanopub(nps.get(0))));
+
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+
+            loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeers(Mockito.eq("typeC"), any(), any()), Mockito.never());
+            loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeers(Mockito.eq("$"), any(), any()), Mockito.never());
+        }
+
+        List<String> listed = new ArrayList<>();
+        for (Document e : collection("listEntries").find(session, new Document("pubkey", pubkeyHash).append("type", "$"))) {
+            listed.add(e.getString("np"));
+        }
+        assertEquals(List.of(TrustyUriUtils.getArtifactCode(nps.get(0).getUri().stringValue()),
+                TrustyUriUtils.getArtifactCode(nps.get(1).getUri().stringValue())).stream().sorted().toList(),
+                listed.stream().sorted().toList(), "the nanopubs of the two short lists");
+        assertEquals(EntryStatus.capped.getValue(),
+                one(Collection.ACCOUNTS.toString(), new Document("agent", "A")).getString("status"));
+    }
+
+    @Test
+    void loadFullLeavesACappedAccountWithoutTheMarkAlone() throws Exception {
+        prepareLoadingCollections();
+        setStatus(ServerStatus.ready);
+        seed(Collection.ACCOUNTS.toString(), new Document("agent", "A").append("pubkey", "P")
+                .append("status", EntryStatus.capped.getValue()).append("quota", 10));
+
+        Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+
+        assertEquals(EntryStatus.capped.getValue(),
+                one(Collection.ACCOUNTS.toString(), new Document("agent", "A")).getString("status"));
+        assertEquals(List.of(Task.RUN_OPTIONAL_LOAD.name()), queuedActions(), "the full load pass is complete");
     }
 
 }

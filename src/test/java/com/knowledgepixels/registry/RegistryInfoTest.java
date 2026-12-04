@@ -5,6 +5,8 @@ import com.knowledgepixels.registry.utils.PageMocks;
 import com.knowledgepixels.registry.utils.TestUtils;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoCollection;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 
@@ -19,16 +21,39 @@ class RegistryInfoTest {
     public static final Long TRUST_STATE_COUNTER = 0L;
     public static final String LAST_TRUST_STATE_UPDATE = "test_state";
     public static final String TRUST_STATE_HASH = "hash_value";
+    public static final String TRUST_NETWORK_HASH = "network_hash_value";
     public static final String STATUS = "test_running";
-    public static final String COVERAGE_TYPES = "coverage_type";
-    public static final String COVERAGE_AGENTS = "coverage_agent";
+    // What a registry stored at first launch, before the coverage settings were reported from
+    // the running configuration. Such values can still sit in a database and must be ignored.
+    public static final String STALE_COVERAGE_TYPES = "coverage_type";
+    public static final String STALE_COVERAGE_AGENTS = "coverage_agent";
+    // What the registry runs with.
+    public static final String COVERAGE_TYPES = "http://example.org/TypeA http://example.org/TypeB";
+    public static final String COVERAGE_AGENTS = "viaSetting abc123:5000";
     public static final String CURRENT_SETTING = "current_setting";
     public static final String ORIGINAL_SETTING = "original_setting";
     public static final Long AGENT_COUNT = 0L;
     public static final Long ACCOUNT_COUNT = 0L;
-    public static final Long NANOPUB_COUNT = 0L;
+    public static final Long NANOPUB_COUNT = 102638L;
     public static final Long LOAD_COUNTER = 0L;
     public static final Boolean IS_TEST_INSTANCE = Boolean.FALSE;
+
+    @BeforeEach
+    void configureCoverage() {
+        // Given with untidy whitespace: it is reported with single spaces.
+        TestUtils.setupFakeEnv()
+                .addVariable("REGISTRY_COVERAGE_TYPES", " http://example.org/TypeA\n http://example.org/TypeB ")
+                .addVariable("REGISTRY_COVERAGE_AGENTS", "viaSetting   abc123:5000").build();
+        CoverageFilter.init();
+        AgentFilter.init();
+    }
+
+    @AfterEach
+    void restoreCoverage() {
+        TestUtils.setupFakeEnv().reset();
+        CoverageFilter.init();
+        AgentFilter.init();
+    }
 
     @Test
     void reportsDisabledFeatureFlags() {
@@ -40,7 +65,7 @@ class RegistryInfoTest {
             registry.when(() -> RegistryDB.getValue(db.session, Collection.SETTING.toString(), "current")).thenReturn(CURRENT_SETTING);
             registry.when(() -> RegistryDB.getValue(db.session, Collection.SETTING.toString(), "original")).thenReturn(ORIGINAL_SETTING);
             when(db.collection(Collection.ACCOUNTS.toString()).countDocuments(db.session)).thenReturn(ACCOUNT_COUNT);
-            when(db.collection(Collection.NANOPUBS.toString()).countDocuments(db.session)).thenReturn(NANOPUB_COUNT);
+            when(db.collection(Collection.NANOPUBS.toString()).estimatedDocumentCount()).thenReturn(NANOPUB_COUNT);
 
             String json = RegistryInfo.getLocal(db.session).asJson();
 
@@ -78,9 +103,10 @@ class RegistryInfoTest {
                     new org.bson.Document("_id", "trustStateCounter").append("value", TRUST_STATE_COUNTER),
                     new org.bson.Document("_id", "lastTrustStateUpdate").append("value", LAST_TRUST_STATE_UPDATE),
                     new org.bson.Document("_id", "trustStateHash").append("value", TRUST_STATE_HASH),
+                    new org.bson.Document("_id", "trustNetworkHash").append("value", TRUST_NETWORK_HASH),
                     new org.bson.Document("_id", "status").append("value", STATUS),
-                    new org.bson.Document("_id", "coverageTypes").append("value", COVERAGE_TYPES),
-                    new org.bson.Document("_id", "coverageAgents").append("value", COVERAGE_AGENTS),
+                    new org.bson.Document("_id", "coverageTypes").append("value", STALE_COVERAGE_TYPES),
+                    new org.bson.Document("_id", "coverageAgents").append("value", STALE_COVERAGE_AGENTS),
                     new org.bson.Document("_id", "testInstance").append("value", IS_TEST_INSTANCE)
             );
             var mockFindIterable = mock(com.mongodb.client.FindIterable.class);
@@ -96,7 +122,7 @@ class RegistryInfoTest {
 
             when(mockAgentsCollection.countDocuments(mockSession)).thenReturn(AGENT_COUNT);
             when(mockAccountsCollection.countDocuments(mockSession)).thenReturn(ACCOUNT_COUNT);
-            when(mockNanopubsCollection.countDocuments(mockSession)).thenReturn(NANOPUB_COUNT);
+            when(mockNanopubsCollection.estimatedDocumentCount()).thenReturn(NANOPUB_COUNT);
 
             RegistryInfo registryInfo = RegistryInfo.getLocal(mockSession);
             String expectedJson = "{"
@@ -105,9 +131,11 @@ class RegistryInfoTest {
                                   + "\"trustStateCounter\":" + TRUST_STATE_COUNTER + ","
                                   + "\"lastTrustStateUpdate\":\"" + LAST_TRUST_STATE_UPDATE + "\","
                                   + "\"trustStateHash\":\"" + TRUST_STATE_HASH + "\","
+                                  + "\"trustNetworkHash\":\"" + TRUST_NETWORK_HASH + "\","
                                   + "\"status\":\"" + STATUS + "\","
                                   + "\"coverageTypes\":\"" + COVERAGE_TYPES + "\","
                                   + "\"coverageAgents\":\"" + COVERAGE_AGENTS + "\","
+                                  + "\"quotaAuthorities\":[],"
                                   + "\"currentSetting\":\"" + CURRENT_SETTING + "\","
                                   + "\"originalSetting\":\"" + ORIGINAL_SETTING + "\","
                                   + "\"agentCount\":" + AGENT_COUNT + ","
@@ -121,6 +149,10 @@ class RegistryInfoTest {
                                   + "\"isReadOnly\":false"
                                   + "}";
             assertEquals(expectedJson, registryInfo.asJson());
+            // An exact count of the nanopubs is a full collection scan, too costly for a
+            // snapshot served on every status poll (issue #211).
+            verify(mockNanopubsCollection, never()).countDocuments(any(ClientSession.class));
+            verify(mockNanopubsCollection, never()).countDocuments();
         }
     }
 
@@ -148,8 +180,8 @@ class RegistryInfoTest {
                     new org.bson.Document("_id", "lastTrustStateUpdate").append("value", LAST_TRUST_STATE_UPDATE),
                     new org.bson.Document("_id", "trustStateHash").append("value", TRUST_STATE_HASH),
                     new org.bson.Document("_id", "status").append("value", STATUS),
-                    new org.bson.Document("_id", "coverageTypes").append("value", COVERAGE_TYPES),
-                    new org.bson.Document("_id", "coverageAgents").append("value", COVERAGE_AGENTS),
+                    new org.bson.Document("_id", "coverageTypes").append("value", STALE_COVERAGE_TYPES),
+                    new org.bson.Document("_id", "coverageAgents").append("value", STALE_COVERAGE_AGENTS),
                     new org.bson.Document("_id", "testInstance").append("value", IS_TEST_INSTANCE)
             );
             var mockFindIterable = mock(com.mongodb.client.FindIterable.class);
@@ -165,7 +197,7 @@ class RegistryInfoTest {
 
             when(mockAgentsCollection.countDocuments(mockSession)).thenReturn(AGENT_COUNT);
             when(mockAccountsCollection.countDocuments(mockSession)).thenReturn(ACCOUNT_COUNT);
-            when(mockNanopubsCollection.countDocuments(mockSession)).thenReturn(NANOPUB_COUNT);
+            when(mockNanopubsCollection.estimatedDocumentCount()).thenReturn(NANOPUB_COUNT);
 
             RegistryInfo registryInfo = RegistryInfo.getLocal(mockSession);
             String expectedJson = "{"
@@ -177,6 +209,7 @@ class RegistryInfoTest {
                                   + "\"status\":\"" + STATUS + "\","
                                   + "\"coverageTypes\":\"" + COVERAGE_TYPES + "\","
                                   + "\"coverageAgents\":\"" + COVERAGE_AGENTS + "\","
+                                  + "\"quotaAuthorities\":[],"
                                   + "\"currentSetting\":\"" + CURRENT_SETTING + "\","
                                   + "\"originalSetting\":\"" + ORIGINAL_SETTING + "\","
                                   + "\"agentCount\":" + AGENT_COUNT + ","

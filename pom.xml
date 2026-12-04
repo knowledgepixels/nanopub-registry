@@ -5,7 +5,7 @@
 
   <groupId>com.knowledgepixels</groupId>
   <artifactId>nanopub-registry</artifactId>
-  <version>1.13.2-SNAPSHOT</version>
+  <version>1.18.1-SNAPSHOT</version>
   <name>nanopub-registry</name>
   <url>https://github.com/knowledgepixels/nanopub-registry</url>
 
@@ -20,24 +20,24 @@
     <maven-compiler-plugin.version>3.16.0</maven-compiler-plugin.version>
     <maven-shade-plugin.version>3.6.2</maven-shade-plugin.version>
     <maven-surefire-plugin.version>3.6.1</maven-surefire-plugin.version>
-    <exec-maven-plugin.version>3.6.4</exec-maven-plugin.version>
+    <exec-maven-plugin.version>3.7.0</exec-maven-plugin.version>
     <jacoco-maven-plugin.version>0.8.16</jacoco-maven-plugin.version>
     <jib-maven-plugin.version>3.5.2</jib-maven-plugin.version>
     <maven-dependency-plugin.version>3.11.0</maven-dependency-plugin.version>
 
-    <junit-jupiter.version>5.14.4</junit-jupiter.version>
-    <mockito.version>5.24.0</mockito.version>
+    <junit-jupiter.version>5.14.5</junit-jupiter.version>
+    <mockito.version>5.25.0</mockito.version>
     <nanopub-testsuite-connector.version>1.0.0</nanopub-testsuite-connector.version>
     <testcontainers.version>2.0.5</testcontainers.version>
 
-    <vertx.version>5.2.2</vertx.version>
+    <vertx.version>5.2.3</vertx.version>
     <rdf4j.version>5.3.2</rdf4j.version>
-    <nanopub.version>1.95.1</nanopub.version>
-    <mongodb-driver.version>4.11.5</mongodb-driver.version>
+    <nanopub.version>1.102.1</nanopub.version>
+    <mongodb-driver.version>5.15.0</mongodb-driver.version>
     <mimeparse.version>0.1.3.3</mimeparse.version>
     <gson.version>2.15.0</gson.version>
     <jelly.version>3.7.3</jelly.version>
-    <micrometer.version>1.17.2</micrometer.version>
+    <micrometer.version>1.18.0</micrometer.version>
     <org.slf4j.version>2.0.20</org.slf4j.version>
 
     <main.verticle>com.knowledgepixels.registry.MainVerticle</main.verticle>

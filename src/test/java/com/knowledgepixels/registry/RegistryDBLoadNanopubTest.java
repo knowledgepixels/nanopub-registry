@@ -14,7 +14,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
+import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.nanopub.Nanopub;
+import org.nanopub.NanopubCreator;
 import org.nanopub.NanopubImpl;
 import org.nanopub.NanopubUtils;
 import org.nanopub.extra.security.MalformedCryptoElementException;
@@ -28,6 +30,10 @@ import java.io.IOException;
 import java.util.Calendar;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -123,6 +129,16 @@ class RegistryDBLoadNanopubTest {
     private static String checksum(String seed) {
         return NanopubUtils.updateXorChecksum(iri("http://example.org/np/" + artifactCode(seed)),
                 NanopubUtils.INIT_CHECKSUM);
+    }
+
+    /** What {@code NanopubUtils.updateXorChecksum} computes, for use where that method is mocked. */
+    private static String rawXorChecksum(String artifactCode, String checksum) {
+        byte[] result = TrustyUriUtils.getBase64Bytes(checksum);
+        byte[] code = TrustyUriUtils.getBase64Bytes(artifactCode.substring(2));
+        for (int i = 0; i < 32; i++) {
+            result[i] = (byte) (result[i] ^ code[i]);
+        }
+        return TrustyUriUtils.getBase64(result);
     }
 
     /** Turns an arbitrary label into a well-formed (but made-up) Trusty artifact code. */
@@ -517,6 +533,27 @@ class RegistryDBLoadNanopubTest {
             assertEquals(1L, newEntry.getLong("position"));
         }
 
+        /**
+         * A trust edge is taken back by invalidating its source, and only whoever signed the
+         * source can do that. Somebody else's nanopub naming the same source changes nothing.
+         */
+        @Test
+        void invalidatesATrustEdgeOnlyForThePubkeyThatSignedItsSource() throws Exception {
+            Nanopub superseder = testSuiteNanopub(SUPERSEDER_AC);
+            String pubkey = RegistryDB.getPubkey(superseder);
+            String pubkeyHash = Utils.getHash(pubkey);
+            RegistryDB.insert(session, "trustEdges", new Document("fromAgent", "signer").append("fromPubkey", pubkeyHash)
+                    .append("toAgent", "A").append("toPubkey", "P").append("source", SUPERSEDED_AC).append("invalidated", false));
+            RegistryDB.insert(session, "trustEdges", new Document("fromAgent", "somebodyElse").append("fromPubkey", "theHashOfAnotherPubkey")
+                    .append("toAgent", "A").append("toPubkey", "P").append("source", SUPERSEDED_AC).append("invalidated", false));
+
+            assertTrue(RegistryDB.loadNanopubVerified(session, superseder, pubkey, pubkeyHash, "$"));
+
+            assertTrue(RegistryDB.collection("trustEdges").find(session, new Document("fromAgent", "signer")).first().getBoolean("invalidated"));
+            assertFalse(RegistryDB.collection("trustEdges").find(session, new Document("fromAgent", "somebodyElse")).first().getBoolean("invalidated"),
+                    "an endorsement cannot be taken back by somebody else");
+        }
+
         @Test
         void marksListEntriesInvalidatedWhenTheInvalidatingNanopubIsAlreadyKnown() throws Exception {
             Nanopub invalidator = testSuiteNanopub(SUPERSEDER_AC);
@@ -537,31 +574,40 @@ class RegistryDBLoadNanopubTest {
             assertNotNull(targetEntry);
             assertTrue(targetEntry.getBoolean("invalidated"));
 
-            // And the invalidator is added to the lists of every type it declares, so the
-            // replacement is discoverable from the same place as the nanopub it replaces.
-            String fdoTypeHash = Utils.getHash("https://w3id.org/fdof/ontology#FAIRDigitalObject");
-            assertNotNull(listEntry(pubkeyHash, fdoTypeHash, SUPERSEDER_AC));
+            // And the invalidator joins the lists the target is on, so the replacement is
+            // discoverable from the same place as the nanopub it replaces, just as if it had
+            // arrived second.
+            List<String> listsOfTarget = RegistryDB.collection("listEntries")
+                    .find(session, new Document("pubkey", pubkeyHash).append("np", SIMPLE1_AC))
+                    .map(e -> e.getString("type")).into(new java.util.ArrayList<>());
+            assertTrue(listsOfTarget.size() > 1, "the target is on the lists of its types as well");
+            for (String typeHash : listsOfTarget) {
+                Document invalidatorEntry = listEntry(pubkeyHash, typeHash, SUPERSEDER_AC);
+                assertNotNull(invalidatorEntry, "the invalidator has to be on list " + typeHash);
+                assertFalse(invalidatorEntry.getBoolean("invalidated"));
+            }
         }
 
+        /**
+         * Versions before the ingest check stored nanopubs under artifact codes that cannot be
+         * decoded. One of those on record as invalidating a nanopub cannot go on a list, and
+         * must not keep the nanopub it invalidates from being loaded.
+         */
         @Test
-        void skipsAnInvalidatingNanopubThatCannotBeRead() throws Exception {
+        void ignoresARecordedInvalidatorWithAMalformedArtifactCode() throws Exception {
             Nanopub target = testSuiteNanopub(SIMPLE1_AC);
             String pubkey = RegistryDB.getPubkey(target);
             String pubkeyHash = Utils.getHash(pubkey);
-
-            // A stored nanopub whose Jelly payload is corrupt.
-            RegistryDB.insert(session, Collection.NANOPUBS.toString(),
-                    new Document("_id", "RAcorruptedArtifactCode00000000000000000000")
-                            .append("fullId", "http://example.org/corrupted")
-                            .append("counter", 4242L)
-                            .append("jelly", new Binary("this is not a jelly frame".getBytes())));
+            String malformed = "RAtooShortToBeAnArtifactCode";
             RegistryDB.insert(session, "invalidations",
-                    new Document("invalidatingNp", "RAcorruptedArtifactCode00000000000000000000")
-                            .append("invalidatingPubkey", pubkeyHash).append("invalidatedNp", SIMPLE1_AC));
+                    new Document("invalidatingNp", malformed).append("invalidatingPubkey", pubkeyHash).append("invalidatedNp", SIMPLE1_AC));
 
-            // One unreadable invalidator must not abort the load of the nanopub it invalidates.
             assertTrue(RegistryDB.loadNanopubVerified(session, target, pubkey, pubkeyHash, "$"));
-            assertNotNull(nanopubDoc(SIMPLE1_AC));
+
+            Document targetEntry = listEntry(pubkeyHash, "$", SIMPLE1_AC);
+            assertNotNull(targetEntry);
+            assertTrue(targetEntry.getBoolean("invalidated"), "the record still stands for the nanopub it invalidates");
+            assertNull(listEntry(pubkeyHash, "$", malformed));
         }
     }
 
@@ -590,17 +636,93 @@ class RegistryDBLoadNanopubTest {
             Nanopub nanopub = testSuiteNanopub(SIMPLE1_AC);
             String pubkey = RegistryDB.getPubkey(nanopub);
             String pubkeyHash = Utils.getHash(pubkey);
-            String requestedType = "http://example.org/some-type";
+            String requestedType = "http://purl.org/nanopub/x/ExampleNanopub";
 
             assertTrue(RegistryDB.loadNanopubVerified(session, nanopub, pubkey, pubkeyHash, requestedType));
 
             // Only "$" triggers the expansion into the nanopub's own types; a named type
             // lists it exactly once, under that type.
             assertNotNull(listEntry(pubkeyHash, Utils.getHash(requestedType), SIMPLE1_AC));
-            assertNull(listEntry(pubkeyHash, Utils.getHash("http://purl.org/nanopub/x/ExampleNanopub"), SIMPLE1_AC),
-                    "a named type must not pull in the nanopub's declared types");
+            assertNull(listEntry(pubkeyHash, Utils.getHash("http://example.org/transmits"), SIMPLE1_AC),
+                    "a named type must not pull in the nanopub's other types");
             assertEquals(1, RegistryDB.collection("listEntries")
                     .countDocuments(session, new Document("pubkey", pubkeyHash).append("np", SIMPLE1_AC)));
+        }
+
+        /**
+         * A named type says which list is being filled, not what the nanopub is: the list of a
+         * type is for the nanopubs of that type. Whatever else comes along is stored, and
+         * stays off that list.
+         */
+        @Test
+        void storesANanopubWithoutListingItUnderATypeItDoesNotHave() throws Exception {
+            Nanopub nanopub = testSuiteNanopub(SIMPLE1_AC);
+            String pubkey = RegistryDB.getPubkey(nanopub);
+            String pubkeyHash = Utils.getHash(pubkey);
+
+            assertTrue(RegistryDB.loadNanopubVerified(session, nanopub, pubkey, pubkeyHash, NanopubLoader.INTRO_TYPE, NanopubLoader.ENDORSE_TYPE));
+
+            assertNotNull(nanopubDoc(SIMPLE1_AC), "the nanopub is stored all the same");
+            assertEquals(0, entryCount(pubkeyHash));
+        }
+
+        /** An introduction: its assertion declares a key, and nothing else. */
+        private static Nanopub introduction() throws Exception {
+            NanopubCreator creator = new NanopubCreator("http://example.org/intro/");
+            creator.addAssertionStatement(iri("http://example.org/intro/key"), org.nanopub.vocabulary.NPX.DECLARED_BY, iri("http://example.org/someone"));
+            creator.addProvenanceStatement(iri("http://www.w3.org/ns/prov#wasAttributedTo"), iri("http://example.org/someone"));
+            creator.addPubinfoStatement(iri("http://purl.org/dc/terms/creator"), iri("http://example.org/someone"));
+            return creator.finalizeTrustyNanopub();
+        }
+
+        /**
+         * While only the core lists of a pubkey are loaded, every nanopub of that pubkey that
+         * comes in is offered to both of them. Only an introduction belongs on the list of
+         * introductions, and it does not belong on the list of endorsements.
+         */
+        @Test
+        void aCoreLoadedPubkeyGetsOnlyItsIntroductionsAndEndorsementsListed() throws Exception {
+            String pubkey = "core-loaded-key";
+            String pubkeyHash = Utils.getHash(pubkey);
+            RegistryDB.insert(session, "lists", new Document("pubkey", pubkeyHash).append("type", NanopubLoader.INTRO_TYPE_HASH).append("status", "loaded"));
+            Nanopub intro = introduction();
+            String introAc = TrustyUriUtils.getArtifactCode(intro.getUri().stringValue());
+            Nanopub other = invalidatedAndInvalidating().get(0);
+            String otherAc = TrustyUriUtils.getArtifactCode(other.getUri().stringValue());
+
+            NanopubLoader.simpleLoad(session, other, pubkey);
+            NanopubLoader.simpleLoad(session, intro, pubkey);
+
+            assertNotNull(nanopubDoc(otherAc), "a nanopub of another type is stored ...");
+            assertNull(listEntry(pubkeyHash, NanopubLoader.INTRO_TYPE_HASH, otherAc), "... and stays off the list of introductions ...");
+            assertNull(listEntry(pubkeyHash, NanopubLoader.ENDORSE_TYPE_HASH, otherAc), "... and off the list of endorsements");
+            assertNotNull(listEntry(pubkeyHash, NanopubLoader.INTRO_TYPE_HASH, introAc));
+            assertNull(listEntry(pubkeyHash, NanopubLoader.ENDORSE_TYPE_HASH, introAc), "an introduction is not an endorsement");
+            assertEquals(1, entryCount(pubkeyHash));
+        }
+
+        /**
+         * A nanopub that invalidates one on a list belongs on that list whatever its own
+         * types, so it gets there although the list is filled by type, in either order.
+         */
+        @Test
+        void aNanopubWithoutTheTypeJoinsANamedListByInvalidatingOneThatIsOnIt() throws Exception {
+            String typeHash = Utils.getHash(TYPE_OF_INVALIDATED.stringValue());
+            for (int[] order : new int[][]{{0, 1}, {1, 0}}) {
+                String pubkey = "named-list-key-" + order[0];
+                String pubkeyHash = Utils.getHash(pubkey);
+                List<Nanopub> pair = invalidatedAndInvalidating();
+                String invalidatedAc = TrustyUriUtils.getArtifactCode(pair.get(0).getUri().stringValue());
+                String invalidatingAc = TrustyUriUtils.getArtifactCode(pair.get(1).getUri().stringValue());
+
+                for (int i : order) {
+                    assertTrue(RegistryDB.loadNanopubVerified(session, pair.get(i), pubkey, pubkeyHash, TYPE_OF_INVALIDATED.stringValue()));
+                }
+
+                assertTrue(listEntry(pubkeyHash, typeHash, invalidatedAc).getBoolean("invalidated"));
+                assertNotNull(listEntry(pubkeyHash, typeHash, invalidatingAc), "the invalidating nanopub is on the list of the invalidated one");
+                assertEquals(2, entryCount(pubkeyHash));
+            }
         }
 
         @Test
@@ -715,28 +837,31 @@ class RegistryDBLoadNanopubTest {
         }
 
         @Test
-        void fallsBackToASortedLookupWhenThePrecedingEntryIsMissing() throws Exception {
+        void continuesTheChainFromTheLastEntryRatherThanTheCounter() throws Exception {
             Nanopub nanopub = testSuiteNanopub(SIMPLE1_AC);
             String pubkey = RegistryDB.getPubkey(nanopub);
             String pubkeyHash = Utils.getHash(pubkey);
 
-            // The counter has been claimed up to position 5, but the entry at 5 is not
-            // written yet — what a concurrent writer's half-finished work looks like.
+            // The counter claims to be at 5, but the entries end at 3 — what a crash between an
+            // old-style position claim and its insert left behind.
             RegistryDB.insert(session, "lists",
                     new Document("pubkey", pubkeyHash).append("type", "$").append("maxPosition", 5L));
             seedListEntry(pubkeyHash, "$", 3L, "RAearlierEntry0000000000000000000000000000", checksum("three"));
 
             RegistryDB.loadNanopubVerified(session, nanopub, pubkey, pubkeyHash, "$");
 
-            // Position 6 is claimed, and the checksum chains off the highest entry that does
-            // exist rather than failing on the missing one.
+            // The chain is what counts: the new entry follows the last entry that exists and
+            // chains off its checksum. The counter is only ever raised, never lowered.
             Document entry = listEntry(pubkeyHash, "$", SIMPLE1_AC);
-            assertEquals(6L, entry.getLong("position"));
+            assertEquals(4L, entry.getLong("position"));
             assertEquals(NanopubUtils.updateXorChecksum(nanopub.getUri(), checksum("three")), entry.getString("checksum"));
+            assertEquals(5L, RegistryDB.collection("lists")
+                    .find(session, new Document("pubkey", pubkeyHash).append("type", "$")).first()
+                    .getLong("maxPosition"));
         }
 
         @Test
-        void fallsBackToTheInitialChecksumWhenNoEntryExistsAtAll() throws Exception {
+        void startsAtPositionZeroWhenTheCounterIsAheadOfAnEmptyList() throws Exception {
             Nanopub nanopub = testSuiteNanopub(SIMPLE1_AC);
             String pubkey = RegistryDB.getPubkey(nanopub);
             String pubkeyHash = Utils.getHash(pubkey);
@@ -747,19 +872,18 @@ class RegistryDBLoadNanopubTest {
             RegistryDB.loadNanopubVerified(session, nanopub, pubkey, pubkeyHash, "$");
 
             Document entry = listEntry(pubkeyHash, "$", SIMPLE1_AC);
-            assertEquals(6L, entry.getLong("position"));
+            assertEquals(0L, entry.getLong("position"));
             assertEquals(NanopubUtils.updateXorChecksum(nanopub.getUri(), NanopubUtils.INIT_CHECKSUM),
                     entry.getString("checksum"));
         }
 
         @Test
-        void retriesUntilItFindsAFreePosition() throws Exception {
+        void raisesALaggingCounterToTheNewPosition() throws Exception {
             Nanopub nanopub = testSuiteNanopub(SIMPLE1_AC);
             String pubkey = RegistryDB.getPubkey(nanopub);
             String pubkeyHash = Utils.getHash(pubkey);
 
-            // The counter lags behind the entries that are actually there, so the first two
-            // claimed positions are already taken.
+            // The counter lags behind the entries that are actually there.
             RegistryDB.insert(session, "lists",
                     new Document("pubkey", pubkeyHash).append("type", "$").append("maxPosition", 0L));
             seedListEntry(pubkeyHash, "$", 1L, "RAoccupantOne00000000000000000000000000000", checksum("one"));
@@ -767,25 +891,534 @@ class RegistryDBLoadNanopubTest {
 
             RegistryDB.loadNanopubVerified(session, nanopub, pubkey, pubkeyHash, "$");
 
-            assertEquals(3L, listEntry(pubkeyHash, "$", SIMPLE1_AC).getLong("position"));
+            Document entry = listEntry(pubkeyHash, "$", SIMPLE1_AC);
+            assertEquals(3L, entry.getLong("position"));
+            assertEquals(NanopubUtils.updateXorChecksum(nanopub.getUri(), checksum("two")), entry.getString("checksum"));
+            assertEquals(3L, RegistryDB.collection("lists")
+                    .find(session, new Document("pubkey", pubkeyHash).append("type", "$")).first()
+                    .getLong("maxPosition"));
+        }
+
+        /**
+         * Seeds a competing entry at the position the writer is about to insert at. The hook
+         * sits in the checksum computation, which happens after the writer has read the end of
+         * the chain and before it inserts — exactly the window a concurrent writer wins in.
+         */
+        private MockedStatic<NanopubUtils> competitorTakingThePosition(String pubkeyHash, int howManyTimes) {
+            MockedStatic<NanopubUtils> nanopubUtils = mockStatic(NanopubUtils.class, CALLS_REAL_METHODS);
+            int[] calls = {0};
+            nanopubUtils.when(() -> NanopubUtils.updateXorChecksum(
+                            org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyString()))
+                    .thenAnswer(invocation -> {
+                        int call = calls[0]++;
+                        if (call < howManyTimes) {
+                            Document last = RegistryDB.getMaxValueDocument(session, "listEntries",
+                                    new Document("pubkey", pubkeyHash).append("type", "$"), "position");
+                            long next = (last == null) ? 0L : last.getLong("position") + 1;
+                            // Not via NanopubUtils: that is the method being stubbed here.
+                            seedListEntry(pubkeyHash, "$", next, artifactCode("competitor" + call),
+                                    rawXorChecksum(artifactCode("competitor" + call), NanopubUtils.INIT_CHECKSUM));
+                        }
+                        return invocation.callRealMethod();
+                    });
+            return nanopubUtils;
         }
 
         @Test
-        void givesUpAfterAHundredCollisions() throws Exception {
+        void chainsOffTheCompetitorThatTookThePositionFirst() throws Exception {
+            Nanopub nanopub = testSuiteNanopub(SIMPLE1_AC);
+            String pubkey = RegistryDB.getPubkey(nanopub);
+            String pubkeyHash = Utils.getHash(pubkey);
+            seedListEntry(pubkeyHash, "$", 0L, "RAexistingEntry000000000000000000000000000", checksum("zero"));
+
+            try (MockedStatic<NanopubUtils> ignored = competitorTakingThePosition(pubkeyHash, 1)) {
+                assertTrue(RegistryDB.loadNanopubVerified(session, nanopub, pubkey, pubkeyHash, "$"));
+            }
+
+            // The competitor got position 1, so our entry sits at 2 and its checksum is computed
+            // from the competitor's, not from the entry we had read before losing the race. That
+            // is the whole point: the chain stays sequential no matter who wins.
+            Document competitor = RegistryDB.collection("listEntries").find(session,
+                    new Document("pubkey", pubkeyHash).append("type", "$").append("position", 1L)).first();
+            assertNotNull(competitor);
+            Document entry = listEntry(pubkeyHash, "$", SIMPLE1_AC);
+            assertEquals(2L, entry.getLong("position"));
+            assertEquals(NanopubUtils.updateXorChecksum(nanopub.getUri(), competitor.getString("checksum")), entry.getString("checksum"));
+            assertEquals(2L, RegistryDB.collection("lists")
+                    .find(session, new Document("pubkey", pubkeyHash).append("type", "$")).first()
+                    .getLong("maxPosition"));
+        }
+
+        @Test
+        void givesUpAfterAHundredLostRaces() throws Exception {
             Nanopub nanopub = testSuiteNanopub(SIMPLE1_AC);
             String pubkey = RegistryDB.getPubkey(nanopub);
             String pubkeyHash = Utils.getHash(pubkey);
 
-            RegistryDB.insert(session, "lists",
-                    new Document("pubkey", pubkeyHash).append("type", "$").append("maxPosition", 0L));
-            // Block every position the retry loop can reach before hitting its own limit.
-            for (int i = 1; i <= 101; i++) {
-                seedListEntry(pubkeyHash, "$", i, "RAoccupant" + String.format("%035d", i), checksum("occupant" + i));
+            try (MockedStatic<NanopubUtils> ignored = competitorTakingThePosition(pubkeyHash, Integer.MAX_VALUE)) {
+                RuntimeException thrown = assertThrows(RuntimeException.class,
+                        () -> RegistryDB.loadNanopubVerified(session, nanopub, pubkey, pubkeyHash, "$"));
+                assertEquals("Failed to insert list entry after 101 attempts", thrown.getMessage());
+            }
+            assertNull(listEntry(pubkeyHash, "$", SIMPLE1_AC));
+        }
+
+        private static List<Nanopub> trustyNanopubs(int count) throws Exception {
+            List<Nanopub> nanopubs = new java.util.ArrayList<>();
+            for (int i = 0; i < count; i++) {
+                NanopubCreator creator = new NanopubCreator("http://example.org/chain-test/" + i + "/");
+                creator.addAssertionStatement(iri("http://example.org/thing/" + i), RDF.TYPE, iri("http://example.org/Thing"));
+                creator.addProvenanceStatement(iri("http://www.w3.org/ns/prov#wasAttributedTo"), iri("http://example.org/someone"));
+                creator.addPubinfoStatement(iri("http://purl.org/dc/terms/description"), SimpleValueFactory.getInstance().createLiteral("chain test " + i));
+                nanopubs.add(creator.finalizeTrustyNanopub());
+            }
+            return nanopubs;
+        }
+
+        /**
+         * What a load from a peer looks like: the parallel loader verifies and stores on several
+         * workers, but the list must come out in the order the peer served the nanopubs, so
+         * that the two registries' checksums agree at every position.
+         */
+        @Test
+        void aParallelLoadKeepsTheStreamOrderOnTheList() throws Exception {
+            String pubkey = "stream-order-test-key";
+            String pubkeyHash = Utils.getHash(pubkey);
+            // More than one batch of appends, so that the order holds across flushes as well.
+            List<Nanopub> nanopubs = trustyNanopubs(2 * ListAppendBatch.FLUSH_SIZE + 50);
+
+            loadInParallel(nanopubs.stream().map(org.nanopub.jelly.MaybeNanopub::new), pubkey, pubkeyHash);
+
+            assertListFollows(nanopubs, pubkeyHash);
+        }
+
+        private static void loadInParallel(Stream<org.nanopub.jelly.MaybeNanopub> stream, String pubkey, String pubkeyHash) {
+            NanopubLoader.loadStreamInParallel(stream, nanopub -> {
+                try (ClientSession workerSession = RegistryDB.getClient().startSession()) {
+                    assertTrue(RegistryDB.loadNanopubVerified(workerSession, nanopub, pubkey, pubkeyHash, "$"));
+                }
+            });
+        }
+
+        /** The "$" list of the pubkey holds exactly these nanopubs, in this order, as one chain. */
+        private void assertListFollows(List<Nanopub> nanopubs, String pubkeyHash) {
+            List<Document> entries = RegistryDB.collection("listEntries")
+                    .find(session, new Document("pubkey", pubkeyHash).append("type", "$"))
+                    .sort(new Document("position", 1)).into(new java.util.ArrayList<>());
+            List<String> expected = nanopubs.stream().map(np -> TrustyUriUtils.getArtifactCode(np.getUri().stringValue())).toList();
+            assertEquals(expected, entries.stream().map(e -> e.getString("np")).toList(), "the list follows the stream");
+            String checksum = NanopubUtils.INIT_CHECKSUM;
+            for (int i = 0; i < nanopubs.size(); i++) {
+                checksum = NanopubUtils.updateXorChecksum(nanopubs.get(i).getUri(), checksum);
+                assertEquals(i, entries.get(i).getLong("position"));
+                assertEquals(checksum, entries.get(i).getString("checksum"));
+            }
+        }
+
+        /**
+         * A stream that breaks ends the load, but the nanopubs served before the break are
+         * stored, and their entries must not be dropped with the batch they were waiting in.
+         */
+        @Test
+        void aParallelLoadWritesThePendingEntriesWhenTheStreamBreaks() throws Exception {
+            String pubkey = "broken-stream-test-key";
+            String pubkeyHash = Utils.getHash(pubkey);
+            // Fewer than a batch, so that nothing is written before the stream breaks.
+            List<Nanopub> nanopubs = trustyNanopubs(10);
+            Stream<org.nanopub.jelly.MaybeNanopub> broken = Stream.concat(
+                    nanopubs.stream().map(org.nanopub.jelly.MaybeNanopub::new),
+                    Stream.<org.nanopub.jelly.MaybeNanopub>generate(() -> {
+                        throw new IllegalStateException("the peer went away");
+                    }).limit(1));
+
+            assertThrows(IllegalStateException.class, () -> loadInParallel(broken, pubkey, pubkeyHash));
+
+            assertListFollows(nanopubs, pubkeyHash);
+        }
+
+        /**
+         * Loading what is stored and listed already changes nothing, and what is stored but
+         * missing from the list is appended, in stream order.
+         */
+        @Test
+        void aParallelReloadAddsOnlyWhatIsMissing() throws Exception {
+            String pubkey = "reload-test-key";
+            String pubkeyHash = Utils.getHash(pubkey);
+            List<Nanopub> nanopubs = trustyNanopubs(ListAppendBatch.FLUSH_SIZE + 50);
+            loadInParallel(nanopubs.stream().map(org.nanopub.jelly.MaybeNanopub::new), pubkey, pubkeyHash);
+
+            // As if the registry had stopped before the last entries were written.
+            RegistryDB.collection("listEntries").deleteMany(session, new Document("pubkey", pubkeyHash).append("type", "$")
+                    .append("position", new Document("$gte", (long) nanopubs.size() - 20)));
+            loadInParallel(nanopubs.stream().map(org.nanopub.jelly.MaybeNanopub::new), pubkey, pubkeyHash);
+            assertListFollows(nanopubs, pubkeyHash);
+
+            loadInParallel(nanopubs.stream().map(org.nanopub.jelly.MaybeNanopub::new), pubkey, pubkeyHash);
+            assertListFollows(nanopubs, pubkeyHash);
+        }
+
+        private static final IRI TYPE_OF_INVALIDATED = iri("http://example.org/OnlyTheInvalidatedHasThisType");
+
+        /** A nanopub with a type of its own, and one of another type that supersedes it. */
+        private static List<Nanopub> invalidatedAndInvalidating() throws Exception {
+            NanopubCreator invalidatedCreator = new NanopubCreator("http://example.org/invalidated/");
+            invalidatedCreator.addAssertionStatement(iri("http://example.org/thing"), RDF.TYPE, iri("http://example.org/Thing"));
+            invalidatedCreator.addProvenanceStatement(iri("http://www.w3.org/ns/prov#wasAttributedTo"), iri("http://example.org/someone"));
+            invalidatedCreator.addPubinfoStatement(RDF.TYPE, TYPE_OF_INVALIDATED);
+            Nanopub invalidated = invalidatedCreator.finalizeTrustyNanopub();
+
+            NanopubCreator invalidatingCreator = new NanopubCreator("http://example.org/invalidating/");
+            invalidatingCreator.addAssertionStatement(iri("http://example.org/thing"), RDF.TYPE, iri("http://example.org/OtherThing"));
+            invalidatingCreator.addProvenanceStatement(iri("http://www.w3.org/ns/prov#wasAttributedTo"), iri("http://example.org/someone"));
+            invalidatingCreator.addPubinfoStatement(org.nanopub.vocabulary.NPX.SUPERSEDES, invalidated.getUri());
+            return List.of(invalidated, invalidatingCreator.finalizeTrustyNanopub());
+        }
+
+        private long entryCount(String pubkeyHash) {
+            return RegistryDB.collection("listEntries").countDocuments(session, new Document("pubkey", pubkeyHash));
+        }
+
+        /**
+         * The invalidation of the pair above is on record once and shows on the lists, which
+         * hold as many entries as after a load that nothing interfered with.
+         */
+        private void assertInvalidationApplied(List<Nanopub> pair, String pubkeyHash, long entriesOfACleanLoad) {
+            String invalidatedAc = TrustyUriUtils.getArtifactCode(pair.get(0).getUri().stringValue());
+            String invalidatingAc = TrustyUriUtils.getArtifactCode(pair.get(1).getUri().stringValue());
+            String typeHash = Utils.getHash(TYPE_OF_INVALIDATED.stringValue());
+            assertEquals(1L, RegistryDB.collection("invalidations").countDocuments(session,
+                    new Document("invalidatingNp", invalidatingAc).append("invalidatedNp", invalidatedAc)), "the invalidation is on record, once");
+            for (String type : List.of("$", typeHash)) {
+                Document invalidatedEntry = listEntry(pubkeyHash, type, invalidatedAc);
+                assertNotNull(invalidatedEntry);
+                assertTrue(invalidatedEntry.getBoolean("invalidated"), "the invalidated nanopub's entries are marked");
+                Document invalidatingEntry = listEntry(pubkeyHash, type, invalidatingAc);
+                assertNotNull(invalidatingEntry, "the invalidating nanopub is on the lists of the invalidated one");
+                assertFalse(invalidatingEntry.getBoolean("invalidated"));
+            }
+            assertEquals(entriesOfACleanLoad, entryCount(pubkeyHash));
+        }
+
+        /**
+         * A registry that is stopped between storing an invalidating nanopub and applying the
+         * invalidation is left with the nanopub and none of its effects. The nanopub counts as
+         * known from then on, so the next load has to apply the invalidation all the same.
+         */
+        @Test
+        void aParallelReloadAppliesAnInvalidationThatWasNeverApplied() throws Exception {
+            String pubkey = "unapplied-invalidation-key";
+            String pubkeyHash = Utils.getHash(pubkey);
+            List<Nanopub> pair = invalidatedAndInvalidating();
+            loadInParallel(pair.stream().map(org.nanopub.jelly.MaybeNanopub::new), pubkey, pubkeyHash);
+            // What is left when the registry stops right after storing the two nanopubs.
+            long entriesOfACleanLoad = entryCount(pubkeyHash);
+            RegistryDB.collection("invalidations").deleteMany(session, new Document());
+            RegistryDB.collection("listEntries").deleteMany(session, new Document());
+            RegistryDB.collection("lists").deleteMany(session, new Document());
+
+            loadInParallel(pair.stream().map(org.nanopub.jelly.MaybeNanopub::new), pubkey, pubkeyHash);
+            assertInvalidationApplied(pair, pubkeyHash, entriesOfACleanLoad);
+
+            // And applying it again changes nothing.
+            loadInParallel(pair.stream().map(org.nanopub.jelly.MaybeNanopub::new), pubkey, pubkeyHash);
+            assertInvalidationApplied(pair, pubkeyHash, entriesOfACleanLoad);
+        }
+
+        /** The same outside a parallel load, where the entries are written directly. */
+        @Test
+        void aDirectReloadAppliesAnInvalidationThatWasNeverApplied() throws Exception {
+            String pubkey = "unapplied-invalidation-direct-key";
+            String pubkeyHash = Utils.getHash(pubkey);
+            List<Nanopub> pair = invalidatedAndInvalidating();
+            for (Nanopub nanopub : pair) {
+                assertTrue(RegistryDB.loadNanopubVerified(session, nanopub, pubkey, pubkeyHash, "$"));
+            }
+            long entriesOfACleanLoad = entryCount(pubkeyHash);
+            RegistryDB.collection("invalidations").deleteMany(session, new Document());
+            RegistryDB.collection("listEntries").deleteMany(session, new Document());
+            RegistryDB.collection("lists").deleteMany(session, new Document());
+
+            for (int round = 0; round < 2; round++) {
+                for (Nanopub nanopub : pair) {
+                    assertTrue(RegistryDB.loadNanopubVerified(session, nanopub, pubkey, pubkeyHash, "$"));
+                }
+                assertInvalidationApplied(pair, pubkeyHash, entriesOfACleanLoad);
+            }
+        }
+
+        /**
+         * A registry that is stopped with entries waiting in a batch has the invalidation on
+         * record, but not the entries it was applied to. When the next load lists the
+         * invalidated nanopub again, the invalidating one has to join its lists again too.
+         */
+        @Test
+        void aParallelReloadAppliesARecordedInvalidationToEntriesThatWereLost() throws Exception {
+            String pubkey = "lost-entries-key";
+            String pubkeyHash = Utils.getHash(pubkey);
+            List<Nanopub> pair = invalidatedAndInvalidating();
+            loadInParallel(pair.stream().map(org.nanopub.jelly.MaybeNanopub::new), pubkey, pubkeyHash);
+            long entriesOfACleanLoad = entryCount(pubkeyHash);
+            RegistryDB.collection("listEntries").deleteMany(session, new Document());
+            RegistryDB.collection("lists").deleteMany(session, new Document());
+
+            loadInParallel(pair.stream().map(org.nanopub.jelly.MaybeNanopub::new), pubkey, pubkeyHash);
+            assertInvalidationApplied(pair, pubkeyHash, entriesOfACleanLoad);
+        }
+
+        /**
+         * A writer outside the load, such as the POST handler, cannot see the entries waiting
+         * in the load's batch. An invalidation it records meanwhile still has to reach them.
+         */
+        @Test
+        void anInvalidationFromAnotherWriterReachesEntriesOfARunningLoad() throws Exception {
+            String pubkey = "outside-invalidation-key";
+            String pubkeyHash = Utils.getHash(pubkey);
+            List<Nanopub> pair = invalidatedAndInvalidating();
+            Nanopub invalidated = pair.get(0);
+            // Keeps the load, and with it the batch holding the invalidated nanopub's entries, open.
+            Nanopub straggler = trustyNanopubs(1).get(0);
+            java.util.concurrent.CountDownLatch invalidatedLoaded = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+
+            Thread load = new Thread(() -> NanopubLoader.loadStreamInParallel(
+                    Stream.of(invalidated, straggler).map(org.nanopub.jelly.MaybeNanopub::new), nanopub -> {
+                        if (nanopub == straggler) {
+                            try {
+                                release.await();
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                        try (ClientSession workerSession = RegistryDB.getClient().startSession()) {
+                            RegistryDB.loadNanopubVerified(workerSession, nanopub, pubkey, pubkeyHash, "$");
+                        }
+                        if (nanopub == invalidated) {
+                            invalidatedLoaded.countDown();
+                        }
+                    }));
+            load.start();
+            try {
+                assertTrue(invalidatedLoaded.await(30, java.util.concurrent.TimeUnit.SECONDS));
+                assertTrue(RegistryDB.loadNanopubVerified(session, pair.get(1), pubkey, pubkeyHash, "$"));
+            } finally {
+                release.countDown();
+                load.join();
             }
 
-            RuntimeException thrown = assertThrows(RuntimeException.class,
-                    () -> RegistryDB.loadNanopubVerified(session, nanopub, pubkey, pubkeyHash, "$"));
-            assertEquals("Failed to insert list entry after 101 attempts", thrown.getMessage());
+            String invalidatedAc = TrustyUriUtils.getArtifactCode(invalidated.getUri().stringValue());
+            for (String type : List.of("$", Utils.getHash(TYPE_OF_INVALIDATED.stringValue()))) {
+                Document entry = listEntry(pubkeyHash, type, invalidatedAc);
+                assertNotNull(entry);
+                assertTrue(entry.getBoolean("invalidated"), "the invalidation reaches the entries written after it was recorded");
+                assertNotNull(listEntry(pubkeyHash, type, TrustyUriUtils.getArtifactCode(pair.get(1).getUri().stringValue())),
+                        "the invalidating nanopub joins the lists of entries written after it was recorded");
+            }
+        }
+
+        /** Three versions of a nanopub, each superseding the one before; only the first has a type of its own. */
+        private static List<Nanopub> threeVersions() throws Exception {
+            List<Nanopub> versions = new java.util.ArrayList<>();
+            for (int i = 0; i < 3; i++) {
+                NanopubCreator creator = new NanopubCreator("http://example.org/version/" + i + "/");
+                creator.addAssertionStatement(iri("http://example.org/thing"), RDF.TYPE, iri("http://example.org/Thing"));
+                creator.addProvenanceStatement(iri("http://www.w3.org/ns/prov#wasAttributedTo"), iri("http://example.org/someone"));
+                creator.addPubinfoStatement(iri("http://purl.org/dc/terms/description"), SimpleValueFactory.getInstance().createLiteral("version " + i));
+                if (i == 0) {
+                    creator.addPubinfoStatement(RDF.TYPE, TYPE_OF_INVALIDATED);
+                } else {
+                    creator.addPubinfoStatement(org.nanopub.vocabulary.NPX.SUPERSEDES, versions.get(i - 1).getUri());
+                }
+                versions.add(creator.finalizeTrustyNanopub());
+            }
+            return versions;
+        }
+
+        /** What is on the lists of a pubkey, order aside: list -> the nanopubs on it, with their invalidated flag. */
+        private java.util.Map<String, Set<String>> listContents(String pubkeyHash) {
+            java.util.Map<String, Set<String>> contents = new java.util.TreeMap<>();
+            for (Document entry : RegistryDB.collection("listEntries").find(session, new Document("pubkey", pubkeyHash))) {
+                contents.computeIfAbsent(entry.getString("type"), k -> new java.util.TreeSet<>())
+                        .add(entry.getString("np") + (entry.getBoolean("invalidated") ? " (invalidated)" : ""));
+            }
+            return contents;
+        }
+
+        private static final int[][] ARRIVAL_ORDERS = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
+
+        /**
+         * The types of an invalidated nanopub also apply to the one that invalidates it, down
+         * a chain of versions. That is a statement about the nanopubs, not about the order in
+         * which a registry happens to receive them, so every order has to give the same lists.
+         */
+        @Test
+        void theListsDoNotDependOnTheOrderOfArrival() throws Exception {
+            List<Nanopub> versions = threeVersions();
+            List<String> acs = versions.stream().map(np -> TrustyUriUtils.getArtifactCode(np.getUri().stringValue())).toList();
+            java.util.Map<String, Set<String>> expected = null;
+            for (int[] order : ARRIVAL_ORDERS) {
+                String pubkey = "arrival-order-key-" + java.util.Arrays.toString(order);
+                String pubkeyHash = Utils.getHash(pubkey);
+                for (int i : order) {
+                    assertTrue(RegistryDB.loadNanopubVerified(session, versions.get(i), pubkey, pubkeyHash, "$"));
+                }
+                java.util.Map<String, Set<String>> contents = listContents(pubkeyHash);
+                if (expected == null) {
+                    // The order of publication, which earlier versions handled as well.
+                    expected = contents;
+                    String typeHash = Utils.getHash(TYPE_OF_INVALIDATED.stringValue());
+                    assertEquals(Set.of(acs.get(0) + " (invalidated)", acs.get(1) + " (invalidated)", acs.get(2)), contents.get(typeHash),
+                            "every version is on the list of the first one's type, and only the last is current");
+                    assertEquals(contents.get(typeHash), contents.get("$"));
+                } else {
+                    assertEquals(expected, contents, "arrival order " + java.util.Arrays.toString(order));
+                }
+            }
+        }
+
+        /** The same for a parallel load, where the entries of the stream wait in a batch. */
+        @Test
+        void theListsOfAParallelLoadDoNotDependOnTheOrderOfTheStream() throws Exception {
+            List<Nanopub> versions = threeVersions();
+            java.util.Map<String, Set<String>> expected = null;
+            for (int[] order : ARRIVAL_ORDERS) {
+                String pubkey = "stream-order-key-" + java.util.Arrays.toString(order);
+                String pubkeyHash = Utils.getHash(pubkey);
+                loadInParallel(java.util.Arrays.stream(order).mapToObj(versions::get).map(org.nanopub.jelly.MaybeNanopub::new), pubkey, pubkeyHash);
+                java.util.Map<String, Set<String>> contents = listContents(pubkeyHash);
+                if (expected == null) {
+                    expected = contents;
+                    assertEquals(3, contents.get(Utils.getHash(TYPE_OF_INVALIDATED.stringValue())).size());
+                } else {
+                    assertEquals(expected, contents, "stream order " + java.util.Arrays.toString(order));
+                }
+                // Every list is one sequential chain, whoever was appended when.
+                for (String typeHash : contents.keySet()) {
+                    String checksum = NanopubUtils.INIT_CHECKSUM;
+                    long position = 0;
+                    for (Document entry : RegistryDB.collection("listEntries").find(session, new Document("pubkey", pubkeyHash).append("type", typeHash))
+                            .sort(new Document("position", 1))) {
+                        checksum = NanopubUtils.updateXorChecksum(iri("https://w3id.org/np/" + entry.getString("np")), checksum);
+                        assertEquals(position++, entry.getLong("position"));
+                        assertEquals(checksum, entry.getString("checksum"));
+                    }
+                }
+            }
+        }
+
+        /**
+         * Several writers loading the same invalidating nanopub at the same moment, as a peer
+         * load and a publisher's POST can, put the invalidation on record once.
+         */
+        @Test
+        void concurrentLoadsRecordAnInvalidationOnce() throws Exception {
+            String pubkey = "concurrent-invalidation-key";
+            String pubkeyHash = Utils.getHash(pubkey);
+            List<Nanopub> pair = invalidatedAndInvalidating();
+            assertTrue(RegistryDB.loadNanopubVerified(session, pair.get(0), pubkey, pubkeyHash, "$"));
+
+            ExecutorService executor = Executors.newFixedThreadPool(8);
+            try {
+                List<Future<Boolean>> results = new java.util.ArrayList<>();
+                for (int i = 0; i < 8; i++) {
+                    results.add(executor.submit(() -> {
+                        try (ClientSession workerSession = RegistryDB.getClient().startSession()) {
+                            return RegistryDB.loadNanopubVerified(workerSession, pair.get(1), pubkey, pubkeyHash, "$");
+                        }
+                    }));
+                }
+                for (Future<Boolean> result : results) {
+                    assertTrue(result.get());
+                }
+            } finally {
+                executor.shutdownNow();
+            }
+
+            assertInvalidationApplied(pair, pubkeyHash, entryCount(pubkeyHash));
+        }
+
+        /**
+         * In a parallel load the entries of a nanopub may still be waiting in the batch when a
+         * later nanopub of the stream invalidates it. The invalidation has to reach those
+         * entries, and the invalidating nanopub has to land on the invalidated one's lists.
+         */
+        @Test
+        void aParallelLoadAppliesInvalidationsToPendingEntries() throws Exception {
+            String pubkey = "pending-invalidation-key";
+            String pubkeyHash = Utils.getHash(pubkey);
+            List<Nanopub> pair = invalidatedAndInvalidating();
+            Nanopub invalidated = pair.get(0);
+            Nanopub invalidating = pair.get(1);
+            String invalidatedAc = TrustyUriUtils.getArtifactCode(invalidated.getUri().stringValue());
+            String invalidatingAc = TrustyUriUtils.getArtifactCode(invalidating.getUri().stringValue());
+
+            loadInParallel(pair.stream().map(org.nanopub.jelly.MaybeNanopub::new), pubkey, pubkeyHash);
+
+            String typeHash = Utils.getHash(TYPE_OF_INVALIDATED.stringValue());
+            Document invalidatedOnDollar = listEntry(pubkeyHash, "$", invalidatedAc);
+            Document invalidatedOnType = listEntry(pubkeyHash, typeHash, invalidatedAc);
+            assertNotNull(invalidatedOnDollar);
+            assertNotNull(invalidatedOnType);
+            assertTrue(invalidatedOnDollar.getBoolean("invalidated"), "the invalidation reaches an entry that was still pending");
+            assertTrue(invalidatedOnType.getBoolean("invalidated"));
+            Document invalidatingOnType = listEntry(pubkeyHash, typeHash, invalidatingAc);
+            assertNotNull(invalidatingOnType, "the invalidating nanopub joins the lists of the invalidated one");
+            assertFalse(invalidatingOnType.getBoolean("invalidated"));
+            assertEquals(0L, invalidatedOnType.getLong("position"));
+            assertEquals(1L, invalidatingOnType.getLong("position"));
+            assertEquals(NanopubUtils.updateXorChecksum(invalidating.getUri(), invalidatedOnType.getString("checksum")),
+                    invalidatingOnType.getString("checksum"));
+        }
+
+        /**
+         * The scenario of issue #205: many writers appending to the same list at once, without
+         * the loader's ordering. The chain has to come out sequential regardless of the order
+         * the writers happen to win in.
+         */
+        @Test
+        void concurrentWritersProduceOneSequentialChain() throws Exception {
+            String pubkey = "concurrency-test-key";
+            String pubkeyHash = Utils.getHash(pubkey);
+            int count = 48;
+            List<Nanopub> nanopubs = trustyNanopubs(count);
+
+            ExecutorService executor = Executors.newFixedThreadPool(8);
+            try {
+                List<Future<?>> futures = new java.util.ArrayList<>();
+                for (Nanopub nanopub : nanopubs) {
+                    futures.add(executor.submit(() -> {
+                        try (ClientSession workerSession = RegistryDB.getClient().startSession()) {
+                            assertTrue(RegistryDB.loadNanopubVerified(workerSession, nanopub, pubkey, pubkeyHash, "$"));
+                        }
+                    }));
+                }
+                for (Future<?> future : futures) {
+                    future.get();
+                }
+            } finally {
+                executor.shutdownNow();
+            }
+
+            List<Document> entries = RegistryDB.collection("listEntries")
+                    .find(session, new Document("pubkey", pubkeyHash).append("type", "$"))
+                    .sort(new Document("position", 1)).into(new java.util.ArrayList<>());
+            assertEquals(count, entries.size());
+            String expected = NanopubUtils.INIT_CHECKSUM;
+            for (int i = 0; i < count; i++) {
+                Document entry = entries.get(i);
+                assertEquals(i, entry.getLong("position"), "positions are contiguous");
+                expected = NanopubUtils.updateXorChecksum(iri("http://example.org/np/" + entry.getString("np")), expected);
+                assertEquals(expected, entry.getString("checksum"), "entry " + i + " chains off its predecessor");
+            }
+            // The XOR is order-independent, so the end of the chain is the checksum of the set,
+            // whatever order the writers won in.
+            String ofTheSet = NanopubUtils.INIT_CHECKSUM;
+            for (Nanopub nanopub : nanopubs) {
+                ofTheSet = NanopubUtils.updateXorChecksum(nanopub.getUri(), ofTheSet);
+            }
+            assertEquals(ofTheSet, entries.getLast().getString("checksum"));
+            assertEquals(count - 1L, RegistryDB.collection("lists")
+                    .find(session, new Document("pubkey", pubkeyHash).append("type", "$")).first()
+                    .getLong("maxPosition"));
         }
 
         @Test

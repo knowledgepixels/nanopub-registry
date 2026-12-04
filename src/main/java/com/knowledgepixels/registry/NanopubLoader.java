@@ -1,5 +1,8 @@
 package com.knowledgepixels.registry;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.mongodb.ErrorCategory;
 import com.mongodb.MongoWriteException;
 import com.mongodb.client.ClientSession;
@@ -31,9 +34,13 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
@@ -57,29 +64,79 @@ public class NanopubLoader {
     private static final Logger logger = LoggerFactory.getLogger(NanopubLoader.class);
 
     // TODO Distinguish and support these cases:
-    //      1. Simple load: load to all core lists if pubkey is "core-loaded", or load to all lists if pubkey is "full-loaded"
+    //      1. Simple load: load to the core lists it belongs on if pubkey is "core-loaded", or load to all lists if pubkey is "full-loaded"
     //      2. Core load: load to all core lists (initialize if needed), or load to all lists if pubkey is "full-loaded"
     //      3. Full load: load to all lists (initialize if needed)
 
     public static void simpleLoad(ClientSession mongoSession, String nanopubId) {
-        simpleLoad(mongoSession, nanopubId, true);
+        simpleLoad(mongoSession, retrieveNanopub(mongoSession, nanopubId));
     }
 
-    public static void simpleLoad(ClientSession mongoSession, String nanopubId, boolean persistOnRetrieve) {
-        if (persistOnRetrieve) {
-            simpleLoad(mongoSession, retrieveNanopub(mongoSession, nanopubId));
-        } else {
-            Nanopub np = retrieveLocalNanopub(mongoSession, nanopubId);
-            if (np == null) {
-                logger.debug("Nanopub {} not found locally; fetching from peers without persisting on retrieve", nanopubId);
-                np = getNanopub(nanopubId);
-            }
-            if (np != null) {
-                simpleLoad(mongoSession, np);
-            } else {
-                logger.warn("Could not retrieve nanopub {} from any peer; skipping load", nanopubId);
-            }
+    /**
+     * Loads a nanopub that a source other than a publisher points to, by its id: the legacy
+     * servers list ids of new nanopubs, which are then fetched from the peers. The local copy
+     * is used if there is one. A fetched one is not stored as such, only if
+     * {@link #loadFromPeer(ClientSession, Nanopub, String)} takes it.
+     */
+    public static void loadFromPeer(ClientSession mongoSession, String nanopubId) {
+        Nanopub np = retrieveLocalNanopub(mongoSession, nanopubId);
+        if (np == null) {
+            logger.debug("Nanopub {} not found locally; fetching from peers without persisting on retrieve", nanopubId);
+            np = getNanopub(nanopubId);
         }
+        if (np == null) {
+            logger.warn("Could not retrieve nanopub {} from any peer; skipping load", nanopubId);
+            return;
+        }
+        String pubkey = RegistryDB.getPubkey(np);
+        if (pubkey == null) {
+            logger.warn("Skipping load of nanopub {}: no valid signature found, so its public key could not be determined", np.getUri());
+            return;
+        }
+        loadFromPeer(mongoSession, np, pubkey);
+    }
+
+    /**
+     * Loads a nanopub that a peer serves in peer sync, or that the legacy servers point to,
+     * if this registry takes it (see {@link PublishPolicy#admitFromPeer}), the way
+     * {@link #simpleLoad(ClientSession, Nanopub, String)} loads it. One that its approved
+     * pubkey has no quota left for is not stored, and the pubkey's account is marked
+     * {@code capped}: loaded as far as its quota allows, with more on the peers. Should its
+     * quota grow, the trust calculation then hands it to {@code LOAD_FULL} to load the rest.
+     *
+     * @param mongoSession   the MongoDB client session
+     * @param np             the nanopub
+     * @param verifiedPubkey its public key, already verified
+     */
+    public static void loadFromPeer(ClientSession mongoSession, Nanopub np, String verifiedPubkey) {
+        String pubkeyHash = Utils.getHash(verifiedPubkey);
+        switch (PublishPolicy.admitFromPeer(mongoSession, np, pubkeyHash)) {
+            case TAKE -> simpleLoad(mongoSession, np, verifiedPubkey);
+            case OVER_QUOTA -> {
+                logger.debug("Pubkey {} has reached its quota; not taking {} from a peer", pubkeyHash, np.getUri());
+                recordQuotaReached(mongoSession, pubkeyHash);
+            }
+            case SKIP -> logger.debug("Not taking {} from a peer", np.getUri());
+        }
+    }
+
+    /**
+     * Marks the loaded accounts of a pubkey as {@code capped}, as {@code LOAD_FULL} does when it
+     * stops at the quota. The trust calculation keeps the status (and hands the account back to
+     * {@code LOAD_FULL} if its quota grows), and it is published in the trust state.
+     *
+     * <p>
+     * Written to the accounts being calculated too, if a trust calculation is under way and has
+     * staged the account as {@code loaded} already: its release replaces the accounts, which
+     * would otherwise undo the mark until the next nanopub over the quota comes in.
+     */
+    static void recordQuotaReached(ClientSession mongoSession, String pubkeyHash) {
+        Document loadedAccounts = new Document("pubkey", pubkeyHash).append("status", EntryStatus.loaded.getValue());
+        Document markCapped = new Document("$set", new Document("status", EntryStatus.capped.getValue()));
+        if (RegistryDB.collection(Collection.ACCOUNTS.toString()).updateMany(mongoSession, loadedAccounts, markCapped).getModifiedCount() > 0) {
+            logger.info("Pubkey {} has reached its quota; marking its account as capped", pubkeyHash);
+        }
+        RegistryDB.collection("accounts_loading").updateMany(mongoSession, loadedAccounts, markCapped);
     }
 
     public static void simpleLoad(ClientSession mongoSession, Nanopub np) {
@@ -104,7 +161,10 @@ public class NanopubLoader {
             logger.debug("Loading nanopub {} into full-loaded lists for pubkey {}", np.getUri(), pubkeyHash);
             RegistryDB.loadNanopubVerified(mongoSession, np, verifiedPubkey, pubkeyHash, "$");
         } else if (has(mongoSession, "lists", new Document("pubkey", pubkeyHash).append("type", INTRO_TYPE_HASH).append("status", "loaded"))) {
-            logger.debug("Loading nanopub {} into core lists (intro/endorse) for pubkey {}", np.getUri(), pubkeyHash);
+            // Only the core lists of this pubkey are kept so far. The nanopub joins the ones it
+            // belongs on by its types, which for most nanopubs is neither: those are stored,
+            // and get onto the other lists when these are loaded (see RUN_OPTIONAL_LOAD).
+            logger.debug("Loading nanopub {} into the core lists (intro/endorse) it belongs on for pubkey {}", np.getUri(), pubkeyHash);
             RegistryDB.loadNanopubVerified(mongoSession, np, verifiedPubkey, pubkeyHash, INTRO_TYPE, ENDORSE_TYPE);
         } else {
             // Pubkey not yet loaded (unknown or in transitional "encountered" state): store the
@@ -136,6 +196,10 @@ public class NanopubLoader {
      * Processes a stream of nanopubs in parallel using a thread pool.
      * Each worker thread uses its own MongoDB ClientSession.
      * Backpressure is applied via a semaphore to avoid unbounded memory growth.
+     * <p>
+     * The list appends of the processed nanopubs happen in stream order: each nanopub gets a
+     * ticket, and {@code RegistryDB} waits for that ticket's turn before appending to the lists
+     * (see {@link AppendOrder}). Verification and storage of the nanopub itself run in parallel.
      *
      * @param stream    the nanopub stream to process
      * @param processor consumer that processes each nanopub (called with its own ClientSession)
@@ -158,6 +222,7 @@ public class NanopubLoader {
         AtomicReference<Exception> error;
         try (ExecutorService executor = Executors.newFixedThreadPool(LOAD_PARALLELISM)) {
             Semaphore semaphore = new Semaphore(LOAD_PARALLELISM * 2);
+            AppendOrder order = new AppendOrder();
             error = new AtomicReference<>();
 
             try {
@@ -179,7 +244,10 @@ public class NanopubLoader {
                         error.compareAndSet(null, e);
                         return;
                     }
-                    executor.submit(() -> {
+                    // Tickets are issued in stream order, and the executor starts the jobs in
+                    // submission order, so the lowest unfinished ticket is always running.
+                    long ticket = order.issue();
+                    executor.submit(() -> order.run(ticket, () -> {
                         try {
                             processor.accept(np);
                         } catch (Exception e) {
@@ -188,7 +256,7 @@ public class NanopubLoader {
                         } finally {
                             semaphore.release();
                         }
-                    });
+                    }));
                 });
             } finally {
                 executor.shutdown();
@@ -199,6 +267,16 @@ public class NanopubLoader {
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     logger.warn("Interrupted while waiting for worker pool to terminate", e);
+                }
+                // Also when the stream broke: the entries still pending belong to nanopubs that
+                // are stored, so they are written rather than left for a later load to redo.
+                if (order.batch().hasPending()) {
+                    try (ClientSession s = RegistryDB.getClient().startSession()) {
+                        order.batch().flush(s);
+                    } catch (Exception e) {
+                        logger.error("Failed to write the last list entries of the load: {}", e.getMessage(), e);
+                        error.compareAndSet(null, e);
+                    }
                 }
             }
         }
@@ -280,6 +358,50 @@ public class NanopubLoader {
         }
         logger.warn("Exhausted all peers without successfully retrieving nanopub list for pubkey {} / type {}", pubkeyHash, typeHash);
         return Stream.empty();
+    }
+
+    /**
+     * The sizes of a pubkey's lists on a peer: for each list, by its type hash ("$" for the
+     * list of all nanopubs of the pubkey), the number of its entries. Asked of the peers in
+     * random order, from the first that answers.
+     *
+     * @param pubkeyHash the pubkey
+     * @return the sizes, or null if no peer answered
+     */
+    public static Map<String, Long> retrieveListSizesFromPeers(String pubkeyHash) {
+        List<String> peerUrls = new ArrayList<>(Utils.getPeerUrls());
+        Collections.shuffle(peerUrls);
+        for (String peerUrl : peerUrls) {
+            String requestUrl = peerUrl + "list/" + pubkeyHash + ".json";
+            try (CloseableHttpResponse resp = NanopubUtils.getHttpClient().execute(new HttpGet(requestUrl))) {
+                int httpStatus = resp.getStatusLine().getStatusCode();
+                if (httpStatus < 200 || httpStatus >= 300) {
+                    logger.debug("Peer {} returned HTTP {} for {}; trying next peer", peerUrl, httpStatus, requestUrl);
+                    EntityUtils.consumeQuietly(resp.getEntity());
+                    continue;
+                }
+                Map<String, Long> sizes = new HashMap<>();
+                try (InputStream is = resp.getEntity().getContent()) {
+                    for (JsonElement list : JsonParser.parseReader(new InputStreamReader(is, StandardCharsets.UTF_8)).getAsJsonArray()) {
+                        JsonObject l = list.getAsJsonObject();
+                        if (!l.has("type")) {
+                            continue;
+                        }
+                        JsonElement maxPosition = l.get("maxPosition");
+                        if (maxPosition != null && maxPosition.isJsonObject()) {
+                            // A long in MongoDB's extended JSON, as a strict serializer writes it.
+                            maxPosition = maxPosition.getAsJsonObject().get("$numberLong");
+                        }
+                        long size = (maxPosition == null || maxPosition.isJsonNull()) ? 0 : maxPosition.getAsLong() + 1;
+                        sizes.put(l.get("type").getAsString(), size);
+                    }
+                }
+                return sizes;
+            } catch (IOException | RuntimeException ex) {
+                logger.warn("Failed to fetch the list sizes of pubkey {} from peer {}: {}", pubkeyHash, peerUrl, ex.getMessage());
+            }
+        }
+        return null;
     }
 
     public static Nanopub retrieveNanopub(ClientSession mongoSession, String nanopubId) {

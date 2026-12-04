@@ -1,7 +1,10 @@
 package com.knowledgepixels.registry;
 
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import com.knowledgepixels.registry.db.IndexInitializer;
 import com.mongodb.ErrorCategory;
+import com.mongodb.MongoCommandException;
 import com.mongodb.MongoNamespace;
 import com.mongodb.MongoWriteException;
 import com.mongodb.ServerAddress;
@@ -19,10 +22,9 @@ import net.trustyuri.TrustyUriUtils;
 import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.bson.types.Binary;
-import org.eclipse.rdf4j.common.exception.RDF4JException;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.rio.RDFFormat;
-import org.nanopub.MalformedNanopubException;
 import org.nanopub.Nanopub;
 import org.nanopub.NanopubUtils;
 import org.nanopub.extra.security.MalformedCryptoElementException;
@@ -36,11 +38,18 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.security.GeneralSecurityException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.Date;
+import java.util.Deque;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -59,6 +68,11 @@ public class RegistryDB {
     private static MongoDatabase mongoDB;
 
     /**
+     * Whether the database can run multi-document transactions. Set by {@link #init()}.
+     */
+    private static boolean transactionsSupported;
+
+    /**
      * Returns the MongoDB database instance.
      *
      * @return the MongoDatabase instance
@@ -74,6 +88,47 @@ public class RegistryDB {
      */
     public static MongoClient getClient() {
         return mongoClient;
+    }
+
+    /**
+     * Whether the database can run multi-document transactions, which a replica set and a
+     * sharded cluster can and a standalone server cannot. The task runner runs the tasks that
+     * ask for a transaction without one if it cannot (issue #238).
+     *
+     * @return true if transactions are available
+     */
+    public static boolean transactionsSupported() {
+        return transactionsSupported;
+    }
+
+    /**
+     * Whether a server that answered the {@code hello} command with the given response can run
+     * transactions: a replica set member names its set, and a router of a sharded cluster says
+     * {@code isdbgrid}.
+     *
+     * @param helloResponse the response to {@code hello} (or {@code isMaster})
+     * @return true if transactions are available
+     */
+    static boolean supportsTransactions(Document helloResponse) {
+        return helloResponse.get("setName") != null || "isdbgrid".equals(helloResponse.get("msg"));
+    }
+
+    private static boolean checkTransactionSupport(String host, int port) {
+        Document hello;
+        try {
+            hello = mongoDB.runCommand(new Document("hello", 1));
+        } catch (MongoCommandException ex) {
+            // Servers before 4.4.2 know the command only by its old name.
+            hello = mongoDB.runCommand(new Document("isMaster", 1));
+        }
+        if (supportsTransactions(hello)) {
+            logger.info("MongoDB at {}:{} supports transactions", host, port);
+            return true;
+        }
+        logger.error("MongoDB at {}:{} is a standalone server, which cannot run transactions. Tasks are therefore"
+                + " run without them, and a task that fails leaves what it wrote before failing behind. Run MongoDB"
+                + " as a replica set to fix this: start it with --replSet rs0 and run rs.initiate() once.", host, port);
+        return false;
     }
 
     /**
@@ -99,6 +154,7 @@ public class RegistryDB {
         logger.info("Initializing RegistryDB connection to database '{}' at {}:{}", REGISTRY_DB_NAME, REGISTRY_DB_HOST, REGISTRY_DB_PORT);
         mongoClient = MongoClients.create("mongodb://" + REGISTRY_DB_HOST + ":" + REGISTRY_DB_PORT);
         mongoDB = mongoClient.getDatabase(REGISTRY_DB_NAME);
+        transactionsSupported = checkTransactionSupport(REGISTRY_DB_HOST, REGISTRY_DB_PORT);
 
         try (ClientSession mongoSession = mongoClient.startSession()) {
             logger.debug("MongoDB client session started for initialization");
@@ -501,12 +557,16 @@ public class RegistryDB {
     }
 
     /**
-     * Loads a nanopublication into the database, optionally filtering by public key hash and types.
+     * Loads a nanopublication into the database, and onto lists of its pubkey.
      *
      * @param mongoSession the MongoDB client session
      * @param nanopub      the nanopublication to load
-     * @param pubkeyHash   the public key hash to filter by (can be null)
-     * @param types        the types to filter by (can be empty)
+     * @param pubkeyHash   the hash of the public key the nanopublication has to be signed with;
+     *                     null stores it without putting it on any list of its own
+     * @param types        the lists to put it on: "$" stands for the list of all nanopublications
+     *                     of the pubkey plus one list per covered type the nanopublication has;
+     *                     a named type stands for the list of that type, which the
+     *                     nanopublication only joins if it has that type (can be empty)
      * @return true if the nanopublication was loaded, false otherwise
      */
     public static boolean loadNanopub(ClientSession mongoSession, Nanopub nanopub, String pubkeyHash, String... types) {
@@ -591,6 +651,7 @@ public class RegistryDB {
         }
         recordHash(mongoSession, verifiedPubkey);
 
+        boolean inserted = false;
         if (has(mongoSession, Collection.NANOPUBS.toString(), ac)) {
             logger.debug("Skipping nanopub {}: already present in the database", nanopub.getUri());
         } else {
@@ -605,7 +666,6 @@ public class RegistryDB {
                 throw new RuntimeException(ex);
             }
             long counter = getNextCounter(mongoSession);
-            boolean inserted = false;
             try {
                 collection(Collection.NANOPUBS.toString()).insertOne(mongoSession, new Document("_id", ac).append("fullId", nanopub.getUri().stringValue()).append("counter", counter).append("pubkey", ph).append("content", nanopubString).append("jelly", new Binary(jellyContent)));
                 inserted = true;
@@ -618,151 +678,445 @@ public class RegistryDB {
                 // Another thread inserted this nanopub concurrently — safe to skip
                 logger.debug("Skipping nanopub {}: inserted concurrently by another thread", nanopub.getUri());
             }
-
-            if (inserted) {
-                for (IRI invalidatedId : Utils.getInvalidatedNanopubIds(nanopub)) {
-                    String invalidatedAc = TrustyUriUtils.getArtifactCode(invalidatedId.stringValue());
-                    if (invalidatedAc == null) {
-                        logger.warn("Nanopub {} references invalidated nanopub {} with an unresolvable artifact code; skipping", nanopub.getUri(), invalidatedId);
-                        continue;  // This should never happen; checking here just to be sure
-                    }
-
-                    // Add this nanopub also to all lists of invalidated nanopubs:
-                    logger.debug("Nanopub {} invalidates {}; updating list entries and trust edges", nanopub.getUri(), invalidatedId);
-                    collection("invalidations").insertOne(mongoSession, new Document("invalidatingNp", ac).append("invalidatingPubkey", ph).append("invalidatedNp", invalidatedAc));
-                    try (MongoCursor<Document> invalidatedEntries = collection("listEntries").find(mongoSession, new Document("np", invalidatedAc).append("pubkey", ph)).cursor()) {
-                        while (invalidatedEntries.hasNext()) {
-                            Document invalidatedEntry = invalidatedEntries.next();
-                            addToList(mongoSession, nanopub, ph, invalidatedEntry.getString("type"));
-                        }
-                    }
-
-                    collection("listEntries").updateMany(mongoSession, new Document("np", invalidatedAc).append("pubkey", ph), new Document("$set", new Document("invalidated", true)));
-
-                    collection("trustEdges").updateMany(mongoSession, new Document("source", invalidatedAc), new Document("$set", new Document("invalidated", true)));
-                    logger.debug("Marked invalidated entries and trust edges for invalidated artifact {}", invalidatedAc);
-                }
-            }
         }
 
-        if (pubkeyHash != null) {
+        // The lists this nanopub goes on, resolved before waiting for the turn below, as
+        // recording a type hash is a round trip of its own.
+        List<String> ownTypeHashes = new ArrayList<>();
+        if (pubkeyHash != null && types.length > 0) {
+            Set<IRI> nanopubTypes = NanopubUtils.getTypes(nanopub);
             for (String type : types) {
-                // TODO Check if nanopub really has the type?
-                addToList(mongoSession, nanopub, pubkeyHash, Utils.getTypeHash(mongoSession, type));
                 if (type.equals("$")) {
-                    for (IRI t : NanopubUtils.getTypes(nanopub)) {
+                    ownTypeHashes.add(Utils.getTypeHash(mongoSession, type));
+                    for (IRI t : nanopubTypes) {
                         String th = Utils.getTypeHash(mongoSession, t);
                         if (CoverageFilter.isCoveredType(th)) {
-                            addToList(mongoSession, nanopub, pubkeyHash, th);
+                            ownTypeHashes.add(th);
                         }
                     }
-                }
-            }
-        }
-
-        // Add the invalidating nanopubs also to the lists of this nanopub:
-        try (MongoCursor<Document> invalidations = collection("invalidations").find(mongoSession, new Document("invalidatedNp", ac).append("invalidatingPubkey", ph)).cursor()) {
-            if (invalidations.hasNext()) {
-                collection("listEntries").updateMany(mongoSession, new Document("np", ac).append("pubkey", ph), new Document("$set", new Document("invalidated", true)));
-                collection("trustEdges").updateMany(mongoSession, new Document("source", ac), new Document("$set", new Document("invalidated", true)));
-                logger.debug("Marked existing list entries and trust edges for nanopub {} as invalidated due to invalidations", ac);
-            }
-            while (invalidations.hasNext()) {
-                String iac = invalidations.next().getString("invalidatingNp");
-                try {
-                    Document npDoc = collection(Collection.NANOPUBS.toString()).find(mongoSession, new Document("_id", iac)).projection(new Document("jelly", 1)).first();
-                    Nanopub inp = JellyUtils.readFromDB(npDoc.get("jelly", Binary.class).getData());
-                    for (IRI type : NanopubUtils.getTypes(inp)) {
-                        addToList(mongoSession, inp, ph, Utils.getTypeHash(mongoSession, type));
-                    }
-                } catch (RDF4JException | MalformedNanopubException ex) {
-                    logger.error("Failed to load invalidating nanopub {} for invalidation record; skipping", iac, ex);
-                }
-            }
-
-        }
-    }
-
-    private static void addToList(ClientSession mongoSession, Nanopub nanopub, String pubkeyHash, String typeHash) {
-        String ac = TrustyUriUtils.getArtifactCode(nanopub.getUri().stringValue());
-        try {
-            insert(mongoSession, "lists", new Document("pubkey", pubkeyHash).append("type", typeHash).append("maxPosition", -1L));
-            logger.debug("Ensured list document exists for pubkey={} type={}", pubkeyHash, typeHash);
-        } catch (MongoWriteException e) {
-            // Duplicate key error -- ignore it
-            if (e.getError().getCategory() != ErrorCategory.DUPLICATE_KEY) {
-                logger.error("Failed to create list document for pubkey={} type={}: {}", pubkeyHash, typeHash, e.getMessage(), e);
-                throw e;
-            }
-            logger.trace("List document already existed for pubkey={} type={}", pubkeyHash, typeHash);
-        }
-
-        if (has(mongoSession, "listEntries", new Document("pubkey", pubkeyHash).append("type", typeHash).append("np", ac))) {
-            logger.debug("Already listed: nanopub {} (artifact {}) for pubkey={} type={}", nanopub.getUri(), ac, pubkeyHash, typeHash);
-        } else {
-            initListPositionIfNeeded(mongoSession, pubkeyHash, typeHash);
-
-            for (int attempt = 0; ; attempt++) {
-                // Atomically claim next position
-                Document updated = collection("lists").findOneAndUpdate(mongoSession, new Document("pubkey", pubkeyHash).append("type", typeHash), new Document("$inc", new Document("maxPosition", 1L)), new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER));
-                long position = updated.getLong("maxPosition");
-
-                // Get checksum from previous entry by exact position lookup (O(1) index hit)
-                String checksum;
-                if (position == 0) {
-                    checksum = NanopubUtils.updateXorChecksum(nanopub.getUri(), NanopubUtils.INIT_CHECKSUM);
+                } else if (hasType(nanopubTypes, type)) {
+                    ownTypeHashes.add(Utils.getTypeHash(mongoSession, type));
                 } else {
-                    Document prevEntry = collection("listEntries").find(mongoSession, new Document("pubkey", pubkeyHash).append("type", typeHash).append("position", position - 1)).first();
-                    String prevChecksum = (prevEntry != null) ? prevEntry.getString("checksum") : null;
-                    if (prevChecksum == null) {
-                        // Rare: previous entry not yet inserted by concurrent thread; fall back to sorted query
-                        Document maxDoc = getMaxValueDocument(mongoSession, "listEntries", new Document("pubkey", pubkeyHash).append("type", typeHash), "position");
-                        prevChecksum = (maxDoc != null) ? maxDoc.getString("checksum") : NanopubUtils.INIT_CHECKSUM;
-                    }
-                    checksum = NanopubUtils.updateXorChecksum(nanopub.getUri(), prevChecksum);
+                    // A named type says which list the caller is filling, not what the nanopub
+                    // is: the callers pass the core types for every nanopub of a pubkey whose
+                    // other lists are not loaded yet, and a peer's list can hold entries of
+                    // other types. The list of a type is for the nanopubs of that type, and
+                    // for the ones that invalidate them, which get there further down.
+                    logger.debug("Not adding nanopub {} to the list of type {} of pubkey {}: it does not have that type", nanopub.getUri(), type, pubkeyHash);
                 }
+            }
+        }
 
+        List<String> invalidatedAcs = new ArrayList<>();
+        for (IRI invalidatedId : Utils.getInvalidatedNanopubIds(nanopub)) {
+            String invalidatedAc = TrustyUriUtils.getArtifactCode(invalidatedId.stringValue());
+            if (invalidatedAc == null) {
+                logger.warn("Nanopub {} references invalidated nanopub {} with an unresolvable artifact code; skipping", nanopub.getUri(), invalidatedId);
+                continue;  // This should never happen; checking here just to be sure
+            }
+            invalidatedAcs.add(invalidatedAc);
+        }
+
+        // A nanopub that was stored before has usually been through all of what follows. What
+        // it is on record for is looked up here, before waiting for the turn below, where the
+        // workers of a parallel load run side by side. Only answers that cannot turn stale are
+        // taken from here: an entry is never taken off a list again, and an invalidation
+        // record is never removed.
+        Set<String> listedOn = new LinkedHashSet<>();
+        Set<String> recordedBefore = new HashSet<>();
+        Set<String> settledInvalidators = new HashSet<>();
+        boolean markedBefore = false;
+        if (!inserted) {
+            listedOn.addAll(listedTypes(mongoSession, ph, ac));
+            if (!invalidatedAcs.isEmpty()) {
+                for (Document record : collection("invalidations").find(mongoSession, new Document("invalidatingNp", ac).append("invalidatingPubkey", ph))) {
+                    recordedBefore.add(record.getString("invalidatedNp"));
+                }
+                for (String invalidatedAc : invalidatedAcs) {
+                    if (recordedBefore.contains(invalidatedAc)) {
+                        // The record is in place, so marking again needs no particular moment.
+                        markInvalidated(mongoSession, ph, invalidatedAc);
+                    }
+                }
+            }
+            // The same for the invalidations of this nanopub: an invalidating nanopub that is
+            // on the lists this nanopub is on stays on them, and in a parallel load the
+            // entries of this nanopub can be marked right away, as the ones still to come wait
+            // in the batch and are marked there.
+            boolean inParallelLoad = AppendOrder.currentBatch() != null;
+            for (String invalidatingAc : invalidatorsOf(mongoSession, ph, ac)) {
+                if (inParallelLoad && !markedBefore) {
+                    markInvalidated(mongoSession, ph, ac);
+                    markedBefore = true;
+                }
+                if (listedTypes(mongoSession, ph, invalidatingAc).containsAll(listedOn)) {
+                    settledInvalidators.add(invalidatingAc);
+                }
+            }
+        }
+
+        // Everything from here on appends to lists. In a parallel load this waits for the
+        // nanopub's turn, so that the lists keep the order of the stream (see AppendOrder), and
+        // the appends go through the load's batch (see ListAppendBatch).
+        AppendOrder.awaitTurn();
+        ListAppendBatch batch = AppendOrder.currentBatch();
+        Set<String> appendedNow = new HashSet<>();
+
+        // The invalidations this nanopub makes are applied whether it was stored just now or
+        // before: a registry that stopped between storing a nanopub and applying them, or with
+        // entries still waiting in a batch, would otherwise never make up for it, as the
+        // nanopub counts as known from then on. Every step is safe to repeat.
+        for (String invalidatedAc : invalidatedAcs) {
+            boolean recorded = recordedBefore.contains(invalidatedAc);
+            if (!recorded) {
+                logger.debug("Nanopub {} invalidates {}; updating list entries and trust edges", nanopub.getUri(), invalidatedAc);
+                // Recorded before the entries are marked: whoever lists the invalidated nanopub
+                // from now on finds the record, and what is listed already is marked below.
+                Document record = new Document("invalidatingNp", ac).append("invalidatingPubkey", ph).append("invalidatedNp", invalidatedAc);
                 try {
-                    collection("listEntries").insertOne(mongoSession, new Document("pubkey", pubkeyHash).append("type", typeHash).append("position", position).append("np", ac).append("checksum", checksum).append("invalidated", false));
-                    logger.debug("Inserted list entry: pubkey={} type={} np={} position={} checksum={}", pubkeyHash, typeHash, ac, position, checksum);
-                    break;
+                    collection("invalidations").updateOne(mongoSession, record, new Document("$setOnInsert", record), new UpdateOptions().upsert(true));
                 } catch (MongoWriteException e) {
+                    // Another writer loading this nanopub at the same moment recorded it first.
                     if (e.getError().getCategory() != ErrorCategory.DUPLICATE_KEY) {
-                        logger.error("Failed to insert list entry for pubkey={} type={} np={}: {}", pubkeyHash, typeHash, ac, e.getMessage(), e);
                         throw e;
                     }
-                    if (has(mongoSession, "listEntries", new Document("pubkey", pubkeyHash).append("type", typeHash).append("np", ac))) {
-                        logger.debug("Concurrent insert detected and entry already exists for pubkey={} type={} np={}", pubkeyHash, typeHash, ac);
-                        break; // Already listed by concurrent thread
+                }
+            }
+
+            // Add this nanopub also to all lists of the invalidated nanopub:
+            List<String> typesOfInvalidated = new ArrayList<>(listedTypes(mongoSession, ph, invalidatedAc));
+            if (batch != null) {
+                typesOfInvalidated.addAll(batch.pendingTypesOf(ph, invalidatedAc));
+            }
+            for (String typeHash : typesOfInvalidated) {
+                if (listedOn.add(typeHash) && addToList(mongoSession, nanopub.getUri(), ac, ph, typeHash, !inserted)) {
+                    appendedNow.add(typeHash);
+                }
+            }
+
+            if (!recorded) {
+                markInvalidated(mongoSession, ph, invalidatedAc);
+                logger.debug("Marked invalidated entries and trust edges for invalidated artifact {}", invalidatedAc);
+            }
+            if (batch != null) {
+                batch.markInvalidated(ph, invalidatedAc);
+            }
+        }
+
+        for (String typeHash : ownTypeHashes) {
+            // Skipping the lists this nanopub is known to be on, including the ones it was
+            // put on just above. On the others, only a nanopub that was stored before can be
+            // listed by now, so only that case asks the database again.
+            if (listedOn.add(typeHash) && addToList(mongoSession, nanopub.getUri(), ac, pubkeyHash, typeHash, !inserted)) {
+                appendedNow.add(typeHash);
+            }
+        }
+
+        // The other direction: the nanopubs that invalidate this one. Whichever of the two
+        // arrives first, the outcome has to be the same, so what an invalidating nanopub does
+        // above when it arrives second is done here when it arrived first: the entries of this
+        // nanopub are marked, and the invalidating nanopub joins the lists this one is on. The
+        // records are looked up now that the entries of this nanopub are in place (or waiting
+        // in the batch), so that none that was written meanwhile is missed.
+        List<String> invalidators = invalidatorsOf(mongoSession, ph, ac);
+        if (!invalidators.isEmpty()) {
+            if (!markedBefore) {
+                markInvalidated(mongoSession, ph, ac);
+                logger.debug("Marked existing list entries and trust edges for nanopub {} as invalidated due to invalidations", ac);
+            }
+            if (batch != null) {
+                batch.markInvalidated(ph, ac);
+            }
+            for (String typeHash : listedOn) {
+                boolean listedBefore = !appendedNow.contains(typeHash);
+                for (String invalidatingAc : invalidators) {
+                    if (listedBefore && settledInvalidators.contains(invalidatingAc)) {
+                        continue;
                     }
-                    if (attempt >= 100) {
-                        logger.error("Failed to insert list entry after {} attempts for pubkey={} type={} np={}", attempt + 1, pubkeyHash, typeHash, ac);
-                        throw new RuntimeException("Failed to insert list entry after " + (attempt + 1) + " attempts");
-                    }
-                    logger.debug("Retrying list entry insert (attempt {}) for pubkey={} type={} np={}", attempt + 1, pubkeyHash, typeHash, ac);
+                    addInvalidatorToList(mongoSession, ph, typeHash, invalidatingAc);
                 }
             }
         }
     }
 
     /**
-     * Lazily initializes the maxPosition field on a lists document for lists
-     * created before this field existed. Uses a one-time sorted query, then
-     * all subsequent calls use the atomic counter.
+     * Puts a nanopub that invalidates another on a list the invalidated one is on, and the
+     * nanopubs that invalidate it in turn, down the chain of versions.
+     * <p>
+     * This is the rule that makes the lists independent of the order of arrival: the types of
+     * an invalidated nanopub also apply to the nanopub that invalidates it, whether the
+     * invalidation was recorded before or after the invalidated nanopub got onto the list. A
+     * nanopub that is on the list already is not followed further, as the ones invalidating it
+     * joined the list along with it.
+     *
+     * @return the number of entries added
      */
-    private static void initListPositionIfNeeded(ClientSession mongoSession, String pubkeyHash, String typeHash) {
-        Document listDoc = collection("lists").find(mongoSession, new Document("pubkey", pubkeyHash).append("type", typeHash)).first();
-        if (listDoc == null || listDoc.get("maxPosition") != null) {
-            logger.trace("initListPositionIfNeeded: no action needed for pubkey={} type={}", pubkeyHash, typeHash);
-            return;
+    static int addInvalidatorToList(ClientSession mongoSession, String pubkeyHash, String typeHash, String invalidatingAc) {
+        ListAppendBatch batch = AppendOrder.currentBatch();
+        int added = 0;
+        Deque<String> toAdd = new ArrayDeque<>();
+        toAdd.add(invalidatingAc);
+        while (!toAdd.isEmpty()) {
+            String ac = toAdd.remove();
+            if (!Utils.isWellFormedArtifactCode(ac)) {
+                // Left from before the artifact code was checked on ingest. It cannot be
+                // decoded for the checksum of the list, so it cannot go on one.
+                logger.error("Not adding the invalidating nanopub '{}' to list pubkey={} type={}: its artifact code is malformed", ac, pubkeyHash, typeHash);
+                continue;
+            }
+            // Only the artifact code of the URI enters the checksum.
+            IRI uri = SimpleValueFactory.getInstance().createIRI("https://w3id.org/np/" + ac);
+            if (!addToList(mongoSession, uri, ac, pubkeyHash, typeHash, true)) {
+                continue;
+            }
+            added++;
+            logger.debug("Added invalidating nanopub {} to list pubkey={} type={}", ac, pubkeyHash, typeHash);
+            List<String> itsInvalidators = invalidatorsOf(mongoSession, pubkeyHash, ac);
+            if (!itsInvalidators.isEmpty()) {
+                // It is invalidated itself, and so is the entry it just got.
+                if (batch != null) {
+                    batch.markInvalidated(pubkeyHash, ac);
+                } else {
+                    collection("listEntries").updateMany(mongoSession, new Document("np", ac).append("pubkey", pubkeyHash), new Document("$set", new Document("invalidated", true)));
+                }
+                toAdd.addAll(itsInvalidators);
+            }
+        }
+        return added;
+    }
+
+    /**
+     * Makes the lists reflect one invalidation record: the entries of the invalidated nanopub
+     * under the pubkey are marked, and the invalidating nanopub is on every list of that
+     * pubkey the invalidated one is on. This is what loading the two nanopubs comes to in
+     * either order; {@link com.knowledgepixels.registry.db.DataRepair} uses it for records
+     * that earlier versions left incomplete. Safe to repeat.
+     *
+     * @return the number of entries that were marked plus the number that were added
+     */
+    public static long completeInvalidation(ClientSession mongoSession, String invalidatingAc, String pubkeyHash, String invalidatedAc) {
+        Set<String> typesOfInvalidated = listedTypes(mongoSession, pubkeyHash, invalidatedAc);
+        if (typesOfInvalidated.isEmpty()) {
+            return 0;
+        }
+        long changed = collection("listEntries").updateMany(mongoSession,
+                new Document("np", invalidatedAc).append("pubkey", pubkeyHash).append("invalidated", new Document("$ne", true)),
+                new Document("$set", new Document("invalidated", true))).getModifiedCount();
+        Set<String> typesOfInvalidating = listedTypes(mongoSession, pubkeyHash, invalidatingAc);
+        if (typesOfInvalidating.containsAll(typesOfInvalidated)) {
+            return changed;
+        }
+        if (!has(mongoSession, Collection.NANOPUBS.toString(), invalidatingAc)) {
+            // A record is written when its invalidating nanopub is stored, so this should not happen.
+            logger.error("Invalidation record names {} as invalidating {}, but that nanopub is not stored; not adding it to any list", invalidatingAc, invalidatedAc);
+            return changed;
+        }
+        for (String typeHash : typesOfInvalidated) {
+            if (!typesOfInvalidating.contains(typeHash)) {
+                changed += addInvalidatorToList(mongoSession, pubkeyHash, typeHash, invalidatingAc);
+            }
+        }
+        return changed;
+    }
+
+    /** Whether the given type is among the types of a nanopub, as {@link NanopubUtils#getTypes} reports them. */
+    private static boolean hasType(Set<IRI> nanopubTypes, String type) {
+        for (IRI t : nanopubTypes) {
+            if (t.stringValue().equals(type)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The types of the lists of the given pubkey that a nanopub has an entry on. */
+    private static Set<String> listedTypes(ClientSession mongoSession, String pubkeyHash, String ac) {
+        Set<String> types = new LinkedHashSet<>();
+        for (Document entry : collection("listEntries").find(mongoSession, new Document("np", ac).append("pubkey", pubkeyHash)).projection(new Document("type", 1))) {
+            types.add(entry.getString("type"));
+        }
+        return types;
+    }
+
+    /** The nanopubs on record as invalidating the given nanopub for the given pubkey. */
+    private static List<String> invalidatorsOf(ClientSession mongoSession, String pubkeyHash, String ac) {
+        List<String> invalidators = new ArrayList<>();
+        for (Document record : collection("invalidations").find(mongoSession, new Document("invalidatedNp", ac).append("invalidatingPubkey", pubkeyHash))) {
+            invalidators.add(record.getString("invalidatingNp"));
+        }
+        return invalidators;
+    }
+
+    /**
+     * Marks the list entries of an invalidated nanopub under the given pubkey as invalidated,
+     * and the trust edges it is the source of if the pubkey is the one that signed it (see
+     * {@link #trustEdgeSourceSigner}). Safe to repeat.
+     */
+    private static void markInvalidated(ClientSession mongoSession, String pubkeyHash, String invalidatedAc) {
+        collection("listEntries").updateMany(mongoSession, new Document("np", invalidatedAc).append("pubkey", pubkeyHash), new Document("$set", new Document("invalidated", true)));
+        for (String fromPubkey : trustEdgeOrigins(mongoSession, invalidatedAc, true)) {
+            if (pubkeyHash.equals(trustEdgeSourceSigner(mongoSession, invalidatedAc, fromPubkey))) {
+                collection("trustEdges").updateMany(mongoSession, new Document("source", invalidatedAc).append("fromPubkey", fromPubkey), new Document("$set", new Document("invalidated", true)));
+            }
+        }
+    }
+
+    /** The {@code fromPubkey} values of the trust edges sourced from a nanopub, usually none. */
+    private static Set<String> trustEdgeOrigins(ClientSession mongoSession, String sourceAc, boolean onlyUnmarked) {
+        Document filter = new Document("source", sourceAc);
+        if (onlyUnmarked) {
+            filter.append("invalidated", new Document("$ne", true));
+        }
+        Set<String> fromPubkeys = new HashSet<>();
+        for (Document edge : collection("trustEdges").find(mongoSession, filter).projection(new Document("fromPubkey", 1))) {
+            fromPubkeys.add(edge.getString("fromPubkey"));
+        }
+        return fromPubkeys;
+    }
+
+    /**
+     * The pubkey that signed the source of a trust edge. Only an invalidation made with that
+     * pubkey counts for the edge: nobody else can take back an endorsement, just as an
+     * invalidation only counts on the lists of the pubkey that made it.
+     * <p>
+     * An edge is sourced from a nanopub of the pubkey it starts from, so that is its signer.
+     * The exception are the root edges of an instance, which start from the placeholder
+     * {@code $} and are sourced from the setting; there the signer is looked up.
+     *
+     * @return the pubkey hash, or null if it cannot be determined
+     */
+    private static String trustEdgeSourceSigner(ClientSession mongoSession, String sourceAc, String fromPubkey) {
+        if (!"$".equals(fromPubkey)) {
+            return fromPubkey;
+        }
+        Document source = collection(Collection.NANOPUBS.toString()).find(mongoSession, new Document("_id", sourceAc)).projection(new Document("pubkey", 1)).first();
+        return source == null ? null : source.getString("pubkey");
+    }
+
+    /**
+     * Whether the source of a trust edge is invalidated, that is, whether there is an
+     * invalidation of it on record that was made with the pubkey that signed it.
+     */
+    public static boolean isTrustEdgeSourceInvalidated(ClientSession mongoSession, String sourceAc, String fromPubkey) {
+        String signer = trustEdgeSourceSigner(mongoSession, sourceAc, fromPubkey);
+        return signer != null && has(mongoSession, "invalidations", new Document("invalidatedNp", sourceAc).append("invalidatingPubkey", signer));
+    }
+
+    /**
+     * Whether an invalidation of the given nanopub made with the given pubkey would invalidate
+     * a trust edge, that is, whether the nanopub is the source of one and that pubkey signed it.
+     */
+    static boolean invalidatesTrustEdges(ClientSession mongoSession, String pubkeyHash, String invalidatedAc) {
+        for (String fromPubkey : trustEdgeOrigins(mongoSession, invalidatedAc, false)) {
+            if (pubkeyHash.equals(trustEdgeSourceSigner(mongoSession, invalidatedAc, fromPubkey))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Appends a nanopub to the list of the given pubkey and type, unless it is on it already.
+     * <p>
+     * Positions and checksums form a chain: the entry at position {@code p} carries the XOR
+     * checksum of the entries at positions {@code 0..p}. That is only true if every entry is
+     * computed from its direct predecessor, so the append is driven by the entries themselves
+     * rather than by a separate counter: the writer reads the entry with the highest position,
+     * derives the next position and checksum from it, and inserts. The unique index on the
+     * position lets only one of several concurrent writers have a given position, and that
+     * writer has by construction chained off the entry right before it; the others lose the
+     * insert and start over from the new end of the chain. (Claiming the position with an
+     * atomic counter first and looking the predecessor up afterwards, as earlier versions did,
+     * let concurrent writers chain off whatever entry happened to be visible, which corrupted
+     * the chains; see issue #205 and {@link com.knowledgepixels.registry.db.DataRepair}.)
+     * <p>
+     * In a parallel load the appends are ordered and batched by the load's
+     * {@link ListAppendBatch}, which keeps the tail of each list in memory and writes the
+     * entries in batches; the direct path below is then only the fallback for entries the
+     * batch could not place.
+     * <p>
+     * {@code lists.maxPosition} is a derived counter for the pages that show list sizes. It is
+     * advanced with {@code $max} after the insert, so it never moves backwards and catches up
+     * on the next append if a crash left it behind.
+     *
+     * @param mayBeListed whether the nanopub may already be on the list, in which case the
+     *                    database is asked first. A nanopub stored by this very call is not,
+     *                    short of another writer loading the same nanopub at the same moment;
+     *                    the unique index on the nanopub then refuses the second entry
+     * @return whether an entry was added (or queued); false if the nanopub is on the list already
+     */
+    private static boolean addToList(ClientSession mongoSession, IRI nanopubUri, String ac, String pubkeyHash, String typeHash, boolean mayBeListed) {
+        Document listFilter = new Document("pubkey", pubkeyHash).append("type", typeHash);
+        ListAppendBatch batch = AppendOrder.currentBatch();
+        if (batch == null || !batch.isListKnown(pubkeyHash, typeHash)) {
+            try {
+                insert(mongoSession, "lists", new Document(listFilter).append("maxPosition", -1L));
+                logger.debug("Ensured list document exists for pubkey={} type={}", pubkeyHash, typeHash);
+            } catch (MongoWriteException e) {
+                // Duplicate key error -- ignore it
+                if (e.getError().getCategory() != ErrorCategory.DUPLICATE_KEY) {
+                    logger.error("Failed to create list document for pubkey={} type={}: {}", pubkeyHash, typeHash, e.getMessage(), e);
+                    throw e;
+                }
+                logger.trace("List document already existed for pubkey={} type={}", pubkeyHash, typeHash);
+            }
+            if (batch != null) {
+                batch.listKnown(pubkeyHash, typeHash);
+            }
         }
 
-        Document maxDoc = getMaxValueDocument(mongoSession, "listEntries", new Document("pubkey", pubkeyHash).append("type", typeHash), "position");
-        long maxPos = (maxDoc != null) ? maxDoc.getLong("position") : -1L;
+        if (batch != null && batch.isPending(pubkeyHash, typeHash, ac)) {
+            logger.debug("Already pending: nanopub {} for pubkey={} type={}", ac, pubkeyHash, typeHash);
+            return false;
+        }
+        if (mayBeListed && has(mongoSession, "listEntries", new Document(listFilter).append("np", ac))) {
+            logger.debug("Already listed: nanopub {} for pubkey={} type={}", ac, pubkeyHash, typeHash);
+            return false;
+        }
 
-        // Conditional update: only set if maxPosition still doesn't exist (race-safe)
-        collection("lists").updateOne(mongoSession, new Document("pubkey", pubkeyHash).append("type", typeHash).append("maxPosition", new Document("$exists", false)), new Document("$set", new Document("maxPosition", maxPos)));
-        logger.debug("Initialized maxPosition={} for list pubkey={} type={}", maxPos, pubkeyHash, typeHash);
+        if (batch != null) {
+            batch.append(mongoSession, pubkeyHash, typeHash, nanopubUri, ac);
+            return true;
+        }
+        return appendDirectly(mongoSession, nanopubUri, ac, pubkeyHash, typeHash, false);
+    }
+
+    /**
+     * Appends an entry off the actual end of the list, retrying when another writer gets the
+     * position first. See {@link #addToList} for why this yields a sequential chain.
+     *
+     * @return whether the entry was added; false if another writer listed the nanopub meanwhile
+     */
+    static boolean appendDirectly(ClientSession mongoSession, IRI nanopubUri, String ac, String pubkeyHash, String typeHash, boolean invalidated) {
+        Document listFilter = new Document("pubkey", pubkeyHash).append("type", typeHash);
+        for (int attempt = 0; ; attempt++) {
+            // The end of the chain, via the (pubkey, type, position) index
+            Document last = getMaxValueDocument(mongoSession, "listEntries", listFilter, "position");
+            long position = (last == null) ? 0L : last.getLong("position") + 1;
+            String prevChecksum = (last == null || last.getString("checksum") == null) ? NanopubUtils.INIT_CHECKSUM : last.getString("checksum");
+            String checksum = NanopubUtils.updateXorChecksum(nanopubUri, prevChecksum);
+
+            try {
+                collection("listEntries").insertOne(mongoSession, new Document(listFilter).append("position", position).append("np", ac).append("checksum", checksum).append("invalidated", invalidated));
+                collection("lists").updateOne(mongoSession, listFilter, new Document("$max", new Document("maxPosition", position)));
+                logger.debug("Inserted list entry: pubkey={} type={} np={} position={} checksum={}", pubkeyHash, typeHash, ac, position, checksum);
+                return true;
+            } catch (MongoWriteException e) {
+                if (e.getError().getCategory() != ErrorCategory.DUPLICATE_KEY) {
+                    logger.error("Failed to insert list entry for pubkey={} type={} np={}: {}", pubkeyHash, typeHash, ac, e.getMessage(), e);
+                    throw e;
+                }
+                if (has(mongoSession, "listEntries", new Document(listFilter).append("np", ac))) {
+                    logger.debug("Concurrent insert detected and entry already exists for pubkey={} type={} np={}", pubkeyHash, typeHash, ac);
+                    return false; // Already listed by concurrent thread
+                }
+                if (attempt >= 100) {
+                    logger.error("Failed to insert list entry after {} attempts for pubkey={} type={} np={}", attempt + 1, pubkeyHash, typeHash, ac);
+                    throw new RuntimeException("Failed to insert list entry after " + (attempt + 1) + " attempts");
+                }
+                logger.debug("Position {} of list pubkey={} type={} was taken concurrently; retrying (attempt {}) for np={}", position, pubkeyHash, typeHash, attempt + 1, ac);
+            }
+        }
     }
 
     /**
@@ -844,62 +1198,149 @@ public class RegistryDB {
     }
 
     /**
-     * Calculates a hash representing the current state of the trust paths in the loading collection.
+     * Calculates the trust network hash: a hash over the trust paths and nothing else.
+     *
+     * <p>
+     * It answers whether two registries compute the same trust network from the same
+     * setting, so it must not depend on anything local to one of them: not on quotas, however
+     * they were set, not on how far an account has been loaded, not on whether a quota has
+     * been reached. Those are covered by the trust state hash
+     * ({@link #calculateTrustStateHash(List, List)}), which decides what gets published
+     * (issue #223).
+     *
+     * <p>
+     * The line format is the one the trust state hash had while it was computed from the
+     * trust paths. A registry on an older version that has no granted quotas and no capped
+     * or still loading accounts therefore reports, as its trust state hash, the very value
+     * this method returns for the same network, which keeps the two comparable while
+     * registries are on different versions.
      *
      * @param mongoSession the MongoDB client session
-     * @return the calculated trust state hash
+     * @return the trust network hash, or null if there are no trust paths, as on a registry
+     * that does not calculate the trust network
      */
-    public static String calculateTrustStateHash(ClientSession mongoSession) {
-        // Accounts still in the 'toLoad' staging status are not yet servable and must not enter the
-        // public trust state: a path's head account flips 'toLoad' -> 'loaded' between UPDATE cycles
-        // (in LOAD_FULL) without changing any trust path, so if those paths were hashed, a leaf
-        // account's promotion would never change the hash and never trigger a new snapshot, leaving
-        // it published as 'toLoad' indefinitely (see issue #119). By excluding 'toLoad' paths here,
-        // crossing out of 'toLoad' is itself a membership change -> hash change -> emission.
-        Set<String> toLoadAccounts = new HashSet<>();
-        try (MongoCursor<Document> ac = collection("accounts_loading")
-                .find(mongoSession, new Document("status", EntryStatus.toLoad.getValue()))
-                .projection(new Document("agent", 1).append("pubkey", 1))
-                .cursor()) {
-            while (ac.hasNext()) {
-                Document a = ac.next();
-                toLoadAccounts.add(a.getString("agent") + "|" + a.getString("pubkey"));
-            }
-        }
-
-        String s;
-        try (MongoCursor<Document> tp = collection("trustPaths_loading").find(mongoSession).sort(ascending("_id")).cursor()) {
-            // TODO Improve this so we don't create the full string just for calculating its hash:
-            s = "";
+    public static String calculateTrustNetworkHash(ClientSession mongoSession) {
+        StringBuilder s = new StringBuilder();
+        try (MongoCursor<Document> tp = collection("trustPaths").find(mongoSession).sort(ascending("_id")).cursor()) {
             while (tp.hasNext()) {
                 Document d = tp.next();
-                if (toLoadAccounts.contains(d.getString("agent") + "|" + d.getString("pubkey"))) {
-                    continue;
-                }
-                s += d.getString("_id") + " (" + d.getString("type") + ")\n";
+                s.append(d.getString("_id")).append(" (").append(d.getString("type")).append(")\n");
             }
         }
-
-        // Reaching a quota changes an account's published status without changing a single trust
-        // path, so without this a 'loaded' -> 'capped' transition would leave the hash alone, no
-        // new snapshot would be emitted, and the published state would keep calling a capped
-        // account 'loaded' (the same trap as issue #119, from the other side). Nothing is appended
-        // while no account is capped — which is every registry that does not enforce quotas — so
-        // this does not move any hash that exists today.
-        try (MongoCursor<Document> ac = collection("accounts_loading")
-                .find(mongoSession, new Document("status", EntryStatus.capped.getValue()))
-                .projection(new Document("agent", 1).append("pubkey", 1))
-                .sort(ascending("agent", "pubkey"))
-                .cursor()) {
-            while (ac.hasNext()) {
-                Document d = ac.next();
-                s += "capped " + d.getString("agent") + "|" + d.getString("pubkey") + "\n";
-            }
+        if (s.isEmpty()) {
+            logger.debug("No trust paths; there is no trust network hash");
+            return null;
         }
+        String hash = Utils.getHash(s.toString());
+        logger.debug("Calculated trust network hash: {}", hash);
+        return hash;
+    }
 
-        String hash = Utils.getHash(s);
+    /**
+     * First line of the text the trust state hash is taken over. Names the format, so that a
+     * change to it is a deliberate one that moves every hash, never an accident.
+     */
+    static final String TRUST_STATE_HASH_FORMAT = "trust-state-1";
+
+    /**
+     * The order in which the accounts of a trust state are hashed and stored.
+     */
+    static final Comparator<Document> TRUST_STATE_ACCOUNT_ORDER = Comparator
+            .comparing((Document a) -> a.getString("agent"), Comparator.nullsFirst(Comparator.naturalOrder()))
+            .thenComparing(a -> a.getString("pubkey"), Comparator.nullsFirst(Comparator.naturalOrder()));
+
+    /**
+     * The order in which the endorsement edges of a trust state are hashed and stored.
+     */
+    static final Comparator<Document> TRUST_STATE_EDGE_ORDER = Comparator
+            .comparing((Document e) -> e.getString("fromAgent"), Comparator.nullsFirst(Comparator.naturalOrder()))
+            .thenComparing(e -> e.getString("fromPubkey"), Comparator.nullsFirst(Comparator.naturalOrder()))
+            .thenComparing(e -> e.getString("toAgent"), Comparator.nullsFirst(Comparator.naturalOrder()))
+            .thenComparing(e -> e.getString("toPubkey"), Comparator.nullsFirst(Comparator.naturalOrder()))
+            .thenComparing(e -> e.getString("viaNanopub"), Comparator.nullsFirst(Comparator.naturalOrder()));
+
+    private static final Gson trustStateHashGson = new GsonBuilder().serializeNulls().disableHtmlEscaping().create();
+
+    /**
+     * Calculates the trust state hash: a hash over everything a trust state snapshot
+     * publishes about the accounts and the endorsement edges between them.
+     *
+     * <p>
+     * Consumers fetch a new snapshot when this value changes, so whatever a snapshot
+     * contains has to be covered by it. It used to be computed from the trust paths plus a
+     * hand-picked list of additions, and each thing missing from that list was a published
+     * change no consumer ever saw (issue #119, capped accounts, granted quotas, and the
+     * ratios and quotas a change to the scoring moves). Hashing the published content itself
+     * covers all of it by construction (issue #223).
+     *
+     * <p>
+     * The value depends on what one registry publishes, including its local configuration,
+     * and is not meant to be compared between registries; that is what
+     * {@link #calculateTrustNetworkHash(ClientSession)} is for. It does not depend on the
+     * order of the given lists, nor on when or as which state the content is published.
+     *
+     * @param accounts the accounts as published in the snapshot
+     * @param edges    the endorsement edges as published in the snapshot
+     * @return the trust state hash
+     */
+    public static String calculateTrustStateHash(List<Document> accounts, List<Document> edges) {
+        List<Document> sortedAccounts = new ArrayList<>(accounts);
+        sortedAccounts.sort(TRUST_STATE_ACCOUNT_ORDER);
+        List<Document> sortedEdges = new ArrayList<>(edges);
+        sortedEdges.sort(TRUST_STATE_EDGE_ORDER);
+
+        // One JSON array per line, with the values in a fixed order: unambiguous whatever a
+        // name contains, and independent of how the documents happen to be laid out.
+        StringBuilder s = new StringBuilder(TRUST_STATE_HASH_FORMAT).append('\n');
+        for (Document a : sortedAccounts) {
+            s.append(trustStateHashGson.toJson(Arrays.asList("account",
+                    a.getString("agent"),
+                    a.getString("pubkey"),
+                    a.getString("status"),
+                    hashableNumber(a.get("depth")),
+                    hashableNumber(a.get("pathCount")),
+                    hashableNumber(a.get("ratio")),
+                    hashableNumber(a.get("quota")),
+                    a.getString("name"),
+                    hashableTime(a.get("nameCreatedAt")),
+                    a.getString("introNanopub")))).append('\n');
+        }
+        for (Document e : sortedEdges) {
+            s.append(trustStateHashGson.toJson(Arrays.asList("edge",
+                    e.getString("fromAgent"),
+                    e.getString("fromPubkey"),
+                    e.getString("toAgent"),
+                    e.getString("toPubkey"),
+                    e.getString("viaNanopub")))).append('\n');
+        }
+        String hash = Utils.getHash(s.toString());
         logger.debug("Calculated trust state hash: {}", hash);
         return hash;
+    }
+
+    /**
+     * Returns a number in the form it is hashed in: a whole number as it is, and a
+     * floating-point one as its bits, which does not depend on how a JVM prints it.
+     */
+    private static Long hashableNumber(Object value) {
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof Double || value instanceof Float) {
+            return Double.doubleToLongBits(((Number) value).doubleValue());
+        }
+        return ((Number) value).longValue();
+    }
+
+    /**
+     * Returns a point in time in the form it is hashed in: milliseconds since the epoch,
+     * which does not depend on the time zone of the JVM.
+     */
+    private static Object hashableTime(Object value) {
+        if (value instanceof Date date) {
+            return date.getTime();
+        }
+        return value == null ? null : value.toString();
     }
 
 }

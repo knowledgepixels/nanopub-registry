@@ -1,3 +1,189 @@
+## [1.18.0](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.17.2...nanopub-registry-1.18.0) (2026-12-02)
+
+### Features
+
+* apply quotas to nanopubs from peers ([#221](https://github.com/knowledgepixels/nanopub-registry/issues/221)) ([e048457](https://github.com/knowledgepixels/nanopub-registry/commit/e048457bde9c88995c98d62a3cbd2ad710bbe47d))
+* margin for maintenance nanopubs and shortest-lists-first loading of capped accounts ([#260](https://github.com/knowledgepixels/nanopub-registry/issues/260)) ([7d8de9f](https://github.com/knowledgepixels/nanopub-registry/commit/7d8de9f91838a383079a2c855b62befcc1e0ad26))
+
+### Dependency updates
+
+* **core-deps:** update dependency org.nanopub:nanopub to v1.102.1 ([#258](https://github.com/knowledgepixels/nanopub-registry/issues/258)) ([eb8ae56](https://github.com/knowledgepixels/nanopub-registry/commit/eb8ae5655b94bdfd1233bff71b248a5fa6dc20b3))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([959361f](https://github.com/knowledgepixels/nanopub-registry/commit/959361fd0916daf8b67add1a58d1783fc3ba10d5))
+
+## [1.17.2](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.17.1...nanopub-registry-1.17.2) (2026-11-30)
+
+### Bug Fixes
+
+* count only claimants with a trust path when assigning pubkeys ([#256](https://github.com/knowledgepixels/nanopub-registry/issues/256)) ([1112652](https://github.com/knowledgepixels/nanopub-registry/commit/1112652aa8bb4d5447a22edaf7f939f9fc76ab56))
+* test and reconsider accounts in LOAD_CORE as IDEBT's frontier does ([#124](https://github.com/knowledgepixels/nanopub-registry/issues/124)) ([83e4d17](https://github.com/knowledgepixels/nanopub-registry/commit/83e4d17127361c6c9c1da8194dda4596ca7aa73b))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([08dc7ed](https://github.com/knowledgepixels/nanopub-registry/commit/08dc7ed1b043fcde7ecd889037a02d417ae9aa05))
+
+## [1.17.1](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.17.0...nanopub-registry-1.17.1) (2026-11-28)
+
+### Dependency updates
+
+* **core-deps:** update dependency io.micrometer:micrometer-registry-prometheus to v1.18.0 ([#230](https://github.com/knowledgepixels/nanopub-registry/issues/230)) ([49ff6ad](https://github.com/knowledgepixels/nanopub-registry/commit/49ff6ad9ec7aea4635b4ed16ba95522ce39b661d))
+* **core-deps:** update dependency org.mongodb:mongodb-driver-sync to v5.15.0 ([#231](https://github.com/knowledgepixels/nanopub-registry/issues/231)) ([6bc9afd](https://github.com/knowledgepixels/nanopub-registry/commit/6bc9afd9ee3b41bf42f44f1cfab63d8a09d9246b))
+* **core-deps:** update dependency org.nanopub:nanopub to v1.100.0 ([#237](https://github.com/knowledgepixels/nanopub-registry/issues/237)) ([2aeb6ff](https://github.com/knowledgepixels/nanopub-registry/commit/2aeb6ffc823b27cf79cf4f7ba71d84872609986e))
+
+### Bug Fixes
+
+* keep one copy of the loading loop in the queue on startup ([#250](https://github.com/knowledgepixels/nanopub-registry/issues/250)) ([f7f90fd](https://github.com/knowledgepixels/nanopub-registry/commit/f7f90fd2b33ef08dc9c77f93460f98c838cb8869))
+* keep staged accounts in the trust state ([#242](https://github.com/knowledgepixels/nanopub-registry/issues/242)) ([4122537](https://github.com/knowledgepixels/nanopub-registry/commit/41225377f66642d92bd0cee6245e3ce2f8a93dd8)), closes [#239](https://github.com/knowledgepixels/nanopub-registry/issues/239)
+* let SEED_TRUST_STATE and EXPAND_TRUST_PATHS complete a partial run when run again ([#238](https://github.com/knowledgepixels/nanopub-registry/issues/238)) ([847d9a6](https://github.com/knowledgepixels/nanopub-registry/commit/847d9a6a03808a28ccb0cc52b3d59caf6ac3558c))
+* publish the explicit pubkeys of a registry without trust calculation ([#241](https://github.com/knowledgepixels/nanopub-registry/issues/241)) ([2d818a6](https://github.com/knowledgepixels/nanopub-registry/commit/2d818a671925d6baf7b4db8a8a310334649ef903))
+* run the short tasks in real transactions and make the long ones safe to run again ([#238](https://github.com/knowledgepixels/nanopub-registry/issues/238)) ([76f2097](https://github.com/knowledgepixels/nanopub-registry/commit/76f20974902025bf03bd7a57772d9325d5a4fd59))
+* take an introduction with a malformed timestamp as undated ([#244](https://github.com/knowledgepixels/nanopub-registry/issues/244)) ([7d02701](https://github.com/knowledgepixels/nanopub-registry/commit/7d027011b2e78e9f96b01d7afa2d312575184567))
+
+### Tests
+
+* **deps:** update dependency org.junit.jupiter:junit-jupiter to v5.14.5 ([#247](https://github.com/knowledgepixels/nanopub-registry/issues/247)) ([1124576](https://github.com/knowledgepixels/nanopub-registry/commit/1124576a821ceeddc25275b7b53ad8a160193f92))
+* **deps:** update dependency org.mockito:mockito-core to v5.25.0 ([#240](https://github.com/knowledgepixels/nanopub-registry/issues/240)) ([9347980](https://github.com/knowledgepixels/nanopub-registry/commit/9347980f4cb69227539cdc6ae9198ee95030afef))
+
+### Build and continuous integration
+
+* **deps:** update dependency org.codehaus.mojo:exec-maven-plugin to v3.7.0 ([#219](https://github.com/knowledgepixels/nanopub-registry/issues/219)) ([2ec98eb](https://github.com/knowledgepixels/nanopub-registry/commit/2ec98ebb2648295e7b6b3c5a1b774e22469e3652))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([58e7501](https://github.com/knowledgepixels/nanopub-registry/commit/58e750169b8422c797900f785ce23e18a5eabec5))
+
+### Refactoring
+
+* drop the unread quota source marker and tidy the trust hash displays ([#245](https://github.com/knowledgepixels/nanopub-registry/issues/245)) ([73ca504](https://github.com/knowledgepixels/nanopub-registry/commit/73ca504cad940e5e1397a9530bce9575e4b793f0)), closes [#223](https://github.com/knowledgepixels/nanopub-registry/issues/223)
+
+## [1.17.0](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.16.0...nanopub-registry-1.17.0) (2026-11-27)
+
+### Features
+
+* split the trust state hash into a network hash and a published-state hash ([#223](https://github.com/knowledgepixels/nanopub-registry/issues/223)) ([1a51449](https://github.com/knowledgepixels/nanopub-registry/commit/1a514494281616bc38197e2b28c96c8f4aba2238))
+
+### Bug Fixes
+
+* publish a new account and the scores it moves as one trust state ([#223](https://github.com/knowledgepixels/nanopub-registry/issues/223)) ([81b44c1](https://github.com/knowledgepixels/nanopub-registry/commit/81b44c15a654b0d4b62096da554337f8406fde45))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([0788f39](https://github.com/knowledgepixels/nanopub-registry/commit/0788f394db039feab605ee1d6253f3540913ec96))
+
+## [1.16.0](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.15.0...nanopub-registry-1.16.0) (2026-11-25)
+
+### Features
+
+* show the quota authorities on the main page and in the info JSON ([bfee8f6](https://github.com/knowledgepixels/nanopub-registry/commit/bfee8f65ea1f76dde1956b705429a7ed5b2355ed))
+
+### Bug Fixes
+
+* report the coverage settings the registry runs with ([5ab306a](https://github.com/knowledgepixels/nanopub-registry/commit/5ab306adfec8a1102b6b33d9565c43b1740e89b8))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([9de2dbf](https://github.com/knowledgepixels/nanopub-registry/commit/9de2dbfc3a01642d3540ecc2c868606d68db6ae5))
+
+## [1.15.0](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.14.2...nanopub-registry-1.15.0) (2026-11-24)
+
+### Features
+
+* a quota grant names its account and approves nothing ([#220](https://github.com/knowledgepixels/nanopub-registry/issues/220)) ([1e2a736](https://github.com/knowledgepixels/nanopub-registry/commit/1e2a736bac71932ec33cd10e820a04e19d34e085))
+* set quotas by nanopublication ([#220](https://github.com/knowledgepixels/nanopub-registry/issues/220)) ([5811faa](https://github.com/knowledgepixels/nanopub-registry/commit/5811faabd5312913c3cf2c994209f4130fec105d))
+
+### Dependency updates
+
+* **core-deps:** update dependency org.nanopub:nanopub to v1.96.0 ([#224](https://github.com/knowledgepixels/nanopub-registry/issues/224)) ([3f7d827](https://github.com/knowledgepixels/nanopub-registry/commit/3f7d8275dd6691a65537e3b1981c62eb7e31e242))
+* **core-deps:** update dependency org.nanopub:nanopub to v1.97.1 ([#232](https://github.com/knowledgepixels/nanopub-registry/issues/232)) ([6426293](https://github.com/knowledgepixels/nanopub-registry/commit/6426293b3e0a2dcaf228d1becb21b63b695a7773))
+* **deps:** update dependency maven to v3.10.1 ([#226](https://github.com/knowledgepixels/nanopub-registry/issues/226)) ([915c280](https://github.com/knowledgepixels/nanopub-registry/commit/915c2806a3997f76cfa1aaafeecf13a99aeb1db2))
+* **deps:** update dependency maven to v3.10.2 ([#233](https://github.com/knowledgepixels/nanopub-registry/issues/233)) ([3e4d767](https://github.com/knowledgepixels/nanopub-registry/commit/3e4d76745f5437d8a7b3d8f8a4e0e521943e4ae6))
+
+### Bug Fixes
+
+* answer a request for an unknown agent with 404 ([c27a598](https://github.com/knowledgepixels/nanopub-registry/commit/c27a5980ac497059fca032910feb6d00bdb14eb6))
+* publish what grants change, and make them unambiguous ([#220](https://github.com/knowledgepixels/nanopub-registry/issues/220)) ([bbd764b](https://github.com/knowledgepixels/nanopub-registry/commit/bbd764b3765591a4b51e501ad4aa64222a4902d2))
+
+### Build and continuous integration
+
+* **deps:** update actions/setup-java action to v6.3.0 ([#225](https://github.com/knowledgepixels/nanopub-registry/issues/225)) ([e1b6a2e](https://github.com/knowledgepixels/nanopub-registry/commit/e1b6a2e90f210531deaec4cbe267fd2e47aaa8a5))
+* **deps:** update dependency semantic-release-preconfigured-conventional-commits to v1.1.159 ([#227](https://github.com/knowledgepixels/nanopub-registry/issues/227)) ([c3fb397](https://github.com/knowledgepixels/nanopub-registry/commit/c3fb3975ac0e2edd5d211dca19412071b597767f))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([d3aa81c](https://github.com/knowledgepixels/nanopub-registry/commit/d3aa81cfc70db50e35e0fb467135fe9d0fac5421))
+
+## [1.14.2](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.14.1...nanopub-registry-1.14.2) (2026-11-06)
+
+### Dependency updates
+
+* **core-deps:** update dependency io.vertx:vertx-stack-depchain to v5.2.3 ([#203](https://github.com/knowledgepixels/nanopub-registry/issues/203)) ([374cb96](https://github.com/knowledgepixels/nanopub-registry/commit/374cb961ce19f675709858c8e38c986452b816d6))
+* **core-deps:** update dependency org.mongodb:mongodb-driver-sync to v5 ([#150](https://github.com/knowledgepixels/nanopub-registry/issues/150)) ([4fab830](https://github.com/knowledgepixels/nanopub-registry/commit/4fab830bfbbd609d900f352128a60990e889a50c))
+
+### Bug Fixes
+
+* accept the invalidations of held nanopubs on a restricted registry ([f96bf5a](https://github.com/knowledgepixels/nanopub-registry/commit/f96bf5a35e38893fdf79494beee188a3b1877eb0))
+* close a gap in applying posted invalidations and harden the repair ([584d3c3](https://github.com/knowledgepixels/nanopub-registry/commit/584d3c3351be4b1d68471ff689595e9befe89a42))
+* let only the signer of its source invalidate a trust edge ([fa92090](https://github.com/knowledgepixels/nanopub-registry/commit/fa920906812a4ac840b962ae11c17340d5844ebd)), closes [#60](https://github.com/knowledgepixels/nanopub-registry/issues/60)
+* list a nanopub on a type list only if it has that type ([187ecff](https://github.com/knowledgepixels/nanopub-registry/commit/187ecffa975e61df5041c32d9c055fef8c22d712))
+* make the lists independent of the order invalidations arrive in ([4ddfc1e](https://github.com/knowledgepixels/nanopub-registry/commit/4ddfc1ec029685248341da87b574c99b8f2e6003))
+
+### Tests
+
+* check the queue in TaskTest.loadConfig by content, not by order ([cd9b349](https://github.com/knowledgepixels/nanopub-registry/commit/cd9b349349beb3b03c8ce790dc7d1995a458554e))
+
+### Build and continuous integration
+
+* **deps:** update dependency semantic-release-preconfigured-conventional-commits to v1.1.158 ([#200](https://github.com/knowledgepixels/nanopub-registry/issues/200)) ([f077b2c](https://github.com/knowledgepixels/nanopub-registry/commit/f077b2c9da735337515b354219f8a663c5c05394))
+* **renovate:** rebase PRs only on conflict ([#214](https://github.com/knowledgepixels/nanopub-registry/issues/214)) ([46d1fc5](https://github.com/knowledgepixels/nanopub-registry/commit/46d1fc50c18838a1a86ab79f29f0b2602f5d17cd))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([59b3736](https://github.com/knowledgepixels/nanopub-registry/commit/59b37364ad5740bba97b3ddef7911cf43909260a))
+
+## [1.14.1](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.14.0...nanopub-registry-1.14.1) (2026-11-05)
+
+### Bug Fixes
+
+* use the estimated nanopub count in the status JSON ([f4b4c96](https://github.com/knowledgepixels/nanopub-registry/commit/f4b4c963e8060412b75416efb56031d76df80f46)), closes [#211](https://github.com/knowledgepixels/nanopub-registry/issues/211)
+
+### Build and continuous integration
+
+* **deps:** update actions/setup-java action to v6.2.0 ([#209](https://github.com/knowledgepixels/nanopub-registry/issues/209)) ([2ec3369](https://github.com/knowledgepixels/nanopub-registry/commit/2ec3369284c7a3e45c8970a0a31b69349f4066b8))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([e8bd2d5](https://github.com/knowledgepixels/nanopub-registry/commit/e8bd2d5032936a644bbc6af91b84a172e6c3f476))
+
+## [1.14.0](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.13.1...nanopub-registry-1.14.0) (2026-11-05)
+
+### Features
+
+* append to lists in stream order when loading from peers ([4ce1fe1](https://github.com/knowledgepixels/nanopub-registry/commit/4ce1fe1fb31b0e991e28c33aa04bca5020d9d590))
+
+### Dependency updates
+
+* **core-deps:** update dependency com.google.code.gson:gson to v2.15.0 ([#193](https://github.com/knowledgepixels/nanopub-registry/issues/193)) ([a85eb23](https://github.com/knowledgepixels/nanopub-registry/commit/a85eb236f278b203c4886255490ebd84598cbb12))
+* **core-deps:** update dependency org.nanopub:nanopub to v1.95.0 ([#191](https://github.com/knowledgepixels/nanopub-registry/issues/191)) ([caf0078](https://github.com/knowledgepixels/nanopub-registry/commit/caf00789a11ef1df66ad400cb52bcbfb1fdbf537))
+* **core-deps:** update dependency org.nanopub:nanopub to v1.95.1 ([#198](https://github.com/knowledgepixels/nanopub-registry/issues/198)) ([6f37871](https://github.com/knowledgepixels/nanopub-registry/commit/6f378714ec1907fafdff4464f834a626e36fc2e1))
+
+### Bug Fixes
+
+* apply invalidations on every load and keep ordered loads fast ([c836206](https://github.com/knowledgepixels/nanopub-registry/commit/c8362063fc1e509fd02da31352eceba92e67de4c))
+* apply the self share to extended trust paths when scoring ([#196](https://github.com/knowledgepixels/nanopub-registry/issues/196)) ([254d081](https://github.com/knowledgepixels/nanopub-registry/commit/254d08151b88ecf32895f2cb219c8843dcf64828))
+* keep list checksum chains sequential under concurrent appends ([#205](https://github.com/knowledgepixels/nanopub-registry/issues/205)) ([90fa428](https://github.com/knowledgepixels/nanopub-registry/commit/90fa428f54de91704d20ce392fed9f78543e343b))
+* remove invalid script reference to non-existent nanopub.js ([91841e0](https://github.com/knowledgepixels/nanopub-registry/commit/91841e0876088a7ffa161ed2927047db67b02f3d))
+
+### Build and continuous integration
+
+* **deps:** update dependency org.jacoco:jacoco-maven-plugin to v0.8.16 ([#195](https://github.com/knowledgepixels/nanopub-registry/issues/195)) ([b1ecddf](https://github.com/knowledgepixels/nanopub-registry/commit/b1ecddfce46968c81b5a9c61deb6d17d1d41cc99))
+* **deps:** update maven-surefire-plugin.version to v3.6.1 ([#194](https://github.com/knowledgepixels/nanopub-registry/issues/194)) ([adac853](https://github.com/knowledgepixels/nanopub-registry/commit/adac85341d5b5ee8a6fc30ec3d7593196e218399))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([a4ccc71](https://github.com/knowledgepixels/nanopub-registry/commit/a4ccc71fbdaf832263ff90ebe5040a145a67e0cb))
+
 ## [1.13.1](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.13.0...nanopub-registry-1.13.1) (2026-10-23)
 
 ### Bug Fixes

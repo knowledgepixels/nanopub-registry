@@ -4,13 +4,18 @@ import com.knowledgepixels.registry.store.MongoRegistryReader;
 import com.knowledgepixels.registry.store.RegistryReader;
 import com.mongodb.client.ClientSession;
 import org.bson.Document;
+import org.eclipse.rdf4j.model.IRI;
+import org.nanopub.Nanopub;
+import org.nanopub.NanopubUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 
 /**
@@ -24,6 +29,9 @@ import java.util.Map;
  * Example: viaSetting abc123...def456:5000 789xyz...abc012:10000
  * <p>
  * When unset, defaults to viaSetting (all trusted agents, no restrictions).
+ * <p>
+ * The quotas of approved accounts can also be set by nanopublication, by the pubkeys named in
+ * REGISTRY_QUOTA_AUTHORITIES (whitespace-separated pubkey hashes); see {@link QuotaGrant}.
  */
 public final class AgentFilter {
 
@@ -32,14 +40,18 @@ public final class AgentFilter {
     private static volatile boolean viaSetting = true;
     private static volatile boolean enforceQuota = false;
     private static volatile Map<String, Integer> explicitPubkeys = Collections.emptyMap();
+    private static volatile Set<String> quotaAuthorities = Collections.emptySet();
+    private static volatile String configuredAgents = "viaSetting";
 
     private AgentFilter() {
     }
 
     /**
-     * Initializes the agent filter from the REGISTRY_COVERAGE_AGENTS env var.
+     * Initializes the agent filter from the REGISTRY_COVERAGE_AGENTS and
+     * REGISTRY_QUOTA_AUTHORITIES env vars.
      */
     public static void init() {
+        initQuotaAuthorities();
         String config = Utils.getEnv("REGISTRY_COVERAGE_AGENTS", "viaSetting");
         logger.debug("Initializing AgentFilter from REGISTRY_COVERAGE_AGENTS='{}'", config);
 
@@ -72,6 +84,7 @@ public final class AgentFilter {
         viaSetting = via;
         enforceQuota = "true".equals(System.getenv("REGISTRY_ENFORCE_QUOTA"));
         explicitPubkeys = Collections.unmodifiableMap(pubkeys);
+        configuredAgents = String.join(" ", config.trim().split("\\s+"));
 
         if (via && pubkeys.isEmpty()) {
             logger.info("Agent filter: viaSetting (all trusted agents)");
@@ -82,10 +95,66 @@ public final class AgentFilter {
         }
         logger.info("Quota enforcement (REGISTRY_ENFORCE_QUOTA): {}", enforceQuota);
 
-        if (via && "false".equals(Utils.getEnv("REGISTRY_ENABLE_TRUST_CALCULATION", null))) {
+        boolean trustCalculationOff = "false".equals(Utils.getEnv("REGISTRY_ENABLE_TRUST_CALCULATION", null));
+        if (via && trustCalculationOff) {
             logger.warn("viaSetting is enabled but trust calculation is disabled — " +
                         "no agents will be discovered via the trust network; only explicit pubkeys will work");
         }
+        if (!quotaAuthorities.isEmpty() && trustCalculationOff) {
+            logger.warn("REGISTRY_QUOTA_AUTHORITIES is set but trust calculation is disabled — " +
+                        "quota grants apply to accounts the trust network approves, so none will be applied");
+        }
+    }
+
+    /**
+     * Reads the pubkeys whose quota grants this registry applies (see {@link QuotaGrant}):
+     * REGISTRY_QUOTA_AUTHORITIES, whitespace-separated pubkey hashes. Unset means no grants
+     * are applied.
+     */
+    private static void initQuotaAuthorities() {
+        String config = Utils.getEnv("REGISTRY_QUOTA_AUTHORITIES", "");
+        Set<String> authorities = new HashSet<>();
+        for (String entry : config.trim().split("\\s+")) {
+            if (entry.isEmpty()) {
+                continue;
+            }
+            if (!QuotaGrant.PUBKEY_HASH_PATTERN.matcher(entry).matches()) {
+                logger.error("Unrecognized entry in REGISTRY_QUOTA_AUTHORITIES: '{}'", entry);
+                throw new IllegalArgumentException("Invalid entry in REGISTRY_QUOTA_AUTHORITIES: " + entry + " (expected a pubkey hash)");
+            }
+            authorities.add(entry);
+        }
+        quotaAuthorities = Collections.unmodifiableSet(authorities);
+        if (!authorities.isEmpty()) {
+            logger.info("Quota authorities (REGISTRY_QUOTA_AUTHORITIES): {}", authorities.size());
+        }
+    }
+
+    /**
+     * Returns the coverage agents this registry runs with, as it reports them on its main
+     * page, in its info JSON and in the {@code Nanopub-Registry-Coverage-Agents} header: the
+     * entries of REGISTRY_COVERAGE_AGENTS separated by single spaces. This is the
+     * configuration in effect, read when the filter was initialized, so it cannot differ
+     * from what the registry does. It used to be a copy stored in the database at first
+     * launch, which kept showing entries long after they had been removed.
+     */
+    public static String getConfiguredAgents() {
+        return configuredAgents;
+    }
+
+    /**
+     * Returns the pubkey hashes whose quota grants this registry applies.
+     */
+    public static Set<String> getQuotaAuthorities() {
+        return quotaAuthorities;
+    }
+
+    /**
+     * Returns true if quotas are enforced (REGISTRY_ENFORCE_QUOTA=true), rather than only
+     * computed and published.
+     */
+    public static boolean isQuotaEnforced() {
+        return enforceQuota;
     }
 
     /**
@@ -159,6 +228,18 @@ public final class AgentFilter {
     }
 
     /**
+     * Returns true if the full load attends to an account of the given pubkey once the trust
+     * calculation has approved it, as opposed to passing it over as not covered.
+     * <p>
+     * This is {@link #isAllowed} for an account that is about to be released as approved,
+     * answered before the release, when the accounts collection does not hold it yet: such
+     * an account carries a quota, so it is covered whenever the trust network is.
+     */
+    public static boolean loadsApprovedAccount(String pubkeyHash) {
+        return !enforceQuota || viaSetting || explicitPubkeys.containsKey(pubkeyHash);
+    }
+
+    /**
      * Returns true if the given pubkey is allowed to publish (has a quota >= 0).
      * Always returns true if quota enforcement is disabled.
      */
@@ -204,6 +285,103 @@ public final class AgentFilter {
             logger.trace("Pubkey {}: under quota ({} / {})", pubkeyHash, currentCount, quota);
         }
         return over;
+    }
+
+    /**
+     * The types of the nanopubs that maintain an agent's standing rather than add content:
+     * introductions and endorsements. An account that has reached its quota still gets these
+     * in, up to {@link #maintenanceMargin}: an agent that cannot declare a new key or endorse
+     * anyone any more would drop out of the trust network as it is now, not just stop
+     * publishing (issue #260). The grants of a quota authority count as well (see
+     * {@link #isMaintenance}).
+     */
+    private static final Set<String> MAINTENANCE_TYPES = Set.of(NanopubLoader.INTRO_TYPE, NanopubLoader.ENDORSE_TYPE);
+
+    /**
+     * The room an account has beyond its quota for maintenance nanopubs (see
+     * {@link #isMaintenance}): REGISTRY_QUOTA_MAINTENANCE_MARGIN percent of the quota, 1 by
+     * default. The need for these nanopubs does not grow with the quota, so the margin is kept
+     * small; it is rounded up, so that a small quota set by the operator or granted still
+     * leaves room for one. A quota of 0, which shuts an account off, leaves no margin.
+     *
+     * @param quota the account's quota
+     * @return how many maintenance nanopubs it may hold beyond it
+     */
+    static long maintenanceMargin(int quota) {
+        long percent = Long.parseLong(Utils.getEnv("REGISTRY_QUOTA_MAINTENANCE_MARGIN", "1"));
+        return Math.max(0, Math.ceilDiv((long) quota * percent, 100));
+    }
+
+    /**
+     * Whether a nanopub maintains its agent's standing rather than adding content: an
+     * introduction, an endorsement, or a quota grant by a pubkey whose grants this registry
+     * applies. An authority that could not issue grants any more would leave the accounts that
+     * depend on them at their computed quotas.
+     *
+     * <p>
+     * Retractions and new versions are not among them. They count against the quota like any
+     * other nanopub.
+     *
+     * @param np         the nanopub
+     * @param pubkeyHash the hash of the pubkey it is signed with
+     * @return true if it is a maintenance nanopub
+     */
+    public static boolean isMaintenance(Nanopub np, String pubkeyHash) {
+        for (IRI type : NanopubUtils.getTypes(np)) {
+            String t = type.stringValue();
+            if (MAINTENANCE_TYPES.contains(t)) {
+                return true;
+            }
+            if (QuotaGrant.QUOTA_GRANT.stringValue().equals(t) && quotaAuthorities.contains(pubkeyHash)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether a pubkey's list of the given type holds maintenance nanopubs (see
+     * {@link #isMaintenance}): the list of its introductions, of its endorsements, or, for a
+     * quota authority, of its grants.
+     *
+     * @param typeHash   the type hash of the list
+     * @param pubkeyHash the pubkey of the list
+     * @return true if it is a list of maintenance nanopubs
+     */
+    public static boolean isMaintenanceList(String typeHash, String pubkeyHash) {
+        return NanopubLoader.INTRO_TYPE_HASH.equals(typeHash) || NanopubLoader.ENDORSE_TYPE_HASH.equals(typeHash)
+                || (QuotaGrant.QUOTA_GRANT_TYPE_HASH.equals(typeHash) && quotaAuthorities.contains(pubkeyHash));
+    }
+
+    /**
+     * Returns true if the given pubkey has no room left for the given nanopub: it is not
+     * allowed at all, or it has reached its quota and the nanopub is not a maintenance one
+     * that fits in the margin beyond it (see {@link #isMaintenance}). Always returns false if
+     * quota enforcement is disabled.
+     *
+     * @param session    the MongoDB client session
+     * @param pubkeyHash the pubkey hash
+     * @param np         the nanopub to take
+     * @return true if it does not fit
+     */
+    public static boolean isOverQuotaFor(ClientSession session, String pubkeyHash, Nanopub np) {
+        if (!enforceQuota) {
+            return false;
+        }
+        int quota = getQuota(session, pubkeyHash);
+        if (quota < 0) {
+            return true;
+        }
+        long count = getPublishedCount(session, pubkeyHash);
+        if (count < quota) {
+            return false;
+        }
+        if (isMaintenance(np, pubkeyHash) && count < quota + maintenanceMargin(quota)) {
+            logger.debug("Pubkey {}: over quota ({} / {}), taking maintenance nanopub {} out of the margin",
+                    pubkeyHash, count, quota, np.getUri());
+            return false;
+        }
+        return true;
     }
 
     /**
