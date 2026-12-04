@@ -11,7 +11,9 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyInt;
+import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -92,6 +94,28 @@ class ListPageTest {
             String body = ctx.body();
             assertTrue(body.contains(TYPE), "type list entry is serialized");
             assertTrue(body.contains("\"type\": \"$\""), "the all-types list is serialized");
+        }
+    }
+
+    /**
+     * Each list carries the checksum of its last entry, for peers to tell whether their copy
+     * holds the same nanopubs (issue #266); an empty list has none.
+     */
+    @Test
+    void pubkeyListJsonReportsTheChecksumOfEachList() {
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            PageMocks.Db db = PageMocks.mockDb(dbMock);
+            db.stubFindFiltered("lists", List.of(
+                    new Document("pubkey", PUBKEY).append("type", "$").append("status", "loaded"),
+                    new Document("pubkey", PUBKEY).append("type", TYPE).append("status", "loaded")));
+            dbMock.when(() -> RegistryDB.getListChecksum(any(), eq(PUBKEY), eq("$"))).thenReturn("checksumOfAll");
+
+            PageMocks.MockContext ctx = PageMocks.context("/list/" + PUBKEY + ".json");
+            ListPage.show(ctx.context);
+
+            String body = ctx.body();
+            assertTrue(body.contains("\"type\": \"$\", \"status\": \"loaded\", \"checksum\": \"checksumOfAll\""), body);
+            assertTrue(body.contains("\"type\": \"" + TYPE + "\", \"status\": \"loaded\"}"), "an empty list has no checksum: " + body);
         }
     }
 

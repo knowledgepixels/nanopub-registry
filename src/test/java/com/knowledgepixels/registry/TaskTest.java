@@ -27,6 +27,7 @@ import org.nanopub.extra.security.SignNanopub;
 import org.nanopub.extra.security.SignatureAlgorithm;
 import org.nanopub.extra.security.TransformContext;
 import org.nanopub.extra.setting.IntroNanopub;
+import org.nanopub.jelly.MaybeNanopub;
 import org.nanopub.testsuite.NanopubTestSuite;
 import org.nanopub.vocabulary.NPX;
 import org.testcontainers.junit.jupiter.Container;
@@ -40,8 +41,10 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 
 import static com.knowledgepixels.registry.RegistryDB.collection;
 import static com.knowledgepixels.registry.RegistryDB.getValue;
@@ -3036,7 +3039,9 @@ class TaskTest {
     /**
      * Three nanopubs of one pubkey, whose quota takes two: the peer lists them as two short
      * lists of one each and a long one, and in its list of all nanopubs the one of the long
-     * list comes first.
+     * list comes first. Another peer is behind and only has two of them, on its list of all
+     * nanopubs: a list counts with its largest size among the peers, so the lists do not look
+     * as if they fit.
      */
     @Test
     void loadFullFillsAnAccountThatDoesNotFitFromItsShortestListsOn() throws Exception {
@@ -3056,23 +3061,26 @@ class TaskTest {
         seed("lists", new Document("pubkey", pubkeyHash).append("type", "$")
                 .append("status", EntryStatus.encountered.getValue()));
 
+        Map<String, Map<String, NanopubLoader.PeerList>> peerLists = new LinkedHashMap<>();
+        peerLists.put(PEER_B, Map.of("$", new NanopubLoader.PeerList(2, "behind")));
+        peerLists.put(PEER_A, Map.of("$", new NanopubLoader.PeerList(3, "all"), "typeA", new NanopubLoader.PeerList(1, "a"),
+                "typeB", new NanopubLoader.PeerList(1, "b"), "typeC", new NanopubLoader.PeerList(5, "c")));
+
         try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
-            loader.when(() -> NanopubLoader.retrieveListSizesFromPeers(pubkeyHash))
-                    .thenReturn(Map.of("$", 3L, "typeA", 1L, "typeB", 1L, "typeC", 5L));
-            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeers(Mockito.eq("typeA"), Mockito.eq(pubkeyHash), any()))
-                    .thenAnswer(i -> java.util.stream.Stream.of(new org.nanopub.jelly.MaybeNanopub(nps.get(0))));
-            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeers(Mockito.eq("typeB"), Mockito.eq(pubkeyHash), any()))
-                    .thenAnswer(i -> java.util.stream.Stream.of(new org.nanopub.jelly.MaybeNanopub(nps.get(1))));
-            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeers(Mockito.eq("typeC"), Mockito.eq(pubkeyHash), any()))
-                    .thenAnswer(i -> java.util.stream.Stream.of(new org.nanopub.jelly.MaybeNanopub(nps.get(2))));
-            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeers(Mockito.eq("$"), Mockito.eq(pubkeyHash), any()))
-                    .thenAnswer(i -> java.util.stream.Stream.of(new org.nanopub.jelly.MaybeNanopub(nps.get(2)),
-                            new org.nanopub.jelly.MaybeNanopub(nps.get(1)), new org.nanopub.jelly.MaybeNanopub(nps.get(0))));
+            loader.when(() -> NanopubLoader.retrieveListsFromPeers(pubkeyHash)).thenReturn(peerLists);
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeer(Mockito.eq(PEER_A), Mockito.eq("typeA"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> Stream.of(new MaybeNanopub(nps.get(0))));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeer(Mockito.eq(PEER_A), Mockito.eq("typeB"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> Stream.of(new MaybeNanopub(nps.get(1))));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeer(any(), Mockito.eq("typeC"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> Stream.of(new MaybeNanopub(nps.get(2))));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeer(any(), Mockito.eq("$"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> Stream.of(new MaybeNanopub(nps.get(2)), new MaybeNanopub(nps.get(1)), new MaybeNanopub(nps.get(0))));
 
             Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
 
-            loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeers(Mockito.eq("typeC"), any(), any()), Mockito.never());
-            loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeers(Mockito.eq("$"), any(), any()), Mockito.never());
+            loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeer(any(), Mockito.eq("typeC"), any(), any()), Mockito.never());
+            loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeer(any(), Mockito.eq("$"), any(), any()), Mockito.never());
         }
 
         List<String> listed = new ArrayList<>();
@@ -3083,6 +3091,124 @@ class TaskTest {
                 TrustyUriUtils.getArtifactCode(nps.get(1).getUri().stringValue())).stream().sorted().toList(),
                 listed.stream().sorted().toList(), "the nanopubs of the two short lists");
         assertEquals(EntryStatus.capped.getValue(),
+                one(Collection.ACCOUNTS.toString(), new Document("agent", "A")).getString("status"));
+    }
+
+    /**
+     * A list is loaded from every peer whose copy holds other nanopubs than this registry's, so
+     * that a peer that lacks some, being behind or stale, leaves no gap that nothing fills later
+     * (issue #266). Each peer is asked for what comes after the list as it stands by then, and a
+     * peer whose list ends in the same checksum is not asked at all. A peer that does not report
+     * checksums, as before this change, is asked as well.
+     */
+    @Test
+    void loadFullTakesAListFromEveryPeerWhoseCopyDiffers() throws Exception {
+        List<Nanopub> nps = seedAccountOfTwoNanopubsToLoad();
+        String pubkeyHash = Utils.getHash(RegistryDB.getPubkey(nps.getFirst()));
+
+        String afterFirst = NanopubUtils.updateXorChecksum(nps.get(0).getUri(), NanopubUtils.INIT_CHECKSUM);
+        String afterBoth = NanopubUtils.updateXorChecksum(nps.get(1).getUri(), afterFirst);
+        Map<String, Map<String, NanopubLoader.PeerList>> peerLists = new LinkedHashMap<>();
+        peerLists.put(PEER_A, Map.of("$", new NanopubLoader.PeerList(1, afterFirst)));
+        peerLists.put(PEER_B, Map.of("$", new NanopubLoader.PeerList(2, null)));
+        peerLists.put(PEER_C, Map.of("$", new NanopubLoader.PeerList(2, afterBoth)));
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            loader.when(() -> NanopubLoader.retrieveListsFromPeers(pubkeyHash)).thenReturn(peerLists);
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeer(Mockito.eq(PEER_A), Mockito.eq("$"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> Stream.of(new MaybeNanopub(nps.get(0))));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeer(Mockito.eq(PEER_B), Mockito.eq("$"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> Stream.of(new MaybeNanopub(nps.get(1))));
+
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+
+            loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeer(PEER_A, "$", pubkeyHash, null));
+            loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeer(PEER_B, "$", pubkeyHash, afterFirst));
+            loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeer(Mockito.eq(PEER_C), any(), any(), any()), Mockito.never());
+            loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeers(any(), any(), any()), Mockito.never());
+        }
+
+        assertEquals(afterBoth, RegistryDB.getListChecksum(session, pubkeyHash, "$"), "both nanopubs are listed");
+        assertEquals(EntryStatus.loaded.getValue(),
+                one(Collection.ACCOUNTS.toString(), new Document("agent", "A")).getString("status"));
+    }
+
+    private static final String PEER_A = "https://peer-a.example.org/";
+    private static final String PEER_B = "https://peer-b.example.org/";
+    private static final String PEER_C = "https://peer-c.example.org/";
+
+    /**
+     * Seeds an account to load, of the pubkey of two nanopubs of the test suite, and returns
+     * the two.
+     */
+    private List<Nanopub> seedAccountOfTwoNanopubsToLoad() throws Exception {
+        prepareLoadingCollections();
+        setStatus(ServerStatus.ready);
+        List<Nanopub> nps = new ArrayList<>();
+        for (String ac : List.of("RArZHDDWzq3MYkBQ5FyWrhJJnfVYuE6Y9BmipJQVLLjNY", "RAjPRftIBK8ZbR2LausQpdsMbI39_eRe07AZwfHTsm2dY")) {
+            nps.add(new NanopubImpl(NanopubTestSuite.getLatest().getByArtifactCode(ac).getFirst().toFile()));
+        }
+        String pubkeyHash = Utils.getHash(RegistryDB.getPubkey(nps.getFirst()));
+        fakeEnv.addVariable("REGISTRY_COVERAGE_AGENTS", "viaSetting " + pubkeyHash + ":10").build();
+        AgentFilter.init();
+        seed(Collection.ACCOUNTS.toString(), new Document("agent", "A").append("pubkey", pubkeyHash)
+                .append("status", EntryStatus.toLoad.getValue()));
+        seed("lists", new Document("pubkey", pubkeyHash).append("type", "$")
+                .append("status", EntryStatus.encountered.getValue()));
+        return nps;
+    }
+
+    /**
+     * A peer whose list cannot be read to the end is passed over when the list of another peer
+     * is in. A failing task is run again right away, so a peer that keeps failing would
+     * otherwise keep every account from being loaded.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void loadFullPassesOverAPeerWhoseListCannotBeRead(boolean failingPeerFirst) throws Exception {
+        List<Nanopub> nps = seedAccountOfTwoNanopubsToLoad();
+        String pubkeyHash = Utils.getHash(RegistryDB.getPubkey(nps.getFirst()));
+        Map<String, Map<String, NanopubLoader.PeerList>> peerLists = new LinkedHashMap<>();
+        for (String peer : failingPeerFirst ? List.of(PEER_A, PEER_B) : List.of(PEER_B, PEER_A)) {
+            peerLists.put(peer, Map.of("$", new NanopubLoader.PeerList(2, null)));
+        }
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            loader.when(() -> NanopubLoader.retrieveListsFromPeers(pubkeyHash)).thenReturn(peerLists);
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeer(Mockito.eq(PEER_A), Mockito.eq("$"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> Stream.of(new MaybeNanopub(nps.get(0)), new MaybeNanopub(new java.io.IOException("broken stream"))));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeer(Mockito.eq(PEER_B), Mockito.eq("$"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> Stream.of(new MaybeNanopub(nps.get(0)), new MaybeNanopub(nps.get(1))));
+
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+        }
+
+        assertEquals(2, collection("listEntries").countDocuments(session, new Document("pubkey", pubkeyHash).append("type", "$")));
+        assertEquals(EntryStatus.loaded.getValue(),
+                one(Collection.ACCOUNTS.toString(), new Document("agent", "A")).getString("status"));
+    }
+
+    /**
+     * If no peer's list can be read to the end, the task fails and is run again, and the account
+     * stays to be loaded.
+     */
+    @Test
+    void loadFullFailsWhenNoPeersListCanBeRead() throws Exception {
+        List<Nanopub> nps = seedAccountOfTwoNanopubsToLoad();
+        String pubkeyHash = Utils.getHash(RegistryDB.getPubkey(nps.getFirst()));
+        Map<String, Map<String, NanopubLoader.PeerList>> peerLists = new LinkedHashMap<>();
+        peerLists.put(PEER_A, Map.of("$", new NanopubLoader.PeerList(2, null)));
+        peerLists.put(PEER_B, Map.of("$", new NanopubLoader.PeerList(2, null)));
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            loader.when(() -> NanopubLoader.retrieveListsFromPeers(pubkeyHash)).thenReturn(peerLists);
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeer(any(), Mockito.eq("$"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> Stream.of(new MaybeNanopub(nps.get(0)), new MaybeNanopub(new java.io.IOException("broken stream"))));
+
+            assertThrows(AbortingTaskException.class, () -> Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument()));
+        }
+
+        assertEquals(EntryStatus.toLoad.getValue(),
                 one(Collection.ACCOUNTS.toString(), new Document("agent", "A")).getString("status"));
     }
 

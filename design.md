@@ -90,8 +90,8 @@ Quotas:
   among them: they count against the quota like any other nanopublication. The margin holds wherever the quota does:
   for POSTs, for nanopublications from peers, and in `LOAD_FULL`
 - An account whose lists do not fit into what its quota has left is loaded list by list, so that it is short of its
-  longest lists rather than of whatever a peer happens to list last (issue #260). `LOAD_FULL` asks a peer for the sizes
-  of the account's lists (`/list/{pubkey}.json`) and loads the lists of maintenance nanopublications first, then the
+  longest lists rather than of whatever a peer happens to list last (issue #260). `LOAD_FULL` asks the peers for the sizes
+  of the account's lists (`/list/{pubkey}.json`), counts each list with its largest size among them, and loads the lists of maintenance nanopublications first, then the
   others from the shortest to the longest, and the list of all nanopublications last, for the ones without a type. It
   starts no further list once the quota is reached, other than one of maintenance nanopublications, and stops reading
   the list it is in. An account that fits is loaded from the list of all its nanopublications as before, which keeps
@@ -155,7 +155,7 @@ Endpoints:
 
 - `GET /` — registry info (HTML or JSON via `/.json`)
 - `GET /list` — all accounts (JSON)
-- `GET /list/{pubkeyHash}` — all lists for a pubkey (JSON)
+- `GET /list/{pubkeyHash}` — all lists for a pubkey (JSON), each with its size (`maxPosition`) and the `checksum` of its last entry
 - `GET /list/{pubkeyHash}/{typeHash}.json` — list entries with positions and checksums (JSON)
 - `GET /list/{pubkeyHash}/{typeHash}.jelly` — nanopubs in a list (Jelly binary stream)
 - `GET /pubkeys` — all pubkey hashes (JSON)
@@ -301,6 +301,17 @@ The `CHECK_NEW` task invokes `RegistryPeerConnector.checkPeers()`, which iterate
 5. **Incremental sync**: fetch recent nanopubs via `/nanopubs.jelly?afterSeqNum=X`. Nanopubs of uncovered types are filtered client-side, and under quota enforcement so are the ones a POST would not get in (see [Who may publish](#who-may-publish)).
 6. **Discover pubkeys**: fetch `/pubkeys.json` from the peer and create `encountered` intro lists for any unknown pubkeys, so they can be loaded later via `RUN_OPTIONAL_LOAD`.
 7. Update peer state with current `setupId` and `seqNum`.
+
+**Loading the lists of an account** (`LOAD_FULL`): the counter stream above only brings what is new, so a
+nanopub that the one peer an account's list was loaded from lacked, being behind or stale, would be missed for good
+(issue #266). `LOAD_FULL` therefore asks every peer for the account's lists (`/list/{pubkeyHash}.json`), which give
+each list's size and the checksum of its last entry. Checksums are chained with XOR, so that checksum only depends on
+which nanopubs are on the list, not on their order. Each list is then loaded, with checksum-based skip-ahead, from
+every peer whose checksum differs from that of this registry's list as it stands after the peers before (in random
+order). A peer with the same checksum, or without the list, is not asked; one that reports no checksum (a version
+before this was added) is. A peer whose list cannot be read to the end is passed over as long as the list of another
+peer is in; only if none is does the task fail, to be run again. Accounts that are loaded already are not reconciled
+again.
 
 **Not yet implemented optimizations:**
 - Per-pubkey/type position tracking for incremental sync (currently downloads full lists)

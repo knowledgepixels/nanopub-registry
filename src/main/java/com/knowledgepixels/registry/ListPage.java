@@ -170,7 +170,13 @@ public class ListPage extends Page {
                     int count = 0;
                     println("[");
                     while (c.hasNext()) {
-                        print(c.next().toJson());
+                        Document list = c.next();
+                        // For peers to tell whether their list holds the same nanopubs (issue #266).
+                        String checksum = RegistryDB.getListChecksum(mongoSession, pubkey, list.getString("type"));
+                        if (checksum != null) {
+                            list.append("checksum", checksum);
+                        }
+                        print(list.toJson());
                         println(c.hasNext() ? "," : "");
                         count++;
                     }
