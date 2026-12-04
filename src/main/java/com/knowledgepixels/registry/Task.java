@@ -602,7 +602,7 @@ public enum Task implements Serializable {
         //    ========[X] trust path
         //
         // ------------------------------------------------------------
-        // DB read from: accounts, trustPaths, endorsements, lists
+        // DB read from: accounts, trustPaths, endorsements, lists, listEntries, nanopubs
         // DB write to:  accounts, endorsements, lists
         public void run(ClientSession s, Document taskDoc) {
 
@@ -659,9 +659,13 @@ public enum Task implements Serializable {
                     insert(s, "lists", introList);
                 }
 
-                // No checksum skip in LOAD_CORE: the endorsement extraction logic (below) needs to
-                // see every nanopub to populate endorsements_loading, which is rebuilt from scratch each UPDATE.
-                try (var stream = NanopubLoader.retrieveNanopubsFromPeers(INTRO_TYPE_HASH, pubkeyHash)) {
+                // The peer's lists only add to what this registry holds: fetched from where this
+                // registry's own copy of a list ends, and loaded. The endorsements are read from
+                // the registry's own list afterwards (see stageEndorsements), so that a peer that
+                // lacks some of them, being behind or stale, delays new ones but removes none
+                // (issue #265).
+                String introChecksums = buildChecksumFallbacks(s, pubkeyHash, INTRO_TYPE_HASH);
+                try (var stream = NanopubLoader.retrieveNanopubsFromPeers(INTRO_TYPE_HASH, pubkeyHash, introChecksums)) {
                     NanopubLoader.loadStreamInParallel(stream, np -> {
                         try (ClientSession ws = RegistryDB.getClient().startSession()) {
                             loadNanopub(ws, np, pubkeyHash, INTRO_TYPE);
@@ -669,7 +673,11 @@ public enum Task implements Serializable {
                     });
                 }
 
-                set(s, "lists", introList.append("status", loaded.getValue()));
+                // By pubkey and type, not with set(), which goes by the _id of the document: a list
+                // that was there already, as encountered or left as loading by a run that failed,
+                // has none in the document built here, and would keep its status.
+                collection("lists").updateOne(s, new Document("pubkey", pubkeyHash).append("type", INTRO_TYPE_HASH),
+                        new Document("$set", new Document("status", loaded.getValue())));
                 logger.debug("Pubkey {}: intro list loaded", pubkeyHash);
 
                 // TODO check endorsement limit
@@ -681,46 +689,20 @@ public enum Task implements Serializable {
                     insert(s, "lists", endorseList);
                 }
 
-                try (var stream = NanopubLoader.retrieveNanopubsFromPeers(ENDORSE_TYPE_HASH, pubkeyHash)) {
-                    stream.forEach(m -> {
-                        if (!m.isSuccess()) {
-                            logger.error("Pubkey {}: failed to download an endorsement nanopub; aborting LOAD_CORE task", pubkeyHash);
-                            throw new AbortingTaskException("Failed to download nanopub; aborting task...");
-                        }
-                        Nanopub nanopub = m.getNanopub();
-                        loadNanopub(s, nanopub, pubkeyHash, ENDORSE_TYPE);
-                        String sourceNpId = TrustyUriUtils.getArtifactCode(nanopub.getUri().stringValue());
-                        Validate.notNull(sourceNpId);
-                        for (Statement st : nanopub.getAssertion()) {
-                            if (!st.getPredicate().equals(Utils.APPROVES_OF)) {
-                                continue;
-                            }
-                            if (!(st.getObject() instanceof IRI)) {
-                                continue;
-                            }
-                            if (!agentId.equals(st.getSubject().stringValue())) {
-                                continue;
-                            }
-                            String objStr = st.getObject().stringValue();
-                            if (!TrustyUriUtils.isPotentialTrustyUri(objStr)) {
-                                continue;
-                            }
-                            String endorsedNpId = TrustyUriUtils.getArtifactCode(objStr);
-                            Validate.notNull(endorsedNpId);
-                            Document endorsement = new Document("agent", agentId)
-                                    .append("pubkey", pubkeyHash)
-                                    .append("endorsedNanopub", endorsedNpId)
-                                    .append("source", sourceNpId);
-                            if (!has(s, "endorsements_loading", endorsement)) {
-                                insert(s, "endorsements_loading",
-                                        endorsement.append("status", toRetrieve.getValue()));
-                            }
+                String endorseChecksums = buildChecksumFallbacks(s, pubkeyHash, ENDORSE_TYPE_HASH);
+                try (var stream = NanopubLoader.retrieveNanopubsFromPeers(ENDORSE_TYPE_HASH, pubkeyHash, endorseChecksums)) {
+                    NanopubLoader.loadStreamInParallel(stream, np -> {
+                        try (ClientSession ws = RegistryDB.getClient().startSession()) {
+                            loadNanopub(ws, np, pubkeyHash, ENDORSE_TYPE);
                         }
                     });
                 }
                 logger.debug("Pubkey {}: endorsement list loaded", pubkeyHash);
 
-                set(s, "lists", endorseList.append("status", loaded.getValue()));
+                stageEndorsements(s, agentId, pubkeyHash);
+
+                collection("lists").updateOne(s, new Document("pubkey", pubkeyHash).append("type", ENDORSE_TYPE_HASH),
+                        new Document("$set", new Document("status", loaded.getValue())));
 
                 Document df = new Document("pubkey", pubkeyHash).append("type", "$");
                 if (!has(s, "lists", df)) {
@@ -2349,6 +2331,76 @@ public enum Task implements Serializable {
                 if (CoverageFilter.isCovered(mongoSession, np)) {
                     loadNanopub(mongoSession, np, pubkeyHash, "$");
                     listed.incrementAndGet();
+                }
+            }
+        }
+    }
+
+    /**
+     * Stages the endorsements of an account for this cycle, from this registry's own endorsement
+     * list of the account's pubkey. Called by {@link #LOAD_CORE} after it has loaded what the
+     * peers add to that list.
+     *
+     * <p>
+     * Endorsements used to be taken from the stream of the one peer that list was fetched from,
+     * so a peer that lacked some of them, being behind or stale, removed them from the cycle,
+     * while those of a nanopub the store refused, unsigned or signed with another key, counted
+     * all the same (issue #265). The list holds only nanopubs this registry has verified and
+     * stored, and an entry is never taken off it again. Retracted endorsements are on it as
+     * well, as on the peers' lists; LOAD_DECLARATIONS sees to them.
+     *
+     * <p>
+     * What counts is the same as before on peers that agree: the nanopubs on the endorsement
+     * list. A nanopub gets there by having the endorsement type, which it has when
+     * {@code npx:approvesOf} is the only predicate of its assertion or it declares the type, or
+     * by invalidating one that is there. An {@code npx:approvesOf} statement in any other
+     * nanopub is not on a peer's list either, and never counted.
+     *
+     * @param mongoSession the MongoDB client session
+     * @param agentId      the agent of the account
+     * @param pubkeyHash   the pubkey of the account
+     */
+    static void stageEndorsements(ClientSession mongoSession, String agentId, String pubkeyHash) {
+        try (MongoCursor<Document> entries = collection("listEntries")
+                .find(mongoSession, new Document("pubkey", pubkeyHash).append("type", ENDORSE_TYPE_HASH))
+                .sort(ascending("position"))
+                .projection(new Document("np", 1)).cursor()) {
+            while (entries.hasNext()) {
+                String sourceNpId = entries.next().getString("np");
+                Nanopub nanopub;
+                try {
+                    // From the store. Should the store have lost a listed nanopub, it is fetched
+                    // from the peers and stored again: the list fetch above no longer brings
+                    // it, as it only asks for what comes after the end of the list.
+                    nanopub = NanopubLoader.retrieveNanopub(mongoSession, sourceNpId);
+                } catch (RuntimeException ex) {
+                    logger.warn("Pubkey {}: listed endorsement {} is neither in the store nor on a peer; skipping it", pubkeyHash, sourceNpId);
+                    continue;
+                }
+                for (Statement st : nanopub.getAssertion()) {
+                    if (!st.getPredicate().equals(Utils.APPROVES_OF)) {
+                        continue;
+                    }
+                    if (!(st.getObject() instanceof IRI)) {
+                        continue;
+                    }
+                    if (!agentId.equals(st.getSubject().stringValue())) {
+                        continue;
+                    }
+                    String objStr = st.getObject().stringValue();
+                    if (!TrustyUriUtils.isPotentialTrustyUri(objStr)) {
+                        continue;
+                    }
+                    String endorsedNpId = TrustyUriUtils.getArtifactCode(objStr);
+                    Validate.notNull(endorsedNpId);
+                    Document endorsement = new Document("agent", agentId)
+                            .append("pubkey", pubkeyHash)
+                            .append("endorsedNanopub", endorsedNpId)
+                            .append("source", sourceNpId);
+                    if (!has(mongoSession, "endorsements_loading", endorsement)) {
+                        insert(mongoSession, "endorsements_loading",
+                                endorsement.append("status", toRetrieve.getValue()));
+                    }
                 }
             }
         }

@@ -27,6 +27,7 @@ import org.nanopub.extra.security.SignNanopub;
 import org.nanopub.extra.security.SignatureAlgorithm;
 import org.nanopub.extra.security.TransformContext;
 import org.nanopub.extra.setting.IntroNanopub;
+import org.nanopub.jelly.MaybeNanopub;
 import org.nanopub.testsuite.NanopubTestSuite;
 import org.nanopub.vocabulary.NPX;
 import org.testcontainers.junit.jupiter.Container;
@@ -42,6 +43,7 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 
 import static com.knowledgepixels.registry.RegistryDB.collection;
 import static com.knowledgepixels.registry.RegistryDB.getValue;
@@ -1035,6 +1037,204 @@ class TaskTest {
         assertEquals(EntryStatus.encountered.getValue(),
                 one("lists", new Document("pubkey", "P").append("type", "$")).getString("status"));
         assertEquals(1, queuedTask(Task.LOAD_CORE).getInteger("load-count"));
+    }
+
+    /**
+     * The lists of a pubkey that were there before LOAD_CORE got to it are marked as loaded too:
+     * the intro list of a pubkey that was only encountered so far, and an endorsement list that
+     * got its entries from elsewhere. They used to keep their status, so that the nanopubs
+     * published for the pubkey afterwards were stored without being put on its core lists.
+     */
+    @Test
+    void loadCoreMarksListsLoadedThatWereThereBefore() throws Exception {
+        prepareLoadingCollections();
+        seed("lists", new Document("pubkey", "P").append("type", NanopubLoader.INTRO_TYPE_HASH)
+                .append("status", EntryStatus.encountered.getValue()));
+        seed("lists", new Document("pubkey", "P").append("type", NanopubLoader.ENDORSE_TYPE_HASH)
+                .append("maxPosition", -1L));
+        seed("accounts_loading", new Document("agent", "A").append("pubkey", "P")
+                .append("status", EntryStatus.seen.getValue()).append("depth", 1));
+        seed("trustPaths_loading", new Document("_id", "$ A|P").append("sorthash", "x")
+                .append("agent", "A").append("pubkey", "P").append("depth", 1)
+                .append("ratio", 0.5).append("type", "extended"));
+
+        Task.runTask(Task.LOAD_CORE, Task.LOAD_CORE.asDocument().append("depth", 1).append("load-count", 0));
+
+        assertEquals(EntryStatus.loaded.getValue(),
+                one("lists", new Document("pubkey", "P").append("type", NanopubLoader.INTRO_TYPE_HASH)).getString("status"));
+        Document endorseList = one("lists", new Document("pubkey", "P").append("type", NanopubLoader.ENDORSE_TYPE_HASH));
+        assertEquals(EntryStatus.loaded.getValue(), endorseList.getString("status"));
+        assertEquals(-1L, endorseList.getLong("maxPosition"));
+    }
+
+    private static final IRI ENDORSER = SimpleValueFactory.getInstance().createIRI("http://example.org/endorser");
+
+    private static KeyPair endorserKey, otherKey;
+
+    private static KeyPair endorserKey() throws Exception {
+        if (endorserKey == null) {
+            endorserKey = newRsaKey();
+        }
+        return endorserKey;
+    }
+
+    private static KeyPair otherKey() throws Exception {
+        if (otherKey == null) {
+            otherKey = newRsaKey();
+        }
+        return otherKey;
+    }
+
+    private static KeyPair newRsaKey() throws Exception {
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+        generator.initialize(2048);
+        return generator.generateKeyPair();
+    }
+
+    /**
+     * An endorsement by {@link #ENDORSER} of the introduction {@link #INTRO_AC}, signed with the
+     * given key.
+     */
+    private static Nanopub endorsementSignedWith(KeyPair key) throws Exception {
+        SimpleValueFactory vf = SimpleValueFactory.getInstance();
+        NanopubCreator creator = new NanopubCreator("http://example.org/endorsement" + System.nanoTime() + "/");
+        creator.addAssertionStatement(ENDORSER, Utils.APPROVES_OF, vf.createIRI("https://w3id.org/np/" + INTRO_AC));
+        creator.addProvenanceStatement(vf.createIRI("http://www.w3.org/ns/prov#wasAttributedTo"), ENDORSER);
+        creator.addPubinfoStatement(vf.createIRI("http://purl.org/dc/terms/creator"), ENDORSER);
+        creator.addTimestamp(new Date());
+        return SignNanopub.signAndTransform(creator.finalizeNanopub(),
+                new TransformContext(SignatureAlgorithm.RSA, key, ENDORSER, false, false, false));
+    }
+
+    /**
+     * Stages the account of {@link #ENDORSER} with the pubkey of the given key at depth 1, with a
+     * trust path, so that LOAD_CORE loads its core next. Returns the pubkey hash.
+     */
+    private String seedEndorserForLoadCore(KeyPair key) throws Exception {
+        prepareLoadingCollections();
+        String pubkeyHash = Utils.getHash(RegistryDB.getPubkey(endorsementSignedWith(key)));
+        seed("accounts_loading", new Document("agent", ENDORSER.stringValue()).append("pubkey", pubkeyHash)
+                .append("status", EntryStatus.seen.getValue()).append("depth", 1));
+        seed("trustPaths_loading", new Document("_id", "$ " + ENDORSER + "|" + pubkeyHash).append("sorthash", "x")
+                .append("agent", ENDORSER.stringValue()).append("pubkey", pubkeyHash).append("depth", 1)
+                .append("ratio", 0.5).append("type", "extended"));
+        return pubkeyHash;
+    }
+
+    private void runLoadCoreAtDepth1() throws Exception {
+        Task.runTask(Task.LOAD_CORE, Task.LOAD_CORE.asDocument().append("depth", 1).append("load-count", 0));
+    }
+
+    /**
+     * The endorsements LOAD_CORE staged, each as agent, pubkey, endorsed nanopub and source.
+     */
+    private List<List<String>> stagedEndorsements() {
+        return all("endorsements_loading").stream()
+                .map(d -> List.of(d.getString("agent"), d.getString("pubkey"),
+                        d.getString("endorsedNanopub"), d.getString("source")))
+                .toList();
+    }
+
+    private static List<String> endorsementOfTheIntro(String pubkeyHash, Nanopub endorsement) {
+        return List.of(ENDORSER.stringValue(), pubkeyHash, INTRO_AC,
+                TrustyUriUtils.getArtifactCode(endorsement.getUri().stringValue()));
+    }
+
+    /**
+     * The endorsements of an account are read from this registry's own list of them, so a peer
+     * that lacks one, being behind or stale, does not take it out of the cycle. The peer is asked
+     * only for what comes after the end of that list (issue #265).
+     */
+    @Test
+    void loadCoreKeepsTheEndorsementsAPeerLacks() throws Exception {
+        String pubkeyHash = seedEndorserForLoadCore(endorserKey());
+        Nanopub endorsement = endorsementSignedWith(endorserKey());
+        assertTrue(RegistryDB.loadNanopub(session, endorsement, pubkeyHash, NanopubLoader.ENDORSE_TYPE));
+        String checksums = RegistryDB.buildChecksumFallbacks(session, pubkeyHash, NanopubLoader.ENDORSE_TYPE_HASH);
+        assertNotNull(checksums, "the endorsement is on this registry's list");
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeers(Mockito.eq(NanopubLoader.ENDORSE_TYPE_HASH), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> Stream.empty());
+
+            runLoadCoreAtDepth1();
+
+            assertEquals(List.of(endorsementOfTheIntro(pubkeyHash, endorsement)), stagedEndorsements());
+            loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeers(NanopubLoader.ENDORSE_TYPE_HASH, pubkeyHash, checksums));
+        }
+    }
+
+    /**
+     * Should the store have lost a nanopub that is on the endorsement list, it is fetched from
+     * the peers by its id: the list fetch only asks for what comes after the end of the list,
+     * and would not bring it again. If no peer has it either, the entry is passed over and the
+     * cycle goes on.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void loadCoreFetchesAListedEndorsementTheStoreHasLost(boolean aPeerHasIt) throws Exception {
+        String pubkeyHash = seedEndorserForLoadCore(endorserKey());
+        Nanopub endorsement = endorsementSignedWith(endorserKey());
+        assertTrue(RegistryDB.loadNanopub(session, endorsement, pubkeyHash, NanopubLoader.ENDORSE_TYPE));
+        String ac = TrustyUriUtils.getArtifactCode(endorsement.getUri().stringValue());
+        collection(Collection.NANOPUBS.toString()).deleteOne(session, new Document("_id", ac));
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            if (aPeerHasIt) {
+                loader.when(() -> NanopubLoader.retrieveNanopub(any(), Mockito.eq(ac))).thenReturn(endorsement);
+            } else {
+                loader.when(() -> NanopubLoader.retrieveNanopub(any(), Mockito.eq(ac))).thenThrow(new RuntimeException("Could not load nanopub"));
+            }
+
+            runLoadCoreAtDepth1();
+        }
+
+        assertEquals(aPeerHasIt ? List.of(endorsementOfTheIntro(pubkeyHash, endorsement)) : List.of(), stagedEndorsements());
+        assertEquals(EntryStatus.visited.getValue(),
+                one("accounts_loading", new Document("agent", ENDORSER.stringValue())).getString("status"));
+    }
+
+    /**
+     * What a peer adds to an endorsement list is loaded into this registry's own list, and its
+     * endorsements count in the same cycle.
+     */
+    @Test
+    void loadCoreStagesTheEndorsementsAPeerAdds() throws Exception {
+        String pubkeyHash = seedEndorserForLoadCore(endorserKey());
+        Nanopub endorsement = endorsementSignedWith(endorserKey());
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeers(Mockito.eq(NanopubLoader.ENDORSE_TYPE_HASH), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> Stream.of(new MaybeNanopub(endorsement)));
+
+            runLoadCoreAtDepth1();
+        }
+
+        assertEquals(List.of(endorsementOfTheIntro(pubkeyHash, endorsement)), stagedEndorsements());
+        assertNotNull(one("listEntries", new Document("pubkey", pubkeyHash).append("type", NanopubLoader.ENDORSE_TYPE_HASH)
+                .append("np", TrustyUriUtils.getArtifactCode(endorsement.getUri().stringValue()))));
+    }
+
+    /**
+     * Only the endorsements of nanopubs this registry accepts count. A nanopub signed with
+     * another key, served on the list of the account's pubkey, is refused by the store; its
+     * endorsements used to be counted all the same (issue #265).
+     */
+    @Test
+    void loadCoreIgnoresEndorsementsTheStoreRefuses() throws Exception {
+        String pubkeyHash = seedEndorserForLoadCore(endorserKey());
+        Nanopub foreign = endorsementSignedWith(otherKey());
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeers(Mockito.eq(NanopubLoader.ENDORSE_TYPE_HASH), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> Stream.of(new MaybeNanopub(foreign)));
+
+            runLoadCoreAtDepth1();
+        }
+
+        assertEquals(List.of(), stagedEndorsements());
+        assertEquals(EntryStatus.visited.getValue(),
+                one("accounts_loading", new Document("agent", ENDORSER.stringValue())).getString("status"));
     }
 
     /**
