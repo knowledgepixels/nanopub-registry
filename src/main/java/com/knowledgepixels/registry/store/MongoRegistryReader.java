@@ -10,6 +10,7 @@ import org.bson.conversions.Bson;
 import org.nanopub.jelly.NanopubStream;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -143,6 +144,18 @@ public class MongoRegistryReader implements RegistryReader {
     @Override
     public Document getList(String pubkeyHash, String typeHash) {
         return RegistryDB.getOne(session, "lists", new Document("pubkey", pubkeyHash).append("type", typeHash));
+    }
+
+    @Override
+    public Map<String, String> listChecksums(String pubkeyHash, List<String> typeHashes) {
+        Map<String, String> checksums = new HashMap<>();
+        for (String typeHash : typeHashes) {
+            String checksum = RegistryDB.getListChecksum(session, pubkeyHash, typeHash);
+            if (checksum != null) {
+                checksums.put(typeHash, checksum);
+            }
+        }
+        return checksums;
     }
 
     @Override

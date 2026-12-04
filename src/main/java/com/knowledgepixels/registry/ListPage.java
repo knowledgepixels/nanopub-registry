@@ -14,6 +14,7 @@ import java.io.IOException;
 import java.net.URLEncoder;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 
 import static com.knowledgepixels.registry.Utils.*;
 
@@ -146,12 +147,20 @@ public class ListPage extends Page {
             }
         } else if (req.matches("/list/[0-9a-f]{64}")) {
             String pubkey = req.replaceFirst("/list/([0-9a-f]{64})", "$1");
-            Iterator<Document> c = reader.listsForPubkey(pubkey).iterator();
+            List<Document> lists = reader.listsForPubkey(pubkey);
+            Iterator<Document> c = lists.iterator();
             if (TYPE_JSON.equals(format)) {
+                // For peers to tell whether their list holds the same nanopubs (issue #266).
+                Map<String, String> checksums = reader.listChecksums(pubkey, lists.stream().map(l -> l.getString("type")).toList());
                 int count = 0;
                 println("[");
                 while (c.hasNext()) {
-                    print(c.next().toJson());
+                    Document list = c.next();
+                    String checksum = checksums.get(list.getString("type"));
+                    if (checksum != null) {
+                        list.append("checksum", checksum);
+                    }
+                    print(list.toJson());
                     println(c.hasNext() ? "," : "");
                     count++;
                 }

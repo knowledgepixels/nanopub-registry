@@ -132,6 +132,8 @@ class StoreParityTest {
         assertSame(RegistryReader::pubkeys);
         assertSame(RegistryReader::pubkeyNanopubCounts);
         assertSame(r -> r.listsForPubkey(pk).stream().map(l -> l.getString("type") + "=" + l.getLong("maxPosition")).sorted().toList());
+        // The checksum of each list's last entry, which peers compare (issue #266).
+        assertSame(r -> new java.util.TreeMap<>(r.listChecksums(pk, r.listsForPubkey(pk).stream().map(l -> l.getString("type")).toList())));
         for (String type : List.of("$", Utils.getHash(TYPE_A.stringValue()), Utils.getHash(TYPE_B.stringValue()))) {
             assertSame(r -> r.getList(pk, type).getLong("maxPosition"));
             assertSame(r -> drainDocs(r.listEntries(pk, type)).stream().map(Document::toJson).toList());
@@ -178,6 +180,9 @@ class StoreParityTest {
 
     @Test
     void pagesAgree() {
+        // Not "/list/<pubkey>.json": a read-only registry reports every list as loaded, while the
+        // lists of this MongoDB store were never through LOAD_FULL and have no status. Its
+        // checksums are compared on the readers above.
         for (String path : List.of("/list/" + pk + "/$.json", "/list/" + pk + "/" + Utils.getHash(TYPE_A.stringValue()) + ".json",
                 "/nanopubs.json", "/pubkeys.json")) {
             assertEquals(pageBody(mongoStore, path, ListPage::show), pageBody(sparql, path, ListPage::show), path);

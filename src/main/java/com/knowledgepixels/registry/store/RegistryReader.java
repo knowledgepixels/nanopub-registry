@@ -99,6 +99,14 @@ public interface RegistryReader extends AutoCloseable {
     Document getList(String pubkeyHash, String typeHash);
 
     /**
+     * The checksum of the last entry of each of the given lists of a pubkey, by type hash. It
+     * only depends on which nanopubs are on a list, not on their order, so peers compare it to
+     * tell whether their copy of a list holds the same (issue #266). A list without entries
+     * has none and is left out.
+     */
+    Map<String, String> listChecksums(String pubkeyHash, List<String> typeHashes);
+
+    /**
      * All pubkey hashes that have lists.
      */
     List<String> pubkeys();

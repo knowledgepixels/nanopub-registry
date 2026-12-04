@@ -12,6 +12,7 @@ import org.nanopub.jelly.NanopubStream;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -224,6 +225,20 @@ public class SparqlRegistryReader implements RegistryReader {
         List<BindingSet> rows = select("SELECT ?mp ?st WHERE { GRAPH " + REG + " { <" + listNode(pubkeyHash, typeHash)
                 + "> npa:maxPosition ?mp ; npa:status ?st } }");
         return rows.isEmpty() ? null : listDocument(pubkeyHash, typeHash, rows.getFirst());
+    }
+
+    @Override
+    public Map<String, String> listChecksums(String pubkeyHash, List<String> typeHashes) {
+        // The entry at a list's last position carries the checksum of the whole list.
+        Map<String, String> checksums = new HashMap<>();
+        for (BindingSet r : select("SELECT ?t ?cs WHERE { GRAPH " + REG + " { <" + pubkeyNode(pubkeyHash)
+                + "> npa:hasList ?l . ?l npa:type ?t ; npa:maxPosition ?mp . ?e npa:list ?l ; npa:position ?mp ; npa:checksum ?cs } }")) {
+            String typeHash = r.getValue("t").stringValue();
+            if (typeHashes.contains(typeHash)) {
+                checksums.put(typeHash, r.getValue("cs").stringValue());
+            }
+        }
+        return checksums;
     }
 
     private static Document listDocument(String pubkeyHash, String typeHash, BindingSet r) {

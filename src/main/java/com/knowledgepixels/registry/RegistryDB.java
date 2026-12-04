@@ -1120,6 +1120,18 @@ public class RegistryDB {
     }
 
     /**
+     * The checksum of the last entry of a list. Checksums are chained with XOR over the ids of
+     * the nanopubs on the list, so the last one only depends on which nanopubs are on it, not on
+     * their order: peers compare it to tell whether their lists hold the same (issue #266).
+     *
+     * @return the checksum, or null if the list has no entries
+     */
+    public static String getListChecksum(ClientSession mongoSession, String pubkeyHash, String typeHash) {
+        Document last = getMaxValueDocument(mongoSession, "listEntries", new Document("pubkey", pubkeyHash).append("type", typeHash), "position");
+        return last == null ? null : last.getString("checksum");
+    }
+
+    /**
      * Builds a comma-separated list of checksums at geometric positions for a given list,
      * for use with the afterChecksums parameter during peer sync.
      * Returns checksums at positions: max, max-10, max-100, max-1000, max-10000, ...
