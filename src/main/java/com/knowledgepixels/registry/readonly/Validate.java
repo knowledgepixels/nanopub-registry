@@ -276,12 +276,9 @@ public class Validate {
             report.fail("snapshot hash " + hash + " differs from serverInfo trustStateHash " + r.serverInfoValue("trustStateHash"));
         }
         Document snapshot = r.trustStateSnapshot(hash);
-        StringBuilder lines = new StringBuilder();
-        for (Document a : snapshot.getList("accounts", Document.class)) {
-            lines.append(a.getString("agent")).append('|').append(a.getString("pubkey")).append('\n');
-        }
-        if (!Utils.getHash(lines.toString()).equals(hash)) {
-            report.fail("trust state hash does not recompute from the snapshot's accounts");
+        List<Document> edges = snapshot.get("edges") != null ? snapshot.getList("edges", Document.class) : List.of();
+        if (!RegistryDB.calculateTrustStateHash(snapshot.getList("accounts", Document.class), edges).equals(hash)) {
+            report.fail("trust state hash does not recompute from the snapshot's accounts and edges");
         }
         if (snapshot.getList("accounts", Document.class).size() != accounts.size()) {
             report.fail("snapshot has " + snapshot.getList("accounts", Document.class).size() + " accounts, the registry " + accounts.size());

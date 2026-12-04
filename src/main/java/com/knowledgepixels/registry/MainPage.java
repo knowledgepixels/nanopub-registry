@@ -86,13 +86,13 @@ public class MainPage extends Page {
             println("<h3>Server</h3>");
             println("<ul>");
             println("<li><em>setupId:</em> " + serverInfo.get("setupId") + "</li>");
-            println("<li><em>coverageTypes:</em> " + CoverageFilter.getConfiguredTypes() + "</li>");
-            println("<li><em>coverageAgents:</em> " + AgentFilter.getConfiguredAgents() + "</li>");
+            println("<li><em>coverageTypes:</em> " + RegistryInfo.coverageTypes(serverInfo) + "</li>");
+            println("<li><em>coverageAgents:</em> " + RegistryInfo.coverageAgents(serverInfo) + "</li>");
             // The pubkeys whose quota grants this registry applies, as configured right now.
             // They decide quotas here, and registries that list different ones can differ in
             // their trust state hash, so they are shown for anyone comparing registries.
             StringBuilder quotaAuthorities = new StringBuilder();
-            for (String authority : AgentFilter.getQuotaAuthorities().stream().sorted().toList()) {
+            for (String authority : RegistryInfo.quotaAuthorities()) {
                 quotaAuthorities.append(" <a href=\"/list/").append(authority).append("\"><code>").append(authority, 0, 10).append("</code></a>");
             }
             println("<li><em>quotaAuthorities:</em>" + (quotaAuthorities.isEmpty() ? " none" : quotaAuthorities) + "</li>");

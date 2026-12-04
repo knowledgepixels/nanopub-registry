@@ -343,9 +343,9 @@ public class RegistryModelWriter {
 
         // A read-only registry computes no trust, so it publishes none: no accounts, no
         // agents, and one empty trust state snapshot, so that a consumer following the
-        // trust state hash header finds the (empty) snapshot it points at. The hash is what
-        // RegistryDB.calculateTrustStateHash yields for no trust paths at all.
-        String trustStateHash = Utils.getHash("");
+        // trust state hash header finds the (empty) snapshot it points at. Its hash is taken
+        // over that content as on any other registry, here no accounts and no edges.
+        String trustStateHash = RegistryDB.calculateTrustStateHash(List.of(), List.of());
         IRI trustState = trustStateNode(trustStateHash);
         emit(REGISTRY, HAS_TRUST_STATE, trustState, GRAPH_REGISTRY);
         emit(trustState, TRUST_STATE_COUNTER, vf.createLiteral(1L), GRAPH_REGISTRY);

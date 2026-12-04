@@ -185,7 +185,7 @@ class BuildTest {
         assertTrue(m.filter(REGISTRY, HAS_ACCOUNT, null).isEmpty());
         assertTrue(m.filter(REGISTRY, HAS_AGENT, null).isEmpty());
         assertTrue(m.filter(null, AGENT, null).isEmpty());
-        String expectedHash = Utils.getHash("");
+        String expectedHash = RegistryDB.calculateTrustStateHash(List.of(), List.of());
         assertEquals(expectedHash, one(m, SERVER_INFO, TRUST_STATE_HASH).stringValue());
         assertEquals(Set.of(trustStateNode(expectedHash)), m.filter(REGISTRY, HAS_TRUST_STATE, null).objects());
         assertTrue(m.filter(trustStateNode(expectedHash), HAS_ACCOUNT, null).isEmpty());

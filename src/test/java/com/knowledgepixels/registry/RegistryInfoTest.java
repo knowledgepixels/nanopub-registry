@@ -10,6 +10,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 
+import java.util.List;
+import java.util.Map;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -224,6 +227,26 @@ class RegistryInfoTest {
                                   + "}";
             assertEquals(expectedJson, registryInfo.asJson());
         }
+    }
+
+    /**
+     * A read-only registry serves what its registry file was built with, whatever the process
+     * is configured with, and as it computes no quotas it applies no grants.
+     */
+    @Test
+    void readOnlyReportsTheCoverageOfItsRegistryFile() {
+        TestUtils.setupFakeEnv()
+                .addVariable(ReadOnlyMode.ENV, "http://rete:7878/sparql")
+                .addVariable("REGISTRY_COVERAGE_TYPES", COVERAGE_TYPES)
+                .addVariable("REGISTRY_QUOTA_AUTHORITIES", "a".repeat(64)).build();
+        CoverageFilter.init();
+        AgentFilter.init();
+        assertEquals(List.of("a".repeat(64)), AgentFilter.getQuotaAuthorities().stream().toList(), "the process has an authority configured");
+
+        Map<String, Object> fromFile = Map.of("coverageTypes", "http://example.org/TypeC");
+        assertEquals("http://example.org/TypeC", RegistryInfo.coverageTypes(fromFile));
+        assertEquals("viaSetting", RegistryInfo.coverageAgents(fromFile), "the default when the file names none");
+        assertEquals(List.of(), RegistryInfo.quotaAuthorities());
     }
 
 }

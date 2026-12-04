@@ -75,12 +75,12 @@ public class RegistryInfo implements Serializable {
         // The configuration in effect, like the quota authorities below. These two used to be
         // read from a copy that LOAD_CONFIG stored at first launch, which went stale as soon
         // as the configuration changed.
-        ri.coverageTypes = CoverageFilter.getConfiguredTypes();
-        ri.coverageAgents = AgentFilter.getConfiguredAgents();
+        ri.coverageTypes = coverageTypes(si);
+        ri.coverageAgents = coverageAgents(si);
         logger.debug("Coverage settings resolved: coverageTypes={}, coverageAgents={}", ri.coverageTypes, ri.coverageAgents);
         // Whose grants this registry applies decides the quotas it publishes, so what is
         // shown here has to be what is in effect.
-        ri.quotaAuthorities = AgentFilter.getQuotaAuthorities().stream().sorted().toList();
+        ri.quotaAuthorities = quotaAuthorities();
 
         ri.currentSetting = (String) reader.settingValue("current");
         ri.originalSetting = (String) reader.settingValue("original");
@@ -111,6 +111,38 @@ public class RegistryInfo implements Serializable {
         logger.info("RegistryInfo snapshot ready: version={}, status={}, setupId={}, isTestInstance={}, isLocalInstance={}, optionalLoadEnabled={}, trustCalculationEnabled={}", ri.registryVersion, ri.status, ri.setupId, ri.isTestInstance, ri.isLocalInstance, ri.optionalLoadEnabled, ri.trustCalculationEnabled);
 
         return ri;
+    }
+
+    /**
+     * The covered types to report: the configuration in effect, or on a read-only registry the
+     * coverage its registry file was built with, which is what decides what it serves.
+     */
+    static String coverageTypes(Map<String, Object> serverInfo) {
+        if (ReadOnlyMode.isEnabled()) {
+            return serverInfo.get("coverageTypes") != null ? serverInfo.get("coverageTypes").toString() : "all";
+        }
+        return CoverageFilter.getConfiguredTypes();
+    }
+
+    /**
+     * The covered agents to report, from the same source as {@link #coverageTypes}.
+     */
+    static String coverageAgents(Map<String, Object> serverInfo) {
+        if (ReadOnlyMode.isEnabled()) {
+            return serverInfo.get("coverageAgents") != null ? serverInfo.get("coverageAgents").toString() : "viaSetting";
+        }
+        return AgentFilter.getConfiguredAgents();
+    }
+
+    /**
+     * The pubkey hashes whose quota grants this registry applies, sorted. A read-only registry
+     * computes no quotas, so it applies none.
+     */
+    static List<String> quotaAuthorities() {
+        if (ReadOnlyMode.isEnabled()) {
+            return List.of();
+        }
+        return AgentFilter.getQuotaAuthorities().stream().sorted().toList();
     }
 
     public String asJson() {

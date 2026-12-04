@@ -200,7 +200,7 @@ class SparqlRegistryStoreTest {
             List<Document> snapshots = r.trustStateSnapshots();
             assertEquals(1, snapshots.size());
             String hash = snapshots.getFirst().getString("_id");
-            assertEquals(Utils.getHash(""), hash);
+            assertEquals(RegistryDB.calculateTrustStateHash(List.of(), List.of()), hash);
             assertEquals(r.serverInfoValue("trustStateHash"), hash);
             assertEquals(1L, snapshots.getFirst().getLong("trustStateCounter"));
             assertEquals(1L, r.trustStateSnapshotCount());

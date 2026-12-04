@@ -335,7 +335,9 @@ When unset, all types are covered (default, no behavioral change).
 With `REGISTRY_READ_ONLY_SPARQL_URL` set (e.g. `http://rete:7878/sparql`), the registry serves its read API from a
 static *registry file* through that SPARQL 1.1 endpoint instead of MongoDB (`ReadOnlyMode`, `SparqlRegistryStore`).
 MongoDB is not initialized, no task runs, `POST /` answers `405` and `/debug/*` answers `404`. Every page reads through
-the `RegistryReader` interface (`store/`), which has a MongoDB and a SPARQL implementation.
+the `RegistryReader` interface (`store/`), which has a MongoDB and a SPARQL implementation. The coverage it reports
+(`coverageTypes`, `coverageAgents`, in `/.json` and the headers) is the one the file was built with, not the process
+configuration, and it lists no quota authorities.
 
 ### The registry file
 
@@ -377,8 +379,9 @@ rule in both orders.)
 ### Trust state
 
 A read-only registry runs no trust computation, and so publishes none: `/list`, `/agents` and `/agent` are empty, the
-counts are 0, and there is one trust state snapshot with no accounts and no edges, whose hash is the SHA-256 of the
-empty string (what `RegistryDB.calculateTrustStateHash` yields for no trust paths). The snapshot exists so that a
+counts are 0, and there is one trust state snapshot with no accounts and no edges. Its hash is taken over that content
+by `RegistryDB.calculateTrustStateHash`, as on any registry, and there is no trust network hash, as there are no trust
+paths. The snapshot exists so that a
 consumer following the `Nanopub-Registry-Trust-State-Hash` header finds what it points at. Publishing synthetic
 accounts instead would be wrong: Nanopub Query materializes every account of a snapshot as an account state with its
 status, and a `loaded` status means an approved agent, which an archive of nanopubs has no business asserting. The

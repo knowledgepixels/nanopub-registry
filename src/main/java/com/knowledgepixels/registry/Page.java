@@ -57,8 +57,8 @@ public abstract class Page {
         context.response().putHeader("Nanopub-Registry-Nanopub-Count", reader.nanopubCount() + "");
         context.response().putHeader("Nanopub-Registry-Test-Instance", String.valueOf(serverInfo.get("testInstance") != null && (Boolean) serverInfo.get("testInstance")));
         // The configuration in effect, not a copy stored at first launch, which goes stale.
-        context.response().putHeader("Nanopub-Registry-Coverage-Types", CoverageFilter.getConfiguredTypes());
-        context.response().putHeader("Nanopub-Registry-Coverage-Agents", AgentFilter.getConfiguredAgents());
+        context.response().putHeader("Nanopub-Registry-Coverage-Types", RegistryInfo.coverageTypes(serverInfo));
+        context.response().putHeader("Nanopub-Registry-Coverage-Agents", RegistryInfo.coverageAgents(serverInfo));
         context.response().putHeader("Nanopub-Registry-Read-Only", String.valueOf(ReadOnlyMode.isEnabled()));
 
         String r = context.request().path().substring(1);
