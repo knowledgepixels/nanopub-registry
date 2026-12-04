@@ -39,6 +39,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -317,43 +318,10 @@ public class NanopubLoader {
         if (peerUrlsToTry.isEmpty()) {
             logger.warn("No peers configured; cannot retrieve nanopub list for pubkey {} / type {}", pubkeyHash, typeHash);
         }
-        while (!peerUrlsToTry.isEmpty()) {
-            String peerUrl = peerUrlsToTry.removeFirst();
-
-            String requestUrl = peerUrl + "list/" + pubkeyHash + "/" + typeHash + ".jelly";
-            if (afterChecksums != null) {
-                requestUrl += "?afterChecksums=" + afterChecksums;
-            }
-            logger.debug("Fetching nanopub list from peer: {}", requestUrl);
-            try {
-                CloseableHttpResponse resp = NanopubUtils.getHttpClient().execute(new HttpGet(requestUrl));
-                int httpStatus = resp.getStatusLine().getStatusCode();
-                if (httpStatus < 200 || httpStatus >= 300) {
-                    logger.warn("Peer {} returned HTTP {} for nanopub list request {}; trying next peer", peerUrl, httpStatus, requestUrl);
-                    EntityUtils.consumeQuietly(resp.getEntity());
-                    continue;
-                }
-                Header nrStatus = resp.getFirstHeader("Nanopub-Registry-Status");
-                if (nrStatus == null) {
-                    logger.warn("Peer {} did not return a Nanopub-Registry-Status header for {}; trying next peer", peerUrl, requestUrl);
-                    EntityUtils.consumeQuietly(resp.getEntity());
-                    continue;
-                } else if (!nrStatus.getValue().equals("ready") && !nrStatus.getValue().equals("updating")) {
-                    logger.warn("Skipping peer {}: registry status is '{}' (expected 'ready' or 'updating'); trying next peer", peerUrl, nrStatus.getValue());
-                    EntityUtils.consumeQuietly(resp.getEntity());
-                    continue;
-                }
-                logger.debug("Successfully fetched nanopub list from peer {} (status: {})", peerUrl, nrStatus.getValue());
-                InputStream is = resp.getEntity().getContent();
-                return NanopubStream.fromByteStream(is).getAsNanopubs().onClose(() -> {
-                    try {
-                        resp.close();
-                    } catch (IOException e) {
-                        logger.debug("Error closing HTTP response from peer {}", peerUrl, e);
-                    }
-                });
-            } catch (UnsupportedOperationException | IOException ex) {
-                logger.warn("Failed to fetch nanopub list from peer {} ({}): {}", peerUrl, requestUrl, ex.getMessage(), ex);
+        for (String peerUrl : peerUrlsToTry) {
+            Stream<MaybeNanopub> stream = retrieveNanopubsFromPeer(peerUrl, typeHash, pubkeyHash, afterChecksums);
+            if (stream != null) {
+                return stream;
             }
         }
         logger.warn("Exhausted all peers without successfully retrieving nanopub list for pubkey {} / type {}", pubkeyHash, typeHash);
@@ -361,47 +329,124 @@ public class NanopubLoader {
     }
 
     /**
-     * The sizes of a pubkey's lists on a peer: for each list, by its type hash ("$" for the
-     * list of all nanopubs of the pubkey), the number of its entries. Asked of the peers in
-     * random order, from the first that answers.
+     * Retrieve a list of Nanopubs from one peer, optionally skipping ahead using checksums.
+     *
+     * @param peerUrl        The URL of the peer.
+     * @param typeHash       The hash of the type of the list.
+     * @param pubkeyHash     The hash of the pubkey of the list.
+     * @param afterChecksums Comma-separated checksums for skip-ahead (geometric fallback), or null for full fetch.
+     * @return A stream of MaybeNanopub objects, or null if the peer did not answer with the list:
+     * an HTTP error, a missing registry status or one other than ready or updating, or a
+     * failed connection.
+     */
+    public static Stream<MaybeNanopub> retrieveNanopubsFromPeer(String peerUrl, String typeHash, String pubkeyHash, String afterChecksums) {
+        String requestUrl = peerUrl + "list/" + pubkeyHash + "/" + typeHash + ".jelly";
+        if (afterChecksums != null) {
+            requestUrl += "?afterChecksums=" + afterChecksums;
+        }
+        logger.debug("Fetching nanopub list from peer: {}", requestUrl);
+        try {
+            CloseableHttpResponse resp = NanopubUtils.getHttpClient().execute(new HttpGet(requestUrl));
+            int httpStatus = resp.getStatusLine().getStatusCode();
+            if (httpStatus < 200 || httpStatus >= 300) {
+                logger.warn("Peer {} returned HTTP {} for nanopub list request {}; not using it", peerUrl, httpStatus, requestUrl);
+                EntityUtils.consumeQuietly(resp.getEntity());
+                return null;
+            }
+            Header nrStatus = resp.getFirstHeader("Nanopub-Registry-Status");
+            if (nrStatus == null) {
+                logger.warn("Peer {} did not return a Nanopub-Registry-Status header for {}; not using it", peerUrl, requestUrl);
+                EntityUtils.consumeQuietly(resp.getEntity());
+                return null;
+            } else if (!isUsableStatus(nrStatus.getValue())) {
+                logger.warn("Skipping peer {}: registry status is '{}' (expected 'ready' or 'updating')", peerUrl, nrStatus.getValue());
+                EntityUtils.consumeQuietly(resp.getEntity());
+                return null;
+            }
+            logger.debug("Successfully fetched nanopub list from peer {} (status: {})", peerUrl, nrStatus.getValue());
+            InputStream is = resp.getEntity().getContent();
+            return NanopubStream.fromByteStream(is).getAsNanopubs().onClose(() -> {
+                try {
+                    resp.close();
+                } catch (IOException e) {
+                    logger.debug("Error closing HTTP response from peer {}", peerUrl, e);
+                }
+            });
+        } catch (UnsupportedOperationException | IOException ex) {
+            logger.warn("Failed to fetch nanopub list from peer {} ({}): {}", peerUrl, requestUrl, ex.getMessage(), ex);
+            return null;
+        }
+    }
+
+    private static boolean isUsableStatus(String registryStatus) {
+        return "ready".equals(registryStatus) || "updating".equals(registryStatus);
+    }
+
+    /**
+     * A list of a pubkey as a peer reports it in {@code /list/<pubkey>.json}.
+     *
+     * @param size     the number of its entries
+     * @param checksum the checksum of its last entry, which only depends on which nanopubs are on
+     *                 the list, not on their order; null if the list is empty, or if the peer
+     *                 does not report checksums (a version before issue #266)
+     */
+    public record PeerList(long size, String checksum) {
+    }
+
+    /**
+     * The lists of a pubkey on each peer that answers, for comparing them with this registry's:
+     * by peer URL in random order, and for each peer by type hash ("$" for the list of all
+     * nanopubs of the pubkey). Peers that are not reached, answer with an error, or report a
+     * registry status other than ready or updating are left out.
      *
      * @param pubkeyHash the pubkey
-     * @return the sizes, or null if no peer answered
+     * @return the lists by peer, empty if no peer answered
      */
-    public static Map<String, Long> retrieveListSizesFromPeers(String pubkeyHash) {
+    public static Map<String, Map<String, PeerList>> retrieveListsFromPeers(String pubkeyHash) {
         List<String> peerUrls = new ArrayList<>(Utils.getPeerUrls());
         Collections.shuffle(peerUrls);
+        Map<String, Map<String, PeerList>> listsByPeer = new LinkedHashMap<>();
         for (String peerUrl : peerUrls) {
             String requestUrl = peerUrl + "list/" + pubkeyHash + ".json";
             try (CloseableHttpResponse resp = NanopubUtils.getHttpClient().execute(new HttpGet(requestUrl))) {
                 int httpStatus = resp.getStatusLine().getStatusCode();
-                if (httpStatus < 200 || httpStatus >= 300) {
-                    logger.debug("Peer {} returned HTTP {} for {}; trying next peer", peerUrl, httpStatus, requestUrl);
+                Header nrStatus = resp.getFirstHeader("Nanopub-Registry-Status");
+                if (httpStatus < 200 || httpStatus >= 300 || nrStatus == null || !isUsableStatus(nrStatus.getValue())) {
+                    logger.debug("Peer {} answered {} with HTTP {} and registry status {}; leaving it out", peerUrl, requestUrl, httpStatus,
+                            nrStatus == null ? null : nrStatus.getValue());
                     EntityUtils.consumeQuietly(resp.getEntity());
                     continue;
                 }
-                Map<String, Long> sizes = new HashMap<>();
+                Map<String, PeerList> lists = new HashMap<>();
                 try (InputStream is = resp.getEntity().getContent()) {
                     for (JsonElement list : JsonParser.parseReader(new InputStreamReader(is, StandardCharsets.UTF_8)).getAsJsonArray()) {
                         JsonObject l = list.getAsJsonObject();
                         if (!l.has("type")) {
                             continue;
                         }
-                        JsonElement maxPosition = l.get("maxPosition");
-                        if (maxPosition != null && maxPosition.isJsonObject()) {
-                            // A long in MongoDB's extended JSON, as a strict serializer writes it.
-                            maxPosition = maxPosition.getAsJsonObject().get("$numberLong");
-                        }
-                        long size = (maxPosition == null || maxPosition.isJsonNull()) ? 0 : maxPosition.getAsLong() + 1;
-                        sizes.put(l.get("type").getAsString(), size);
+                        JsonElement checksum = l.get("checksum");
+                        lists.put(l.get("type").getAsString(), new PeerList(listSize(l),
+                                (checksum == null || checksum.isJsonNull()) ? null : checksum.getAsString()));
                     }
                 }
-                return sizes;
+                listsByPeer.put(peerUrl, lists);
             } catch (IOException | RuntimeException ex) {
-                logger.warn("Failed to fetch the list sizes of pubkey {} from peer {}: {}", pubkeyHash, peerUrl, ex.getMessage());
+                logger.warn("Failed to fetch the lists of pubkey {} from peer {}: {}", pubkeyHash, peerUrl, ex.getMessage());
             }
         }
-        return null;
+        return listsByPeer;
+    }
+
+    /**
+     * The number of entries of a list, from its {@code maxPosition} in {@code /list/<pubkey>.json}.
+     */
+    private static long listSize(JsonObject list) {
+        JsonElement maxPosition = list.get("maxPosition");
+        if (maxPosition != null && maxPosition.isJsonObject()) {
+            // A long in MongoDB's extended JSON, as a strict serializer writes it.
+            maxPosition = maxPosition.getAsJsonObject().get("$numberLong");
+        }
+        return (maxPosition == null || maxPosition.isJsonNull()) ? 0 : maxPosition.getAsLong() + 1;
     }
 
     public static Nanopub retrieveNanopub(ClientSession mongoSession, String nanopubId) {

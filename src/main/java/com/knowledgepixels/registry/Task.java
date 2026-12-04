@@ -15,6 +15,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Stream;
 
 import org.apache.commons.lang.Validate;
 import org.bson.Document;
@@ -28,6 +29,7 @@ import org.nanopub.extra.index.NanopubIndex;
 import org.nanopub.extra.security.KeyDeclaration;
 import org.nanopub.extra.setting.IntroNanopub;
 import org.nanopub.extra.setting.NanopubSetting;
+import org.nanopub.jelly.MaybeNanopub;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -56,6 +58,7 @@ import static com.knowledgepixels.registry.RegistryDB.collection;
 import static com.knowledgepixels.registry.RegistryDB.dropLoadingCollections;
 import static com.knowledgepixels.registry.RegistryDB.get;
 import static com.knowledgepixels.registry.RegistryDB.getBootstrapSettingAcs;
+import static com.knowledgepixels.registry.RegistryDB.getListChecksum;
 import static com.knowledgepixels.registry.RegistryDB.getOne;
 import static com.knowledgepixels.registry.RegistryDB.getValue;
 import static com.knowledgepixels.registry.RegistryDB.has;
@@ -1362,37 +1365,13 @@ public enum Task implements Serializable {
 
                         // Load per covered type (or "$" if no restriction) with checksum skip-ahead,
                         // list by list from the shortest when the quota cannot take them all
-                        // (see loadOrder).
-                        for (String typeHash : loadOrder(s, ph)) {
-                            boolean maintenanceList = AgentFilter.isMaintenanceList(typeHash, ph);
-                            if (!maintenanceList && AgentFilter.isOverQuota(s, ph)) {
-                                logger.info("Pubkey {} has reached its quota; not loading its list {}", ph, typeHash);
-                                continue;
-                            }
+                        // (see loadOrder). Each list from every peer whose copy holds other
+                        // nanopubs than this registry's, so that a peer that lacks some, being
+                        // behind or stale, leaves no gap that nothing fills later (issue #266).
+                        Map<String, Map<String, NanopubLoader.PeerList>> peerLists = NanopubLoader.retrieveListsFromPeers(ph);
+                        for (String typeHash : loadOrder(s, ph, peerLists)) {
                             logger.debug("Pubkey {}: starting load for typeHash={}", ph, typeHash);
-                            String checksums = buildChecksumFallbacks(s, ph, typeHash);
-                            logger.debug("Pubkey {}, typeHash={}: checksum fallbacks={}", ph, typeHash, checksums);
-                            // Set once the quota is reached, after which the rest of the list is
-                            // not downloaded. A list of maintenance nanopubs is read to the end,
-                            // as they have a margin beyond the quota.
-                            AtomicBoolean full = new AtomicBoolean(false);
-                            try (var stream = NanopubLoader.retrieveNanopubsFromPeers(typeHash, ph, checksums)) {
-                                NanopubLoader.loadStreamInParallel(stream.takeWhile(m -> !full.get()), np -> {
-                                    try (ClientSession ws = RegistryDB.getClient().startSession()) {
-                                        if (!CoverageFilter.isCovered(ws, np)) {
-                                            logger.debug("Pubkey {}: nanopub {} not covered; skipping", ph, np);
-                                            return;
-                                        }
-                                        if (!AgentFilter.isOverQuotaFor(ws, ph, np)) {
-                                            loadNanopub(ws, np, ph, "$");
-                                            totalLoaded.incrementAndGet();
-                                        } else if (!maintenanceList) {
-                                            logger.debug("Pubkey {} hit quota mid-stream; not reading on after {}", ph, np.getUri());
-                                            full.set(true);
-                                        }
-                                    }
-                                });
-                            }
+                            loadListFromPeers(s, ph, typeHash, peerLists, totalLoaded);
                             logger.debug("Pubkey {}: finished load for typeHash={}", ph, typeHash);
                         }
                         listStoredNanopubs(s, ph, totalLoaded);
@@ -1726,31 +1705,35 @@ public enum Task implements Serializable {
      * The lists {@link #LOAD_FULL} loads for a pubkey, in the order it loads them.
      *
      * <p>
-     * Without quota enforcement, or when the pubkey's lists on a peer fit into the quota it
+     * Without quota enforcement, or when the pubkey's lists on the peers fit into the quota it
      * has left, these are the ones of {@link #getLoadTypeHashes}: the list of all its
-     * nanopubs, in the order the peer has them. A pubkey that will reach its quota is loaded
+     * nanopubs, in the order the peers have them. A pubkey that will reach its quota is loaded
      * list by list instead, so that it is the longest lists it is short of, rather than
-     * whatever the peer happens to list last (issue #260). See {@link #orderLists}.
+     * whatever a peer happens to list last (issue #260). See {@link #orderLists}. A list counts
+     * with its largest size among the peers, so that a peer that is behind does not make the
+     * lists look as if they fit.
      *
      * @param s          the MongoDB client session
      * @param pubkeyHash the pubkey
+     * @param peerLists  the lists of the pubkey on the peers, as
+     *                   {@link NanopubLoader#retrieveListsFromPeers} gives them
      * @return the type hashes of the lists to load, "$" for the list of all nanopubs
      */
-    private static List<String> loadOrder(ClientSession s, String pubkeyHash) {
+    private static List<String> loadOrder(ClientSession s, String pubkeyHash, Map<String, Map<String, NanopubLoader.PeerList>> peerLists) {
         List<String> typeHashes = getLoadTypeHashes(s, pubkeyHash);
-        if (!AgentFilter.isQuotaEnforced()) {
+        if (!AgentFilter.isQuotaEnforced() || peerLists.isEmpty()) {
             return typeHashes;
         }
-        Map<String, Long> peerSizes = NanopubLoader.retrieveListSizesFromPeers(pubkeyHash);
-        if (peerSizes == null) {
-            return typeHashes;
+        Map<String, Long> peerSizes = new HashMap<>();
+        for (Map<String, NanopubLoader.PeerList> lists : peerLists.values()) {
+            lists.forEach((typeHash, list) -> peerSizes.merge(typeHash, list.size(), Math::max));
         }
         long room = AgentFilter.getQuota(s, pubkeyHash) - AgentFilter.getPublishedCount(s, pubkeyHash);
         return orderLists(typeHashes, peerSizes, room, typeHash -> AgentFilter.isMaintenanceList(typeHash, pubkeyHash));
     }
 
     /**
-     * Orders the lists of a pubkey for loading, given their sizes on a peer and the room its
+     * Orders the lists of a pubkey for loading, given their sizes on the peers and the room its
      * quota has left.
      *
      * <ul>
@@ -2315,6 +2298,91 @@ public enum Task implements Serializable {
             collection(Collection.ACCOUNTS.toString()).updateOne(mongoSession,
                     new Document("_id", account.get("_id")), new Document("$unset", new Document(RESUME_LOAD, "")));
         }
+    }
+
+    /**
+     * Loads a list of a pubkey for {@link #LOAD_FULL}, from every peer whose copy holds other
+     * nanopubs than this registry's, as far as the pubkey's quota allows.
+     *
+     * <p>
+     * The peers are asked one after the other, each for what comes after this registry's list
+     * as it stands by then (checksum skip-ahead). A peer whose list ends in the checksum of
+     * this registry's list holds the same nanopubs and is not asked, nor is one without the
+     * list. A peer that reports no checksum, as versions before issue #266 do, is asked.
+     *
+     * <p>
+     * A peer whose list cannot be read to the end is passed over, as long as the list of
+     * another one is in: a failing task is run again right away, so one peer that keeps
+     * failing would otherwise keep every account from being loaded. If no list is in, the
+     * failure is thrown, and the task is run again.
+     *
+     * @param s           the MongoDB client session
+     * @param ph          the pubkey
+     * @param typeHash    the list, "$" for the one of all nanopubs of the pubkey
+     * @param peerLists   the lists of the pubkey on the peers, as
+     *                    {@link NanopubLoader#retrieveListsFromPeers} gives them
+     * @param totalLoaded counts the nanopubs loaded
+     */
+    private static void loadListFromPeers(ClientSession s, String ph, String typeHash,
+                                          Map<String, Map<String, NanopubLoader.PeerList>> peerLists, AtomicLong totalLoaded) {
+        boolean maintenanceList = AgentFilter.isMaintenanceList(typeHash, ph);
+        // Set once the quota is reached, after which the rest of the list is not downloaded.
+        AtomicBoolean full = new AtomicBoolean(false);
+        boolean listIsIn = false;
+        RuntimeException failure = null;
+        for (Map.Entry<String, Map<String, NanopubLoader.PeerList>> peer : peerLists.entrySet()) {
+            if (full.get() || (!maintenanceList && AgentFilter.isOverQuota(s, ph))) {
+                logger.info("Pubkey {} has reached its quota; not loading (more of) its list {}", ph, typeHash);
+                return;
+            }
+            NanopubLoader.PeerList peerList = peer.getValue().get(typeHash);
+            if (peerList == null) {
+                continue;
+            }
+            if (peerList.checksum() != null && peerList.checksum().equals(getListChecksum(s, ph, typeHash))) {
+                logger.debug("Pubkey {}, typeHash={}: peer {} holds the same nanopubs", ph, typeHash, peer.getKey());
+                listIsIn = true;
+                continue;
+            }
+            String checksums = buildChecksumFallbacks(s, ph, typeHash);
+            logger.debug("Pubkey {}, typeHash={}: loading from peer {} after checksums {}", ph, typeHash, peer.getKey(), checksums);
+            try (var stream = NanopubLoader.retrieveNanopubsFromPeer(peer.getKey(), typeHash, ph, checksums)) {
+                if (stream != null) {
+                    loadPeerList(stream, ph, maintenanceList, full, totalLoaded);
+                    listIsIn = true;
+                }
+            } catch (RuntimeException ex) {
+                logger.warn("Pubkey {}, typeHash={}: loading from peer {} failed: {}", ph, typeHash, peer.getKey(), ex.getMessage());
+                failure = ex;
+            }
+        }
+        if (failure != null && !listIsIn) {
+            throw failure;
+        }
+    }
+
+    /**
+     * Loads a list that a peer serves onto the lists of a pubkey, for {@link #LOAD_FULL}, as far
+     * as the pubkey's quota allows. Once the quota is reached, the rest of the list is not
+     * downloaded, which {@code full} records; a list of maintenance nanopubs is read to the end,
+     * as they have a margin beyond the quota.
+     */
+    private static void loadPeerList(Stream<MaybeNanopub> stream, String ph, boolean maintenanceList, AtomicBoolean full, AtomicLong totalLoaded) {
+        NanopubLoader.loadStreamInParallel(stream.takeWhile(m -> !full.get()), np -> {
+            try (ClientSession ws = RegistryDB.getClient().startSession()) {
+                if (!CoverageFilter.isCovered(ws, np)) {
+                    logger.debug("Pubkey {}: nanopub {} not covered; skipping", ph, np);
+                    return;
+                }
+                if (!AgentFilter.isOverQuotaFor(ws, ph, np)) {
+                    loadNanopub(ws, np, ph, "$");
+                    totalLoaded.incrementAndGet();
+                } else if (!maintenanceList) {
+                    logger.debug("Pubkey {} hit quota mid-stream; not reading on after {}", ph, np.getUri());
+                    full.set(true);
+                }
+            }
+        });
     }
 
     /**
