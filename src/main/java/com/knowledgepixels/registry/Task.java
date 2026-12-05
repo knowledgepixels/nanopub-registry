@@ -9,6 +9,7 @@ import java.util.Date;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -1325,6 +1326,9 @@ public enum Task implements Serializable {
                     logger.info("Server status transitioning coreReady -> ready; full load finished");
                     setServerStatus(s, ready);
                 }
+                // With nothing to load, see whether the lists of an account that is loaded
+                // already still hold what the peers' lists hold (issue #271).
+                compareNextLoadedAccount(s);
                 long delay = 100;
                 logger.info("Scheduling optional loading checks (RUN_OPTIONAL_LOAD) in {}ms", delay);
                 schedule(s, RUN_OPTIONAL_LOAD.withDelay(delay));
@@ -2280,6 +2284,140 @@ public enum Task implements Serializable {
             collection(Collection.ACCOUNTS.toString()).updateOne(mongoSession,
                     new Document("_id", account.get("_id")), new Document("$unset", new Document(RESUME_LOAD, "")));
         }
+    }
+
+    /**
+     * The collection that records when the lists of a pubkey were last compared with the
+     * peers' (see {@link #compareNextLoadedAccount}): one document per pubkey, with the pubkey
+     * hash as {@code _id}, the time as {@code comparedAt} and the number of nanopubs the
+     * comparison added as {@code added}. Kept apart from the accounts, which are rebuilt in
+     * every trust cycle, and from the lists, whose documents are served as they are.
+     */
+    static final String LIST_COMPARISONS = "listComparisons";
+
+    /**
+     * When {@link #compareNextLoadedAccount} looks at the database next. It is called in every
+     * round of the loading cycle, several times a second, and has something to do about once
+     * a minute; in between it should cost nothing. Only kept in memory: after a restart the
+     * first call looks, and the recorded times decide.
+     */
+    private static volatile long nextListComparisonAt = 0;
+
+    /**
+     * How long after a comparison of an account's lists with the peers' the next one is due,
+     * in milliseconds: REGISTRY_LIST_COMPARISON_INTERVAL seconds, a day by default. 0 or less
+     * switches the comparisons off. Read when needed, not once, which costs nothing here and
+     * lets tests set it.
+     */
+    static long listComparisonIntervalMs() {
+        return 1000L * Long.parseLong(Utils.getEnv("REGISTRY_LIST_COMPARISON_INTERVAL", "86400"));
+    }
+
+    /**
+     * Compares the lists of one loaded account with the peers' and takes what they lack, if a
+     * comparison is due. Called by {@link #LOAD_FULL} when it has no account to load.
+     *
+     * <p>
+     * {@link #LOAD_FULL} compares an account's lists with every peer when it loads the account.
+     * After that, new nanopubs only arrive in the peers' streams of what they stored, so a gap
+     * stays: when no peer answered while the account was loaded, when the list of a peer could
+     * not be read and was passed over, or when a peer put a nanopub on its list that it had
+     * stored earlier, which its stream does not bring again (issue #271).
+     *
+     * <p>
+     * The accounts are taken in turn, the one compared longest ago first, each once per
+     * {@link #listComparisonIntervalMs}, and spread evenly over that interval, so that the peers
+     * get a few small requests a minute and not a burst a day. Nothing here fails the task:
+     * a comparison that goes wrong is logged and the account's turn comes again.
+     *
+     * @param s the MongoDB client session
+     */
+    static void compareNextLoadedAccount(ClientSession s) {
+        long now = System.currentTimeMillis();
+        if (now < nextListComparisonAt) {
+            return;
+        }
+        try {
+            long interval = listComparisonIntervalMs();
+            if (interval <= 0 || Utils.getPeerUrls().isEmpty()) {
+                nextListComparisonAt = now + 60_000;
+                return;
+            }
+            Document loadedAccounts = new Document("status", loaded.getValue()).append("pubkey", new Document("$ne", "$"));
+            // The loaded account whose lists were compared longest ago, or never.
+            Document next = collection(Collection.ACCOUNTS.toString()).aggregate(s, List.of(
+                    new Document("$match", loadedAccounts),
+                    new Document("$lookup", new Document("from", LIST_COMPARISONS).append("localField", "pubkey")
+                            .append("foreignField", "_id").append("as", "comparison")),
+                    new Document("$project", new Document("pubkey", 1).append("comparedAt",
+                            new Document("$ifNull", List.of(new Document("$arrayElemAt", List.of("$comparison.comparedAt", 0)), new Date(0))))),
+                    new Document("$sort", new Document("comparedAt", 1).append("pubkey", 1)),
+                    new Document("$limit", 1))).first();
+            if (next == null) {
+                nextListComparisonAt = now + 60_000;
+                return;
+            }
+            long due = next.getDate("comparedAt").getTime() + interval;
+            if (due > now) {
+                nextListComparisonAt = due;
+                return;
+            }
+            long accounts = collection(Collection.ACCOUNTS.toString()).countDocuments(s, loadedAccounts);
+            nextListComparisonAt = now + interval / Math.max(1, accounts);
+            compareListsWithPeers(s, next.getString("pubkey"));
+        } catch (RuntimeException ex) {
+            logger.warn("Comparing the lists of a loaded account with the peers failed: {}", ex.getMessage(), ex);
+            nextListComparisonAt = now + 60_000;
+        }
+    }
+
+    /**
+     * Compares the lists of a pubkey with the peers' and loads what they lack, as far as the
+     * pubkey's quota allows, for {@link #compareNextLoadedAccount}.
+     *
+     * <p>
+     * Only peers that report the checksums of their lists are compared with. A peer that does
+     * not, a version before issue #266, would be asked for its lists every time, with nothing
+     * to tell whether they differ. If no peer reports any, the comparison is not recorded, and
+     * the pubkey's turn comes again.
+     *
+     * @param s  the MongoDB client session
+     * @param ph the pubkey
+     */
+    static void compareListsWithPeers(ClientSession s, String ph) {
+        Map<String, Map<String, NanopubLoader.PeerList>> peerLists = new LinkedHashMap<>();
+        NanopubLoader.retrieveListsFromPeers(ph).forEach((peer, lists) -> {
+            Map<String, NanopubLoader.PeerList> withChecksum = new HashMap<>();
+            lists.forEach((typeHash, list) -> {
+                if (list.checksum() != null) {
+                    withChecksum.put(typeHash, list);
+                }
+            });
+            if (!withChecksum.isEmpty()) {
+                peerLists.put(peer, withChecksum);
+            }
+        });
+        if (peerLists.isEmpty()) {
+            logger.debug("Pubkey {}: no peer reports the checksums of its lists; nothing to compare with", ph);
+            return;
+        }
+        long before = AgentFilter.getPublishedCount(s, ph);
+        try {
+            for (String typeHash : getLoadTypeHashes(s, ph)) {
+                loadListFromPeers(s, ph, typeHash, peerLists, new AtomicLong());
+            }
+        } catch (RuntimeException ex) {
+            // Recorded all the same, so that one list that cannot be read does not keep the
+            // other accounts from their turn.
+            logger.warn("Pubkey {}: a list could not be read from the peers that differ: {}", ph, ex.getMessage());
+        }
+        long added = AgentFilter.getPublishedCount(s, ph) - before;
+        if (added > 0) {
+            logger.info("Pubkey {}: took {} nanopub(s) from the peers that its lists lacked", ph, added);
+        }
+        collection(LIST_COMPARISONS).replaceOne(s, new Document("_id", ph),
+                new Document("_id", ph).append("comparedAt", new Date()).append("added", added),
+                new ReplaceOptions().upsert(true));
     }
 
     /**
