@@ -300,6 +300,10 @@ The `CHECK_NEW` task invokes `RegistryPeerConnector.checkPeers()`, which iterate
    network held at some point, so it has nothing a live registry lacks (issue #268). The list fetches of `LOAD_CORE`
    and `LOAD_FULL` leave such peers out as well. A single nanopub may still be fetched from one by its id.
 3. If `setupId` changed since last check, delete stored peer state and treat as new.
+   A new peer is read from the start, which downloads every nanopub it holds. Under quota enforcement that brings
+   little that is taken, and what it does bring is on the peer's lists, which `LOAD_FULL` loads and compares with
+   (see below). There, a new peer is followed from its current counter on instead (issue #267), as long as full
+   loading and the comparisons of loaded accounts' lists are on.
 4. If `seqNum` is unchanged, skip (nothing new).
 5. **Incremental sync**: fetch recent nanopubs via `/nanopubs.jelly?afterSeqNum=X`. Nanopubs of uncovered types are filtered client-side, and under quota enforcement so are the ones a POST would not get in (see [Who may publish](#who-may-publish)).
 6. **Discover pubkeys**: fetch `/pubkeys.json` from the peer and create `encountered` intro lists for any unknown pubkeys, so they can be loaded later via `RUN_OPTIONAL_LOAD`.
