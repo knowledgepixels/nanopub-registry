@@ -310,8 +310,19 @@ which nanopubs are on the list, not on their order. Each list is then loaded, wi
 every peer whose checksum differs from that of this registry's list as it stands after the peers before (in random
 order). A peer with the same checksum, or without the list, is not asked; one that reports no checksum (a version
 before this was added) is. A peer whose list cannot be read to the end is passed over as long as the list of another
-peer is in; only if none is does the task fail, to be run again. Accounts that are loaded already are not reconciled
-again.
+peer is in; only if none is does the task fail, to be run again.
+
+**Comparing the lists of loaded accounts** (issue #271): a gap can still arise after an account is loaded. No peer may
+have answered while it was loaded, the list of a peer may have been passed over, or a peer may put a nanopub on its
+list that it had stored earlier, which its counter stream does not bring again. So whenever `LOAD_FULL` has no account
+to load, it sees whether a comparison is due: the loaded account whose lists were compared longest ago, or never, is
+compared with the peers in the same way, and what its lists lack is loaded, within its quota. Each account is compared
+once per `REGISTRY_LIST_COMPARISON_INTERVAL` seconds (default 86400, a day; 0 switches the comparisons off), and the
+accounts are spread evenly over that interval, which for 900 accounts and three peers is one account and three small
+requests about every 96 seconds. Only peers that report checksums are compared with: one that does not would be asked
+for its lists every time. The time of the last comparison is kept per pubkey in the `listComparisons` collection
+(`_id`: pubkey hash, `comparedAt`, `added`: how many nanopubs the comparison brought), apart from the accounts, which
+are rebuilt in every trust cycle. A comparison that fails is logged and does not fail the task.
 
 **Not yet implemented optimizations:**
 - Per-pubkey/type position tracking for incremental sync (currently downloads full lists)
@@ -437,6 +448,11 @@ Field type legend: primary# / unique* / combined-unique** / indexed^ (all with p
       stays `skipped` (issue #256).
     peerState:
       { id#:'https://example.com/peer/', setupId:1332309348, seqNum:42000, loadCounter:42000, lastChecked:1710672000000 }
+      ...
+    listComparisons:
+      { id#:a83, comparedAt:2026-12-05T08:00:00Z, added:0 }
+      (one document per pubkey: when the lists of a loaded account were last compared with the peers', and how many
+      nanopubs that brought)
       ...
     tasks:
       { notBefore^:1710672000000, action^:CHECK_NEW }
