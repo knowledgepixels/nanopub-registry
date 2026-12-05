@@ -656,6 +656,17 @@ class RegistryPeerConnectorTest {
         }
 
         @Test
+        void readOnlyPeerIsSkipped() throws IOException {
+            // It is ready, for clients to read from, but has nothing a live registry lacks
+            // (issue #268).
+            assertPeerSkipped(200,
+                    "Nanopub-Registry-Read-Only", "true",
+                    "Nanopub-Registry-Status", "ready",
+                    "Nanopub-Registry-Setup-Id", "42",
+                    "Nanopub-Registry-Load-Counter", "100");
+        }
+
+        @Test
         void peerStillLaunchingIsSkipped() throws IOException {
             assertPeerSkipped(200,
                     "Nanopub-Registry-Status", "launching",

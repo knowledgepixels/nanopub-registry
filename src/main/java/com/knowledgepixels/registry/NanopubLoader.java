@@ -335,9 +335,9 @@ public class NanopubLoader {
      * @param typeHash       The hash of the type of the list.
      * @param pubkeyHash     The hash of the pubkey of the list.
      * @param afterChecksums Comma-separated checksums for skip-ahead (geometric fallback), or null for full fetch.
-     * @return A stream of MaybeNanopub objects, or null if the peer did not answer with the list:
-     * an HTTP error, a missing registry status or one other than ready or updating, or a
-     * failed connection.
+     * @return A stream of MaybeNanopub objects, or null if the peer did not answer with the list
+     * or is not one to load from: an HTTP error, a missing registry status or one other than
+     * ready or updating, a registry that declares itself read-only, or a failed connection.
      */
     public static Stream<MaybeNanopub> retrieveNanopubsFromPeer(String peerUrl, String typeHash, String pubkeyHash, String afterChecksums) {
         String requestUrl = peerUrl + "list/" + pubkeyHash + "/" + typeHash + ".jelly";
@@ -360,6 +360,13 @@ public class NanopubLoader {
                 return null;
             } else if (!isUsableStatus(nrStatus.getValue())) {
                 logger.warn("Skipping peer {}: registry status is '{}' (expected 'ready' or 'updating')", peerUrl, nrStatus.getValue());
+                EntityUtils.consumeQuietly(resp.getEntity());
+                return null;
+            }
+            if (RegistryPeerConnector.isReadOnly(resp)) {
+                // Its lists hold what the network held when its file was built, and nothing
+                // since (issue #268).
+                logger.debug("Skipping peer {}: it is read-only", peerUrl);
                 EntityUtils.consumeQuietly(resp.getEntity());
                 return null;
             }
@@ -396,8 +403,9 @@ public class NanopubLoader {
     /**
      * The lists of a pubkey on each peer that answers, for comparing them with this registry's:
      * by peer URL in random order, and for each peer by type hash ("$" for the list of all
-     * nanopubs of the pubkey). Peers that are not reached, answer with an error, or report a
-     * registry status other than ready or updating are left out.
+     * nanopubs of the pubkey). Peers that are not reached, answer with an error, report a
+     * registry status other than ready or updating, or declare themselves read-only are left
+     * out.
      *
      * @param pubkeyHash the pubkey
      * @return the lists by peer, empty if no peer answered
@@ -411,8 +419,9 @@ public class NanopubLoader {
             try (CloseableHttpResponse resp = NanopubUtils.getHttpClient().execute(new HttpGet(requestUrl))) {
                 int httpStatus = resp.getStatusLine().getStatusCode();
                 Header nrStatus = resp.getFirstHeader("Nanopub-Registry-Status");
-                if (httpStatus < 200 || httpStatus >= 300 || nrStatus == null || !isUsableStatus(nrStatus.getValue())) {
-                    logger.debug("Peer {} answered {} with HTTP {} and registry status {}; leaving it out", peerUrl, requestUrl, httpStatus,
+                if (httpStatus < 200 || httpStatus >= 300 || nrStatus == null || !isUsableStatus(nrStatus.getValue())
+                        || RegistryPeerConnector.isReadOnly(resp)) {
+                    logger.debug("Peer {} answered {} with HTTP {} and registry status {}, or is read-only; leaving it out", peerUrl, requestUrl, httpStatus,
                             nrStatus == null ? null : nrStatus.getValue());
                     EntityUtils.consumeQuietly(resp.getEntity());
                     continue;
