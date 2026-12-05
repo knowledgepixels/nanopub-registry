@@ -420,21 +420,27 @@ that is behind delays nothing for good and removes nothing. What remains is traf
 of all its nanopubs, and list fetches. Issue #268 is about live registries leaving out peers that declare themselves
 read-only. Its lists report the checksum of their last entry in `/list/{pubkeyHash}.json`, as on any registry.
 
-### Measured on the full network (2026-11-03)
+### Measured on the full network (2026-12-05)
 
-All 102,500 nanopubs of registry.knowledgepixels.com, exported as one Jelly stream (252 MB) and built on a laptop:
+All 109,487 nanopubs of registry.knowledgepixels.com, exported as one Jelly stream (270 MB) and built on a laptop:
 
 | | |
 |---|---|
-| Build (verification + N-Quads), one thread | 5m48s |
-| `rete build` (6.5 M quads, 410k named graphs) | 1m42s |
-| `registry.nq.gz` / `registry.rete` | 377 MB / 394 MB |
-| Resident memory, registry container / rete sidecar | 1.2 GB / 1.0 GB |
-| `/np/<ac>.trig`, `/list/<pk>/<type>.json`, `/.json` | 10 to 50 ms |
-| `/nanopubs.json` (all 102,500 ids) | 2.7 s |
-| Largest list (30,738 entries): `.json` / `.jelly` | 1.8 s / 5.8 s (36 MB) |
-| `/nanopubs.jelly`, all nanopubs | 26 s (252 MB; byte-identical to the source registry's stream) |
-| `Validate --sample 50` (all 245,307 list entries, 2,050 nanopubs' content) | 26 min, no problems |
+| Build (verification + N-Quads), one thread | 6m04s |
+| `rete build` (7.0 M quads, 438k named graphs) | 1m50s |
+| `registry.nq.gz` / `registry.rete` | 403 MB / 421 MB |
+| Resident memory of the rete sidecar | 1.1 GB |
+| `/np/<ac>.trig`, `/.json` | 12 to 14 ms |
+| `/list/<pk>.json` with the lists' checksums: 9 lists / 329 lists | 60 ms / 300 ms |
+| `/list/<pk>/<type>.json` (1,123 entries) | 130 ms |
+| `/nanopubs.json` (all 109,487 ids) | 3.1 s |
+| Largest list (31,319 entries): `.json` / `.jelly` | 1.9 s / 6.0 s (37 MB) |
+| `/nanopubs.jelly`, all nanopubs | 29 s (270 MB; byte-identical to the source registry's stream) |
+| `Validate --sample 50` (all 258,235 list entries, 2,190 nanopubs' content) | 27 min, no problems |
+
+The checksum of each of its 10,629 lists equals that of the same list on the source registry, so a live registry
+comparing lists with it finds nothing to fetch. The registry itself was run from the jar without a heap limit for these
+measurements; in a container it took 1.2 GB when measured on 2026-11-03, with 102,500 nanopubs.
 
 ### Validation
 
