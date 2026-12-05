@@ -62,6 +62,14 @@ public class RegistryPeerConnector {
             return;
         }
 
+        if (isReadOnly(resp)) {
+            // A read-only registry serves a fixed set of nanopubs built from what the network
+            // held at some point, and follows nobody: it has nothing a live registry lacks, and
+            // syncing with it only costs the download of all it has (issue #268).
+            logger.info("Skipping peer {} because it is read-only", peerUrl);
+            return;
+        }
+
         String status = getHeader(resp, "Nanopub-Registry-Status");
         if (!"ready".equals(status) && !"updating".equals(status)) {
             logger.warn("Skipping peer {}: registry status is '{}' (expected 'ready' or 'updating')", peerUrl, status);
@@ -219,6 +227,15 @@ public class RegistryPeerConnector {
 
     static boolean isTestInstance(HttpResponse resp) {
         return "true".equals(getHeader(resp, "Nanopub-Registry-Test-Instance"));
+    }
+
+    /**
+     * Whether a registry declares itself read-only: one that serves a fixed set of nanopubs,
+     * accepts none and follows no peer. Its status is "ready" all the same, so that clients read
+     * from it.
+     */
+    static boolean isReadOnly(HttpResponse resp) {
+        return "true".equals(getHeader(resp, "Nanopub-Registry-Read-Only"));
     }
 
     static String getHeader(HttpResponse resp, String name) {
