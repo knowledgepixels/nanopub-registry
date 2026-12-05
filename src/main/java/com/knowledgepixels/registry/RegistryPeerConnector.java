@@ -107,12 +107,42 @@ public class RegistryPeerConnector {
             }
             // Only discover new pubkeys when the peer has new data
             discoverPubkeys(s, peerUrl);
+        } else if (startsNewPeersAtTheirCurrentCounter()) {
+            // What the peer holds already is not downloaded: see startsNewPeersAtTheirCurrentCounter.
+            logger.info("Peer {} is new to this registry; starting pubkey discovery, and following it from its load counter {} on", peerUrl, peerLoadCounter);
+            discoverPubkeys(s, peerUrl);
+            effectiveCounter = peerLoadCounter;
         } else {
             logger.info("Peer {} is new to this registry; starting pubkey discovery and initial sync", peerUrl);
             discoverPubkeys(s, peerUrl);
         }
         updatePeerState(s, peerUrl, peerSetupId, effectiveCounter);
         logger.debug("Peer {} state updated: setupId={}, loadCounter={}", peerUrl, peerSetupId, effectiveCounter);
+    }
+
+    /**
+     * Whether a peer that is new to this registry, or has a new setupId, is followed from its
+     * current load counter on, instead of from 0, which downloads every nanopub it holds
+     * (issue #267).
+     *
+     * <p>
+     * Under quota enforcement that download brings little. What the registry holds already is
+     * skipped, and of the rest only the nanopubs of approved accounts within their quotas are
+     * taken, and recent ones of other pubkeys. The first are on the peer's lists, which
+     * {@link Task#LOAD_FULL} loads from every peer for an account it loads, and compares with
+     * every peer's from time to time for the accounts that are loaded
+     * ({@link Task#compareNextLoadedAccount}, issue #271). So the download is left out when both
+     * are on. Recent nanopubs of pubkeys that are not approved are then not taken from what a
+     * new peer holds already; they get onto the lists the same way once their pubkey is approved.
+     *
+     * <p>
+     * Without enforcement the stream is how a registry gets the nanopubs of pubkeys it has not
+     * approved, so it is read from the start.
+     */
+    static boolean startsNewPeersAtTheirCurrentCounter() {
+        return AgentFilter.isQuotaEnforced()
+                && !"false".equals(Utils.getEnv("REGISTRY_PERFORM_FULL_LOAD", null))
+                && Task.listComparisonIntervalMs() > 0;
     }
 
     /**
