@@ -352,6 +352,102 @@ REGISTRY_COVERAGE_TYPES=http://example.org/TypeA http://example.org/TypeB
 When unset, all types are covered (default, no behavioral change).
 
 
+## Read-only Mode
+
+With `REGISTRY_READ_ONLY_SPARQL_URL` set (e.g. `http://rete:7878/sparql`), the registry serves its read API from a
+static *registry file* through that SPARQL 1.1 endpoint instead of MongoDB (`ReadOnlyMode`, `SparqlRegistryStore`).
+MongoDB is not initialized, no task runs, `POST /` answers `405` and `/debug/*` answers `404`. Every page reads through
+the `RegistryReader` interface (`store/`), which has a MongoDB and a SPARQL implementation. The coverage it reports
+(`coverageTypes`, `coverageAgents`, in `/.json` and the headers) is the one the file was built with, not the process
+configuration, and it lists no quota authorities.
+
+### The registry file
+
+The file is built by `readonly.Build` from nanopub files and holds three kinds of graphs, in the `npa:` namespace
+(`http://purl.org/nanopub/admin/`, also used by Nanopub Query):
+
+- `npa:graph/registry` — all meta triples: nanopub records, lists, entries, batches, pubkeys, hashes, the one (empty)
+  trust state snapshot, `npa:serverInfo`, `npa:setting` and the `npa:registry` root (counts, batch size).
+- `npa:graph/blobs` — per nanopub, the TriG as the registry serves it (`npa:trig`) and the Jelly bytes
+  (`npa:jelly`, base64), so that serving content needs no re-serialization. Kept apart so a text index can skip it.
+- the nanopubs' own four graphs, verbatim (unless built with `--no-content-quads`), which is what makes the file a
+  SPARQL-queryable dataset in its own right.
+
+Node IRIs encode the keys, so every read is a constant-subject lookup:
+
+    npa:np/<artifactCode>                       npa:nanopub, npa:artifactCode, npa:counter, npa:pubkey, npa:invalidated
+    npa:pubkey/<pubkeyHash>                     npa:pubkey, npa:hasList, npa:hasAccount
+    npa:list/<pubkeyHash>/<typeHash>            npa:pubkey, npa:type, npa:maxPosition, npa:status, npa:batchCount
+    npa:entry/<pubkeyHash>/<typeHash>/<pos>     npa:list, npa:position, npa:np, npa:npId, npa:checksum
+    npa:trustState/<hash>, npa:hash/<sha256>
+
+The three range reads of the API — nanopubs after a counter (`/nanopubs.jelly?afterCounter=`), list entries after a
+position (`/list/.../$.jelly?afterChecksums=`) and the id listings — are served from fixed-size **batch nodes** instead
+of range filters: `npa:batch/counter/<k>` holds the records with counters `k*B+1 .. (k+1)*B`,
+`npa:batch/list/<pk>/<type>/<k>` the entries with positions `k*B .. k*B+B-1`, `npa:batch/id/<k>` the k-th block of
+artifact codes in ascending order; each carries `npa:index`, `npa:first`/`npa:last` (or `npa:firstId`/`npa:lastId`),
+`npa:member` links and `npa:next`. `B` (`npa:batchSize`, default 1000) is read from the root. The store computes the
+start batch from the cursor, fetches one batch at a time and sorts it in memory, so no query ever filters or orders
+the whole set.
+
+The builder places nanopubs on lists as `RegistryDB.loadNanopubOrReject` does: on the pubkey's `$` list and on one list
+per covered type, with the XOR checksum chain (`NanopubUtils.updateXorChecksum`) and counters in input order. An
+invalidating nanopub (retraction, new version) joins every list the invalidated nanopub is on, whichever of the two
+arrives first, and so do the nanopubs invalidating it in turn, down a chain of versions; the invalidated nanopub is
+flagged. Invalidations across pubkeys are ignored, as in MongoDB. `StoreParityTest` checks this against MongoDB, also
+for a chain of versions arriving newest first.
+
+### Trust state
+
+A read-only registry runs no trust computation, and so publishes none: `/list`, `/agents` and `/agent` are empty, the
+counts are 0, and there is one trust state snapshot with no accounts and no edges. Its hash is taken over that content
+by `RegistryDB.calculateTrustStateHash`, as on any registry, and there is no trust network hash, as there are no trust
+paths. The snapshot exists so that a
+consumer following the `Nanopub-Registry-Trust-State-Hash` header finds what it points at. Publishing synthetic
+accounts instead would be wrong: Nanopub Query materializes every account of a snapshot as an account state with its
+status, and a `loaded` status means an approved agent, which an archive of nanopubs has no business asserting. The
+pubkeys (`/pubkeys`) and their lists are served as usual, since they describe the content, not trust. Consumers can
+tell a read-only registry by the `Nanopub-Registry-Read-Only: true` header and `isReadOnly` in `/.json`.
+
+### As a peer of live registries
+
+A read-only registry keeps the status `ready`: clients treat any other status as "not ready" and would not read from
+it, which is what it is for. That it accepts nothing and follows nobody is said by the header and the field above, not
+by the status. It never contacts a peer itself. To a live registry that lists it as a peer, it is a peer that is
+behind: it lacks everything published after its file was built. Live registries cope with such a peer (issues #265 and
+#266): they count endorsements from their own lists, and load each list from every peer whose copy differs, so a peer
+that is behind delays nothing for good and removes nothing. What remains is traffic that brings nothing: one download
+of all its nanopubs, and list fetches. Issue #268 is about live registries leaving out peers that declare themselves
+read-only. Its lists report the checksum of their last entry in `/list/{pubkeyHash}.json`, as on any registry.
+
+### Measured on the full network (2026-12-05)
+
+All 109,487 nanopubs of registry.knowledgepixels.com, exported as one Jelly stream (270 MB) and built on a laptop:
+
+| | |
+|---|---|
+| Build (verification + N-Quads), one thread | 6m04s |
+| `rete build` (7.0 M quads, 438k named graphs) | 1m50s |
+| `registry.nq.gz` / `registry.rete` | 403 MB / 421 MB |
+| Resident memory of the rete sidecar | 1.1 GB |
+| `/np/<ac>.trig`, `/.json` | 12 to 14 ms |
+| `/list/<pk>.json` with the lists' checksums: 9 lists / 329 lists | 60 ms / 300 ms |
+| `/list/<pk>/<type>.json` (1,123 entries) | 130 ms |
+| `/nanopubs.json` (all 109,487 ids) | 3.1 s |
+| Largest list (31,319 entries): `.json` / `.jelly` | 1.9 s / 6.0 s (37 MB) |
+| `/nanopubs.jelly`, all nanopubs | 29 s (270 MB; byte-identical to the source registry's stream) |
+| `Validate --sample 50` (all 258,235 list entries, 2,190 nanopubs' content) | 27 min, no problems |
+
+The checksum of each of its 10,629 lists equals that of the same list on the source registry, so a live registry
+comparing lists with it finds nothing to fetch. The registry itself was run from the jar without a heap limit for these
+measurements; in a container it took 1.2 GB when measured on 2026-11-03, with 102,500 nanopubs.
+
+### Validation
+
+`readonly.Validate --sparql URL` checks a served file: every nanopub's TriG re-parses, verifies (artifact code,
+signature, pubkey hash) and agrees with its Jelly and content graphs; the counter and id chains are complete; every list
+is a contiguous chain of positions with a correct checksum chain and checksum lookups; the trust state is the empty one.
+
 ## Data Structure
 
 Field type legend: primary# / unique* / combined-unique** / indexed^ (all with prefix lookup)
