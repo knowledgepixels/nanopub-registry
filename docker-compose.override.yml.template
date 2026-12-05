@@ -68,6 +68,8 @@ services:
 #                                         # a cycle fetches every account's lists from the peers, so this bounds that load
 #     - REGISTRY_UPDATE_TRIGGER_JITTER=30  # Seconds of random delay on a triggered recalculation, so that registries seeing
 #                                          # the same publication do not all recompute at once
+#     - REGISTRY_LIST_COMPARISON_INTERVAL=86400  # Seconds between two comparisons of a loaded account's lists with the
+#                                                # peers', to take what they lack; the accounts are spread over it. 0: off
 #     - REGISTRY_TEST_INSTANCE=true  # Set as test instance; only has an effect on DB initialization
 #     - REGISTRY_LOCAL_INSTANCE=true  # Local/private instance: accept nanopubs of type npx:ProtectedNanopub
 #                                     # (public instances reject them; do NOT enable on a public instance)
