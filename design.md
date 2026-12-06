@@ -423,9 +423,11 @@ it, which is what it is for. That it accepts nothing and follows nobody is said 
 by the status. It never contacts a peer itself. To a live registry that lists it as a peer, it is a peer that is
 behind: it lacks everything published after its file was built. Live registries cope with such a peer (issues #265 and
 #266): they count endorsements from their own lists, and load each list from every peer whose copy differs, so a peer
-that is behind delays nothing for good and removes nothing. What remains is traffic that brings nothing: one download
-of all its nanopubs, and list fetches. Issue #268 is about live registries leaving out peers that declare themselves
-read-only. Its lists report the checksum of their last entry in `/list/{pubkeyHash}.json`, as on any registry.
+that is behind delays nothing for good and removes nothing. What would remain is traffic that brings nothing while its
+file is current: one download of all its nanopubs, and list fetches. Live registries therefore leave out peers that
+declare themselves read-only (issue #268, see "Per-peer sync steps"): they follow no stream of such a peer and fetch no
+lists from it, and only ask it for a single nanopub by its id. Its lists report the checksum of their last entry in
+`/list/{pubkeyHash}.json`, as on any registry.
 
 ### Measured on the full network (2026-12-05)
 
