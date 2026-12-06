@@ -40,6 +40,13 @@ public final class StoreIndex {
     }
 
     /**
+     * Forgets the index of a store that is not served any more, or whose file changed.
+     */
+    static void forget(String storeName) {
+        indexes.remove(storeName);
+    }
+
+    /**
      * Whether the index of a store is built.
      */
     static boolean isBuilt(String storeName) {

@@ -396,6 +396,18 @@ side by side. Each file is a *store*, and the instance a *directory* of them (`R
 Each store needs a SPARQL endpoint of its own, as `rete serve` serves one file. The directory shares the registry
 process, its port and its listing.
 
+**Stores from a folder** (`StoreFolder`): with `REGISTRY_READ_ONLY_STORE_DIR` set, every `<name>.rete` in that folder
+is a store, and the directory runs the endpoints itself. Every `REGISTRY_READ_ONLY_STORE_SCAN_INTERVAL` seconds
+(default 30) it looks at the folder. For a new file it starts `rete serve <file> --bind 127.0.0.1:<free port>` as a
+child process, waits until it answers, lists the store and builds its index. For a file that is gone it unlists the
+store, then stops the process. A file with another size or modification time than when it was started is treated as
+gone and new, and so is one whose process has died. A file that cannot be served is tried again by the next scan. A
+file has to be complete when it appears under its name, so it is put in place by renaming. The stores of
+`REGISTRY_READ_ONLY_STORES` are served alongside and win over a file of the same name. The binary is `rete` from the
+path, or the one `REGISTRY_RETE_BINARY` names; the standard image does not carry it, `readonly.Dockerfile` adds it.
+For the 8 MB file of 2,000 nanopubs such a process idles at 11 MiB, against 1.1 GB for the full network (421 MB), so
+memory follows the data, not the number of files. What grows with the number of files is the number of processes.
+
 ### The registry file
 
 The file is built by `readonly.Build` from nanopub files and holds three kinds of graphs, in the `npa:` namespace
