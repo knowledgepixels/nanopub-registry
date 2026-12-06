@@ -2354,7 +2354,7 @@ public enum Task implements Serializable {
         }
         try {
             long interval = listComparisonIntervalMs();
-            if (interval <= 0 || Utils.getPeerUrls().isEmpty()) {
+            if (interval <= 0 || RegistryPeerConnector.livePeerUrls().isEmpty()) {
                 nextListComparisonAt = now + 60_000;
                 return;
             }
