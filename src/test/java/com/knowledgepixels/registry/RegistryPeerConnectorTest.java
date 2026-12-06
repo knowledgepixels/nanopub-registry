@@ -29,6 +29,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 import static org.mockito.ArgumentMatchers.any;
@@ -232,6 +234,63 @@ class RegistryPeerConnectorTest {
             assertEquals(123L, state.getLong("setupId"));
             // No nanopubs were actually received, so loadCounter reflects that
             assertEquals(0L, state.getLong("loadCounter"));
+        }
+
+        /**
+         * Under quota enforcement, a peer that is new to this registry is followed from its
+         * current load counter on: what it holds already is on its lists, which are loaded and
+         * compared with (issue #267). Downloading all of it would bring little that is taken.
+         */
+        @Test
+        void syncWithPeer_followsANewPeerFromItsCurrentCounterUnderEnforcement() {
+            TestUtils.clearStaticFields(AgentFilter.class, java.util.Map.of("enforceQuota", true));
+            try {
+                syncWithPeer(session, "https://peer.example.com/", 123L, 42000L);
+            } finally {
+                TestUtils.clearStaticFields(AgentFilter.class, java.util.Map.of("enforceQuota", false));
+            }
+
+            Document state = getPeerState(session, "https://peer.example.com/");
+            assertEquals(123L, state.getLong("setupId"));
+            assertEquals(42000L, state.getLong("loadCounter"));
+        }
+
+        /**
+         * The same for a peer that was set up anew: its counter starts over, and so does this
+         * registry's position, at where the peer is now.
+         */
+        @Test
+        void syncWithPeer_followsAPeerWithANewSetupIdFromItsCurrentCounterUnderEnforcement() {
+            updatePeerState(session, "https://peer.example.com/", 100L, 500L);
+
+            TestUtils.clearStaticFields(AgentFilter.class, java.util.Map.of("enforceQuota", true));
+            try {
+                syncWithPeer(session, "https://peer.example.com/", 200L, 600L);
+            } finally {
+                TestUtils.clearStaticFields(AgentFilter.class, java.util.Map.of("enforceQuota", false));
+            }
+
+            Document state = getPeerState(session, "https://peer.example.com/");
+            assertEquals(200L, state.getLong("setupId"));
+            assertEquals(600L, state.getLong("loadCounter"));
+        }
+
+        /**
+         * With the comparisons of loaded accounts' lists switched off, or without full loading,
+         * nothing would bring what a new peer holds already, so it is downloaded as before.
+         */
+        @ParameterizedTest
+        @ValueSource(strings = {"REGISTRY_LIST_COMPARISON_INTERVAL=0", "REGISTRY_PERFORM_FULL_LOAD=false"})
+        void syncWithPeer_readsANewPeerFromTheStartWhenItsListsAreNotComparedWith(String setting) {
+            fakeEnv.addVariable(setting.split("=")[0], setting.split("=")[1]).build();
+            TestUtils.clearStaticFields(AgentFilter.class, java.util.Map.of("enforceQuota", true));
+            try {
+                syncWithPeer(session, "https://peer.example.com/", 123L, 42000L);
+            } finally {
+                TestUtils.clearStaticFields(AgentFilter.class, java.util.Map.of("enforceQuota", false));
+            }
+
+            assertEquals(0L, getPeerState(session, "https://peer.example.com/").getLong("loadCounter"));
         }
 
         /**
@@ -650,6 +709,17 @@ class RegistryPeerConnectorTest {
             // Syncing from a test instance would pollute a production registry.
             assertPeerSkipped(200,
                     "Nanopub-Registry-Test-Instance", "true",
+                    "Nanopub-Registry-Status", "ready",
+                    "Nanopub-Registry-Setup-Id", "42",
+                    "Nanopub-Registry-Load-Counter", "100");
+        }
+
+        @Test
+        void readOnlyPeerIsSkipped() throws IOException {
+            // It is ready, for clients to read from, but has nothing a live registry lacks
+            // (issue #268).
+            assertPeerSkipped(200,
+                    "Nanopub-Registry-Read-Only", "true",
                     "Nanopub-Registry-Status", "ready",
                     "Nanopub-Registry-Setup-Id", "42",
                     "Nanopub-Registry-Load-Counter", "100");

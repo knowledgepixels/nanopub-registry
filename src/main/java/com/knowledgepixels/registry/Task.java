@@ -377,7 +377,20 @@ public enum Task implements Serializable {
                     break;
                 }
 
-                IntroNanopub agentIntro = getAgentIntro(s, d.getString("endorsedNanopub"));
+                IntroNanopub agentIntro;
+                try {
+                    agentIntro = getAgentIntro(s, d.getString("endorsedNanopub"));
+                } catch (NanopubLoader.NanopubNotFoundException ex) {
+                    // An endorsement of a nanopub that was never published, or has not arrived
+                    // anywhere yet. Passed over for this cycle, like one of a nanopub that is
+                    // no introduction; the next cycle stages the endorsements again. Failing
+                    // here would have the task run again right away and fail the same way, with
+                    // every other task waiting behind it.
+                    logger.warn("Discarding endorsement {}: referenced nanopub {} is neither held here nor on a peer",
+                            d.get("_id"), d.getString("endorsedNanopub"));
+                    set(s, "endorsements_loading", d.append("status", discarded.getValue()));
+                    continue;
+                }
                 if (agentIntro != null) {
                     String agentId = agentIntro.getUser().stringValue();
                     // foaf:name + dct:created of the intro nanopub. Same name applies to every
@@ -2150,7 +2163,9 @@ public enum Task implements Serializable {
     }
 
     private static IntroNanopub getAgentIntro(ClientSession mongoSession, String nanopubId) {
-        IntroNanopub agentIntro = new IntroNanopub(NanopubLoader.retrieveNanopub(mongoSession, nanopubId));
+        // Asked for once: an introduction that no peer has yet is passed over for this cycle,
+        // and the next cycle asks again.
+        IntroNanopub agentIntro = new IntroNanopub(NanopubLoader.retrieveNanopubOnce(mongoSession, nanopubId));
         if (agentIntro.getUser() == null) {
             logger.debug("Nanopub {} is not a valid agent intro (no declared user); discarding", nanopubId);
             return null;

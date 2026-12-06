@@ -787,6 +787,77 @@ class TaskTest {
         assertTrue(all("accounts_loading").isEmpty());
     }
 
+    /**
+     * An endorsement can name a nanopub that neither this registry nor any peer holds: one that
+     * was never published, or not yet. Such an endorsement is passed over for this cycle, and
+     * the ones after it are still resolved. If the task failed instead, it would be run again
+     * right away and fail the same way, and the trust calculation would never finish.
+     */
+    @Test
+    void loadDeclarationsDiscardsAnEndorsementOfANanopubNobodyServes() throws Exception {
+        prepareLoadingCollections();
+        String missingAc = "RA" + "x".repeat(43);
+        seedIntroEndorsement(missingAc, SETTING_ID);
+        seedTestSuiteNanopub(INTRO_AC);
+        seedIntroEndorsement(INTRO_AC, SETTING_ID);
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            loader.when(() -> NanopubLoader.retrieveNanopubOnce(any(), Mockito.eq(missingAc)))
+                    .thenThrow(new NanopubLoader.NanopubNotFoundException("Could not load nanopub: " + missingAc));
+
+            Task.runTask(Task.LOAD_DECLARATIONS, Task.LOAD_DECLARATIONS.asDocument().append("depth", 1));
+        }
+
+        assertEquals(EntryStatus.discarded.getValue(),
+                one("endorsements_loading", new Document("endorsedNanopub", missingAc)).getString("status"));
+        assertEquals(EntryStatus.retrieved.getValue(),
+                one("endorsements_loading", new Document("endorsedNanopub", INTRO_AC)).getString("status"),
+                "the endorsement after it is resolved all the same");
+        assertNotNull(queuedTask(Task.EXPAND_TRUST_PATHS), "and the cycle moves on");
+    }
+
+    /**
+     * The trusty URI an endorsement names need not be that of a nanopub: a file's, say. No peer
+     * is asked for it over and over, and the endorsement is passed over like any other that
+     * cannot be resolved.
+     */
+    @Test
+    void loadDeclarationsDiscardsAnEndorsementOfSomethingThatIsNoNanopub() throws Exception {
+        prepareLoadingCollections();
+        String fileAc = "FA" + "x".repeat(43);
+        seedIntroEndorsement(fileAc, SETTING_ID);
+
+        long start = System.currentTimeMillis();
+        Task.runTask(Task.LOAD_DECLARATIONS, Task.LOAD_DECLARATIONS.asDocument().append("depth", 1));
+
+        assertEquals(EntryStatus.discarded.getValue(),
+                one("endorsements_loading", new Document("endorsedNanopub", fileAc)).getString("status"));
+        assertTrue(System.currentTimeMillis() - start < 900, "without the retries meant for a nanopub that is on its way");
+        assertNotNull(queuedTask(Task.EXPAND_TRUST_PATHS));
+    }
+
+    /**
+     * A failing database is not a missing nanopub: the task fails, to be run again, and no
+     * endorsement is discarded on the strength of it.
+     */
+    @Test
+    void loadDeclarationsFailsWhenTheStoreCannotBeRead() throws Exception {
+        prepareLoadingCollections();
+        seedTestSuiteNanopub(INTRO_AC);
+        seedIntroEndorsement(INTRO_AC, SETTING_ID);
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            loader.when(() -> NanopubLoader.retrieveNanopubOnce(any(), Mockito.eq(INTRO_AC)))
+                    .thenThrow(new com.mongodb.MongoException("connection lost"));
+
+            assertThrows(com.mongodb.MongoException.class,
+                    () -> Task.runTask(Task.LOAD_DECLARATIONS, Task.LOAD_DECLARATIONS.asDocument().append("depth", 1)));
+        }
+
+        assertEquals(EntryStatus.toRetrieve.getValue(),
+                one("endorsements_loading", new Document("endorsedNanopub", INTRO_AC)).getString("status"));
+    }
+
     @Test
     void loadDeclarationsWithNothingToRetrieveMovesOnToExpansion() throws Exception {
         prepareLoadingCollections();
