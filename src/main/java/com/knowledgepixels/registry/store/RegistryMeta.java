@@ -65,6 +65,8 @@ public final class RegistryMeta {
     public static final IRI VALUE = iri("value");
     public static final IRI NANOPUB_COUNT = iri("nanopubCount");
     public static final IRI LOAD_COUNTER = iri("loadCounter");
+    public static final IRI PUBKEY_COUNT = iri("pubkeyCount");
+    public static final IRI STORE_CHECKSUM = iri("storeChecksum");
     public static final IRI ACCOUNT_COUNT = iri("accountCount");
     public static final IRI AGENT_COUNT = iri("agentCount");
     public static final IRI BATCH_SIZE = iri("batchSize");

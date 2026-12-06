@@ -114,6 +114,7 @@ public class RegistryModelWriter {
     private final Map<Integer, List<Integer>> invalidatorsByNp = new HashMap<>();
 
     private long counter = 0;
+    private String storeChecksum = NanopubUtils.INIT_CHECKSUM;
     private int rejected = 0;
     private int duplicates = 0;
     private String settingAc;
@@ -155,6 +156,16 @@ public class RegistryModelWriter {
 
     public int getPubkeyCount() {
         return pubkeys.size();
+    }
+
+    /**
+     * The checksum over all nanopubs stored so far: their artifact codes XORed, as for the
+     * checksum of a list. It depends on the set of nanopubs only, not on their order or on
+     * anything else of the build, so two files that hold the same nanopubs announce the same
+     * checksum.
+     */
+    public String getStoreChecksum() {
+        return storeChecksum;
     }
 
     public int getListCount() {
@@ -201,6 +212,7 @@ public class RegistryModelWriter {
         records.add(rec);
         indexByAc.put(ac, rec.idx);
         counter++;
+        storeChecksum = NanopubUtils.updateXorChecksum(np.getUri(), storeChecksum);
 
         // the record and its blobs
         IRI npNode = npNode(ac);
@@ -377,6 +389,8 @@ public class RegistryModelWriter {
 
         emit(REGISTRY, NANOPUB_COUNT, vf.createLiteral(counter), GRAPH_REGISTRY);
         emit(REGISTRY, LOAD_COUNTER, vf.createLiteral(counter), GRAPH_REGISTRY);
+        emit(REGISTRY, PUBKEY_COUNT, vf.createLiteral((long) pubkeys.size()), GRAPH_REGISTRY);
+        emit(REGISTRY, STORE_CHECKSUM, vf.createLiteral(storeChecksum), GRAPH_REGISTRY);
         emit(REGISTRY, ACCOUNT_COUNT, vf.createLiteral(0), GRAPH_REGISTRY);
         emit(REGISTRY, AGENT_COUNT, vf.createLiteral(0), GRAPH_REGISTRY);
         emit(REGISTRY, BATCH_SIZE, vf.createLiteral(b), GRAPH_REGISTRY);

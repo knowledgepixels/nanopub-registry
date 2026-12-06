@@ -39,6 +39,7 @@ public class RegistryInfo implements Serializable {
     private Boolean optionalLoadEnabled;
     private Boolean trustCalculationEnabled;
     private Boolean isReadOnly;
+    private String storeChecksum;
 
     private static final Gson gson = new Gson();
 
@@ -107,6 +108,8 @@ public class RegistryInfo implements Serializable {
         ri.isLocalInstance = Utils.isLocalInstance();
         ri.optionalLoadEnabled = !"false".equals(Utils.getEnv("REGISTRY_ENABLE_OPTIONAL_LOAD", null));
         ri.isReadOnly = ReadOnlyMode.isEnabled();
+        // Left out of the JSON where there is none (a live registry).
+        ri.storeChecksum = reader.storeChecksum();
 
         logger.info("RegistryInfo snapshot ready: version={}, status={}, setupId={}, isTestInstance={}, isLocalInstance={}, optionalLoadEnabled={}, trustCalculationEnabled={}", ri.registryVersion, ri.status, ri.setupId, ri.isTestInstance, ri.isLocalInstance, ri.optionalLoadEnabled, ri.trustCalculationEnabled);
 

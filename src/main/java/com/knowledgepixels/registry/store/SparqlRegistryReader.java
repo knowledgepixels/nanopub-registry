@@ -120,6 +120,17 @@ public class SparqlRegistryReader implements RegistryReader {
         return longProp(registry(), "nanopubCount");
     }
 
+    @Override
+    public String storeChecksum() {
+        Object v = registry().get("storeChecksum");
+        return v == null ? null : v.toString();
+    }
+
+    @Override
+    public Long pubkeyCount() {
+        return registry().get("pubkeyCount") == null ? null : longProp(registry(), "pubkeyCount");
+    }
+
     private long counterBatchCount() {
         long n = longProp(registry(), "loadCounter");
         return n == 0 ? 0 : (n - 1) / batchSize() + 1;

@@ -38,6 +38,44 @@ class ValidateTest {
         }
     }
 
+    /**
+     * The same model with one property of the registry root replaced, or left out if the
+     * value is null.
+     */
+    private static Model withRootProperty(Model m, org.eclipse.rdf4j.model.IRI property, String value) {
+        Model changed = new LinkedHashModel();
+        for (Statement st : m) {
+            if (RegistryMeta.REGISTRY.equals(st.getSubject()) && property.equals(st.getPredicate())) {
+                if (value != null) {
+                    changed.add(st.getSubject(), property, SimpleValueFactory.getInstance().createLiteral(value), st.getContext());
+                }
+            } else {
+                changed.add(st);
+            }
+        }
+        return changed;
+    }
+
+    @Test
+    void wrongStoreChecksumIsReported() throws Exception {
+        Model m = withRootProperty(model(), RegistryMeta.STORE_CHECKSUM, org.nanopub.NanopubUtils.INIT_CHECKSUM);
+        try (SparqlRegistryStore store = new SparqlRegistryStore(repository(m), 0)) {
+            ValidationReport report = Validate.run(store, 1);
+            assertFalse(report.ok());
+            assertTrue(report.failures().stream().anyMatch(f -> f.startsWith("store checksum")), report.toString());
+        }
+    }
+
+    @Test
+    void fileWithoutStoreChecksumIsReported() throws Exception {
+        Model m = withRootProperty(model(), RegistryMeta.STORE_CHECKSUM, null);
+        try (SparqlRegistryStore store = new SparqlRegistryStore(repository(m), 0)) {
+            ValidationReport report = Validate.run(store, 1);
+            assertFalse(report.ok());
+            assertTrue(report.failures().stream().anyMatch(f -> f.contains("announces no store checksum")), report.toString());
+        }
+    }
+
     @Test
     void tamperedChecksumAndBlobAreReported() throws Exception {
         Nanopub intro = intro(KEY1, ALICE, "Alice", new Date());

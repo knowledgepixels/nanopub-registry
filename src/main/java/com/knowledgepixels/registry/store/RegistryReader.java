@@ -65,6 +65,19 @@ public interface RegistryReader extends AutoCloseable {
     long nanopubCount();
 
     /**
+     * The checksum a store announces over all nanopubs it holds: their artifact codes XORed,
+     * as for the checksum of a list. Only a store that cannot change has one, a registry file;
+     * null otherwise, and for a file built before the checksum was written.
+     */
+    String storeChecksum();
+
+    /**
+     * The number of pubkeys with nanopubs, where it is kept; null where it would have to be
+     * counted.
+     */
+    Long pubkeyCount();
+
+    /**
      * All artifact codes, latest first.
      */
     CloseableIterator<String> nanopubIdsByCounterDesc();

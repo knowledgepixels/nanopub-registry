@@ -68,6 +68,13 @@ class ReadOnlyPagesTest {
         verify(ctx.response).putHeader("Nanopub-Registry-Load-Counter", "3");
         verify(ctx.response).putHeader("Nanopub-Registry-Nanopub-Count", "3");
         verify(ctx.response).putHeader("Nanopub-Registry-Setup-Id", "4242");
+        String checksum;
+        try (var reader = store.reader()) {
+            checksum = reader.storeChecksum();
+        }
+        assertNotNull(checksum);
+        assertEquals(checksum, info.get("storeChecksum"));
+        verify(ctx.response).putHeader("Nanopub-Registry-Store-Checksum", checksum);
     }
 
     @Test

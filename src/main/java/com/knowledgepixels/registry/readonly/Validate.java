@@ -210,8 +210,13 @@ public class Validate {
     }
 
     private static void checkLists(RegistryReader r, ValidationReport report) {
+        // Every nanopub is on the $ list of its pubkey and on no other $ list, so the entries
+        // of all $ lists together are the nanopubs of the store, each once.
+        String storeChecksum = NanopubUtils.INIT_CHECKSUM;
+        long pubkeyCount = 0;
         for (String pk : r.pubkeys()) {
             report.count("pubkeys");
+            pubkeyCount++;
             List<Document> lists = r.listsForPubkey(pk);
             if (lists.stream().noneMatch(l -> RegistryMeta.ALL_TYPES.equals(l.getString("type")))) {
                 report.fail("pubkey " + pk + " has no $ list");
@@ -241,6 +246,9 @@ public class Validate {
                         if (!checksum.equals(e.getString("checksum"))) {
                             report.fail("list " + pk + "/" + type + " position " + pos + ": checksum chain broken");
                         }
+                        if (RegistryMeta.ALL_TYPES.equals(type)) {
+                            storeChecksum = NanopubUtils.updateXorChecksum(org.eclipse.rdf4j.model.util.Values.iri(np.getString("fullId")), storeChecksum);
+                        }
                         if (RegistryMeta.ALL_TYPES.equals(type) && !pk.equals(np.getString("pubkey"))) {
                             report.fail("list " + pk + "/$ position " + pos + ": nanopub " + e.getString("np") + " is signed with another pubkey");
                         }
@@ -254,6 +262,14 @@ public class Validate {
                     report.fail("list " + pk + "/" + type + ": maxPosition " + maxPosition + " but the last position is " + (expectedPos - 1));
                 }
             }
+        }
+        if (r.storeChecksum() == null) {
+            report.fail("the file announces no store checksum; it was built before the checksum was written, and has to be rebuilt");
+        } else if (!r.storeChecksum().equals(storeChecksum)) {
+            report.fail("store checksum " + r.storeChecksum() + " announced, but the nanopubs on the $ lists give " + storeChecksum);
+        }
+        if (r.pubkeyCount() == null || r.pubkeyCount() != pubkeyCount) {
+            report.fail("pubkeyCount says " + r.pubkeyCount() + ", but there are " + pubkeyCount + " pubkeys");
         }
     }
 
