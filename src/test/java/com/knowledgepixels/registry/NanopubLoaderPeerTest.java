@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
@@ -147,6 +148,44 @@ class NanopubLoaderPeerTest {
             when(client.execute(any(HttpUriRequest.class))).thenReturn(launching);
 
             assertEquals(0, NanopubLoader.retrieveNanopubsFromPeers(TYPE_HASH, PUBKEY_HASH).count());
+        }
+    }
+
+    /**
+     * A registry that declares itself read-only is ready, for clients to read from, but its
+     * lists stop where its file was built: no list is loaded from it (issue #268).
+     */
+    @Test
+    void skipsPeersThatAreReadOnly() throws Exception {
+        setPeers(PEER_A);
+        try (MockedStatic<NanopubUtils> httpMock = mockStatic(NanopubUtils.class)) {
+            CloseableHttpClient client = mock(CloseableHttpClient.class);
+            httpMock.when(NanopubUtils::getHttpClient).thenReturn(client);
+            CloseableHttpResponse readOnly = peerResponse(200, "ready", "");
+            when(readOnly.getFirstHeader("Nanopub-Registry-Read-Only")).thenReturn(new BasicHeader("Nanopub-Registry-Read-Only", "true"));
+            when(client.execute(any(HttpUriRequest.class))).thenReturn(readOnly);
+
+            assertNull(NanopubLoader.retrieveNanopubsFromPeer(PEER_A, TYPE_HASH, PUBKEY_HASH, null));
+            assertEquals(Map.of(), NanopubLoader.retrieveListsFromPeers(PUBKEY_HASH));
+        }
+    }
+
+    /**
+     * A registry that says it is not read-only, as a writable one of a version with read-only
+     * mode does, is used like any other.
+     */
+    @Test
+    void usesPeersThatSayTheyAreNotReadOnly() throws Exception {
+        setPeers(PEER_A);
+        try (MockedStatic<NanopubUtils> httpMock = mockStatic(NanopubUtils.class)) {
+            CloseableHttpClient client = mock(CloseableHttpClient.class);
+            httpMock.when(NanopubUtils::getHttpClient).thenReturn(client);
+            CloseableHttpResponse writable = peerResponse(200, "ready",
+                    "[{\"pubkey\": \"" + PUBKEY_HASH + "\", \"type\": \"$\", \"maxPosition\": 3, \"checksum\": \"c\"}]");
+            when(writable.getFirstHeader("Nanopub-Registry-Read-Only")).thenReturn(new BasicHeader("Nanopub-Registry-Read-Only", "false"));
+            when(client.execute(any(HttpUriRequest.class))).thenReturn(writable);
+
+            assertEquals(Map.of(PEER_A, Map.of("$", new NanopubLoader.PeerList(4, "c"))), NanopubLoader.retrieveListsFromPeers(PUBKEY_HASH));
         }
     }
 
