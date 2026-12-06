@@ -349,6 +349,47 @@ class StoreDirectoriesTest {
         assertEquals(List.of(), requests, "after which checks are an interval apart again");
     }
 
+    /**
+     * A directory chooses the paths of its stores, and one that names them by the hash of
+     * their file has a new store for every other file. So many are taken up within a day, and
+     * the rest waits, so that a directory cannot have this registry read stores without end.
+     */
+    @Test
+    void onlySoManyStoresOfADirectoryAreTakenUpWithinADay() throws Exception {
+        fakeEnv.addVariable("REGISTRY_STORE_DAILY_LIMIT", "2").build();
+        String storeC = DIR + "r/c/";
+        directoryLists("v1", store("a", "c1"), store("b", "c2"), store("c", "c3"));
+        storeServes(STORE_A, "c1", PK1);
+        storeServes(STORE_B, "c2", PK2);
+        storeServes(storeC, "c3", PK3);
+
+        assertEquals(List.of(DIR + ".json", STORE_A + "pubkeys.json", STORE_B + "pubkeys.json"), check());
+        assertNull(storeRow(storeC));
+        assertEquals(List.of(DIR + ".json"), check(), "asked for the list again, as something is left to do, but for no store");
+        assertNull(storeRow(storeC));
+
+        collection(StoreDirectories.STORES).updateOne(session, new Document("_id", STORE_A),
+                new Document("$set", new Document("takenAt", new Date(System.currentTimeMillis() - StoreDirectories.RETAKE_INTERVAL_MS - 1000))));
+        assertEquals(List.of(DIR + ".json", storeC + "pubkeys.json"), check());
+        assertEquals("c3", storeRow(storeC).getString("checksum"));
+        assertEquals(List.of(PK1 + "@c1"), pubkeysOnRecord(STORE_A), "what was taken up before is left as it is");
+    }
+
+    /**
+     * A store named by the hash of its file, as a directory serving the files of a folder
+     * names them, is a path like any other.
+     */
+    @Test
+    void aStoreNamedByAHashIsTakenUp() throws Exception {
+        String hash = "0123456789abcdef0123456789abcdef";
+        directoryLists("v1", "{\"name\":\"" + hash + "\",\"path\":\"r/" + hash + "/\",\"label\":\"Workshop 2026\",\"contentHash\":\"" + hash + "\",\"storeChecksum\":\"c1\"}");
+        storeServes(DIR + "r/" + hash + "/", "c1", PK1);
+
+        check();
+
+        assertEquals("c1", storeRow(DIR + "r/" + hash + "/").getString("checksum"));
+    }
+
     @Test
     void aStoreThatDoesNotAnswerAsAReadOnlyRegistryIsNotTakenUp() throws Exception {
         directoryLists(null, store("a", "c1"), store("b", "c2"));
