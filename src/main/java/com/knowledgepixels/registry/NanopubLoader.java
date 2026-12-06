@@ -335,9 +335,9 @@ public class NanopubLoader {
      * @param typeHash       The hash of the type of the list.
      * @param pubkeyHash     The hash of the pubkey of the list.
      * @param afterChecksums Comma-separated checksums for skip-ahead (geometric fallback), or null for full fetch.
-     * @return A stream of MaybeNanopub objects, or null if the peer did not answer with the list:
-     * an HTTP error, a missing registry status or one other than ready or updating, or a
-     * failed connection.
+     * @return A stream of MaybeNanopub objects, or null if the peer did not answer with the list
+     * or is not one to load from: an HTTP error, a missing registry status or one other than
+     * ready or updating, a registry that declares itself read-only, or a failed connection.
      */
     public static Stream<MaybeNanopub> retrieveNanopubsFromPeer(String peerUrl, String typeHash, String pubkeyHash, String afterChecksums) {
         String requestUrl = peerUrl + "list/" + pubkeyHash + "/" + typeHash + ".jelly";
@@ -360,6 +360,13 @@ public class NanopubLoader {
                 return null;
             } else if (!isUsableStatus(nrStatus.getValue())) {
                 logger.warn("Skipping peer {}: registry status is '{}' (expected 'ready' or 'updating')", peerUrl, nrStatus.getValue());
+                EntityUtils.consumeQuietly(resp.getEntity());
+                return null;
+            }
+            if (RegistryPeerConnector.isReadOnly(resp)) {
+                // Its lists hold what the network held when its file was built, and nothing
+                // since (issue #268).
+                logger.debug("Skipping peer {}: it is read-only", peerUrl);
                 EntityUtils.consumeQuietly(resp.getEntity());
                 return null;
             }
@@ -396,8 +403,9 @@ public class NanopubLoader {
     /**
      * The lists of a pubkey on each peer that answers, for comparing them with this registry's:
      * by peer URL in random order, and for each peer by type hash ("$" for the list of all
-     * nanopubs of the pubkey). Peers that are not reached, answer with an error, or report a
-     * registry status other than ready or updating are left out.
+     * nanopubs of the pubkey). Peers that are not reached, answer with an error, report a
+     * registry status other than ready or updating, or declare themselves read-only are left
+     * out.
      *
      * @param pubkeyHash the pubkey
      * @return the lists by peer, empty if no peer answered
@@ -411,8 +419,9 @@ public class NanopubLoader {
             try (CloseableHttpResponse resp = NanopubUtils.getHttpClient().execute(new HttpGet(requestUrl))) {
                 int httpStatus = resp.getStatusLine().getStatusCode();
                 Header nrStatus = resp.getFirstHeader("Nanopub-Registry-Status");
-                if (httpStatus < 200 || httpStatus >= 300 || nrStatus == null || !isUsableStatus(nrStatus.getValue())) {
-                    logger.debug("Peer {} answered {} with HTTP {} and registry status {}; leaving it out", peerUrl, requestUrl, httpStatus,
+                if (httpStatus < 200 || httpStatus >= 300 || nrStatus == null || !isUsableStatus(nrStatus.getValue())
+                        || RegistryPeerConnector.isReadOnly(resp)) {
+                    logger.debug("Peer {} answered {} with HTTP {} and registry status {}, or is read-only; leaving it out", peerUrl, requestUrl, httpStatus,
                             nrStatus == null ? null : nrStatus.getValue());
                     EntityUtils.consumeQuietly(resp.getEntity());
                     continue;
@@ -449,13 +458,55 @@ public class NanopubLoader {
         return (maxPosition == null || maxPosition.isJsonNull()) ? 0 : maxPosition.getAsLong() + 1;
     }
 
+    /**
+     * Thrown by {@link #retrieveNanopub} for a nanopub that this registry does not hold and no
+     * peer serves: one that was never published, has not arrived anywhere yet, or whose id is
+     * not that of a nanopub. A caller for which that is an ordinary case catches this, and
+     * nothing wider, so that a failing database is not taken for a missing nanopub.
+     */
+    public static class NanopubNotFoundException extends RuntimeException {
+
+        public NanopubNotFoundException(String message) {
+            super(message);
+        }
+
+    }
+
+    /**
+     * Gives a nanopub from this registry's store, or else from the peers, in which case it is
+     * stored here too. The peers are asked several times, a moment apart, for a nanopub that
+     * is on its way.
+     *
+     * @param mongoSession the MongoDB client session
+     * @param nanopubId    the URI or artifact code of the nanopub
+     * @return the nanopub
+     * @throws NanopubNotFoundException if neither this registry nor any peer has it
+     */
     public static Nanopub retrieveNanopub(ClientSession mongoSession, String nanopubId) {
+        return retrieveNanopub(mongoSession, nanopubId, 11);
+    }
+
+    /**
+     * Like {@link #retrieveNanopub(ClientSession, String)}, but asks the peers only once. For a
+     * caller that comes back to the nanopub anyway, and for which one that nobody has is an
+     * ordinary case: the trust calculation, resolving what endorsements name.
+     *
+     * @param mongoSession the MongoDB client session
+     * @param nanopubId    the URI or artifact code of the nanopub
+     * @return the nanopub
+     * @throws NanopubNotFoundException if neither this registry nor any peer has it
+     */
+    public static Nanopub retrieveNanopubOnce(ClientSession mongoSession, String nanopubId) {
+        return retrieveNanopub(mongoSession, nanopubId, 1);
+    }
+
+    private static Nanopub retrieveNanopub(ClientSession mongoSession, String nanopubId, int attempts) {
         Nanopub np = retrieveLocalNanopub(mongoSession, nanopubId);
         int tryCount = 0;
         while (np == null) {
-            if (tryCount > 10) {
-                logger.error("Giving up on retrieving nanopub {} after {} attempts", nanopubId, tryCount);
-                throw new RuntimeException("Could not load nanopub: " + nanopubId);
+            if (tryCount >= attempts) {
+                logger.error("Giving up on retrieving nanopub {} after {} attempt(s)", nanopubId, tryCount);
+                throw new NanopubNotFoundException("Could not load nanopub: " + nanopubId);
             } else if (tryCount > 0) {
                 try {
                     Thread.sleep(100);
@@ -463,10 +514,15 @@ public class NanopubLoader {
                     logger.warn("Thread interrupted while waiting to retry nanopub retrieval for {}", nanopubId, ex);
                 }
             }
-            logger.info("Nanopub {} not found locally; fetching from peers (attempt {} of 10)", nanopubId, tryCount + 1);
+            logger.info("Nanopub {} not found locally; fetching from peers (attempt {} of {})", nanopubId, tryCount + 1, attempts);
 
             // TODO Reach out to other Nanopub Registries here:
-            np = getNanopub(nanopubId);
+            try {
+                np = getNanopub(nanopubId);
+            } catch (IllegalArgumentException | NullPointerException ex) {
+                // Not the id of a nanopub, so no peer can have it, however often they are asked.
+                throw new NanopubNotFoundException("Could not load nanopub: " + nanopubId + " (" + ex.getMessage() + ")");
+            }
             if (np != null) {
                 logger.debug("Retrieved nanopub {} from a peer; persisting it locally", nanopubId);
                 RegistryDB.loadNanopub(mongoSession, np);
