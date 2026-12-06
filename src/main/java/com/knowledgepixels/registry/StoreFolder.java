@@ -15,7 +15,6 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -27,13 +26,17 @@ import java.util.stream.Stream;
  * directory whose files come and go.
  *
  * <p>
- * With {@code REGISTRY_READ_ONLY_STORE_DIR} set, every {@code <name>.rete} in that folder is
- * a store, served under {@code /r/<name>/}. The folder is looked at every
+ * With {@code REGISTRY_READ_ONLY_STORE_DIR} set, every {@code .rete} file in that folder is a
+ * store. It is served under {@code /r/<hash>/}, where the hash is the content hash that rete
+ * keeps in the header of the file, in hex, and it is labelled with the name of the file. A
+ * path so names a file, not a place for one: the same file has the same path on every
+ * directory that serves it, a copy of it can be checked against its path, and two files never
+ * clash over a name. The folder is looked at every
  * {@code REGISTRY_READ_ONLY_STORE_SCAN_INTERVAL} seconds:
  *
  * <ul>
- *   <li>for a file that is new, a {@code rete serve} is started on a port of this host's
- *       loopback, and once it answers, the store is listed;</li>
+ *   <li>a file that is new is verified against its hash, a {@code rete serve} is started for
+ *       it on a port of this host's loopback, and once it answers, the store is listed;</li>
  *   <li>for a file that is gone, the store is unlisted and its process stopped;</li>
  *   <li>a file that has another size or modification time than when it was started is
  *       treated as gone and new, and so is one whose process has died.</li>
@@ -41,8 +44,9 @@ import java.util.stream.Stream;
  *
  * <p>
  * A file must be complete when it appears under its name: put it there by renaming it, not by
- * writing to it. The stores given by {@code REGISTRY_READ_ONLY_STORES} are served alongside,
- * and win over a file of the same name.
+ * writing to it; one that is not intact is not served. The same file under two names is
+ * served once. The stores given by {@code REGISTRY_READ_ONLY_STORES} are served alongside,
+ * under the names they are given.
  */
 public final class StoreFolder implements AutoCloseable {
 
@@ -75,6 +79,15 @@ public final class StoreFolder implements AutoCloseable {
     public interface Launcher {
 
         /**
+         * Checks that a file is intact, and gives the content hash it carries: what the store
+         * is named by.
+         *
+         * @return the hash in lower-case hex
+         * @throws IOException if the file is not a registry file, or not intact
+         */
+        String contentHash(Path file) throws IOException;
+
+        /**
          * Starts serving a file, and returns once it can be read from.
          *
          * @throws IOException if it could not be started, or did not come up
@@ -103,17 +116,26 @@ public final class StoreFolder implements AutoCloseable {
 
     }
 
-    private record Running(long size, long modified, Served served) {
+    private record Running(long size, long modified, String hash, String label, Served served) {
     }
 
     private final Path dir;
     private final Launcher launcher;
     private final Map<String, RegistryStore> fixed;
+    /**
+     * What is served, by file name.
+     */
     private final Map<String, Running> running = new TreeMap<>();
     private final Set<String> ignored = new HashSet<>();
 
     /**
-     * @param dir      the folder whose {@code <name>.rete} files are stores
+     * The files that did not verify, by file name, with the size and modification time they
+     * had then: such a file is not looked at again until it is another one.
+     */
+    private final Map<String, long[]> notIntact = new TreeMap<>();
+
+    /**
+     * @param dir      the folder whose {@code .rete} files are stores
      * @param launcher what serves a file
      * @param fixed    stores that are served whatever the folder holds
      */
@@ -133,24 +155,16 @@ public final class StoreFolder implements AutoCloseable {
         try (Stream<Path> entries = Files.list(dir)) {
             for (Path file : (Iterable<Path>) entries::iterator) {
                 String fileName = file.getFileName().toString();
-                if (!fileName.endsWith(SUFFIX) || !Files.isRegularFile(file)) {
-                    continue;
+                if (fileName.endsWith(SUFFIX) && fileName.length() > SUFFIX.length() && Files.isRegularFile(file)) {
+                    files.put(fileName, file);
                 }
-                String name = fileName.substring(0, fileName.length() - SUFFIX.length());
-                if (!ReadOnlyMode.STORE_NAME.matcher(name).matches() || fixed.containsKey(name)) {
-                    if (ignored.add(fileName)) {
-                        logger.warn("Not serving {}: {}", file, fixed.containsKey(name)
-                                ? "a store of that name is configured already"
-                                : "the name of a store is made of lower-case letters, digits and hyphens");
-                    }
-                    continue;
-                }
-                files.put(name, file);
             }
         } catch (IOException | RuntimeException ex) {
             logger.warn("Could not read the folder of stores {}: {}", dir, ex.getMessage());
             return;
         }
+        ignored.retainAll(files.keySet());
+        notIntact.keySet().retainAll(files.keySet());
 
         boolean changed = false;
         for (String name : new ArrayList<>(running.keySet())) {
@@ -169,28 +183,52 @@ public final class StoreFolder implements AutoCloseable {
                 reason = "its file cannot be read";
             }
             if (reason != null) {
-                logger.info("Store {}: {}; unlisting it", name, reason);
+                logger.info("Store {} ({}): {}; unlisting it", r.hash(), name, reason);
                 running.remove(name);
+                ignored.remove(name);
                 // Unlisted before it is stopped, so that no request is sent to a store that is going away.
                 publish();
-                StoreIndex.forget(name);
+                StoreIndex.forget(r.hash());
                 r.served().close();
                 changed = true;
             }
         }
         for (Map.Entry<String, Path> file : files.entrySet()) {
-            if (running.containsKey(file.getKey())) {
+            String fileName = file.getKey();
+            if (running.containsKey(fileName)) {
                 continue;
             }
             try {
                 long size = Files.size(file.getValue());
                 long modified = Files.getLastModifiedTime(file.getValue()).toMillis();
+                long[] failed = notIntact.get(fileName);
+                if (failed != null && failed[0] == size && failed[1] == modified) {
+                    continue;
+                }
+                String hash;
+                try {
+                    hash = launcher.contentHash(file.getValue());
+                    notIntact.remove(fileName);
+                } catch (IOException ex) {
+                    logger.warn("Not serving {}: {}", file.getValue(), ex.getMessage());
+                    notIntact.put(fileName, new long[]{size, modified});
+                    continue;
+                }
+                String other = fixed.containsKey(hash) ? "a configured store" : running.entrySet().stream()
+                        .filter(e -> e.getValue().hash().equals(hash)).map(Map.Entry::getKey).findFirst().orElse(null);
+                if (other != null) {
+                    if (ignored.add(fileName)) {
+                        logger.warn("Not serving {}: it is the same file as {}, which is served as {}", file.getValue(), other, hash);
+                    }
+                    continue;
+                }
                 Served served = launcher.start(file.getValue());
-                running.put(file.getKey(), new Running(size, modified, served));
-                logger.info("Store {}: serving {}", file.getKey(), file.getValue());
+                String label = fileName.substring(0, fileName.length() - SUFFIX.length());
+                running.put(fileName, new Running(size, modified, hash, label, served));
+                logger.info("Store {}: serving {}", hash, file.getValue());
                 changed = true;
             } catch (IOException | RuntimeException ex) {
-                logger.warn("Store {}: {} could not be served: {}", file.getKey(), file.getValue(), ex.getMessage());
+                logger.warn("{} could not be served: {}", file.getValue(), ex.getMessage());
             }
         }
         if (changed) {
@@ -201,15 +239,22 @@ public final class StoreFolder implements AutoCloseable {
 
     private void publish() {
         Map<String, RegistryStore> stores = new LinkedHashMap<>(fixed);
-        running.forEach((name, r) -> stores.put(name, r.served().store()));
-        RegistryStores.setNamed(stores);
+        Map<String, String> labels = new LinkedHashMap<>();
+        running.forEach((fileName, r) -> {
+            stores.put(r.hash(), r.served().store());
+            labels.put(r.hash(), r.label());
+        });
+        RegistryStores.setNamed(stores, labels);
     }
 
     /**
-     * The names of the stores served from the folder now.
+     * The files served from the folder now: their content hashes, which the stores are named
+     * by, by file name.
      */
-    public synchronized List<String> served() {
-        return List.copyOf(running.keySet());
+    public synchronized Map<String, String> served() {
+        Map<String, String> served = new TreeMap<>();
+        running.forEach((fileName, r) -> served.put(fileName, r.hash()));
+        return served;
     }
 
     /**
@@ -220,8 +265,8 @@ public final class StoreFolder implements AutoCloseable {
         Map<String, Running> stopping = new LinkedHashMap<>(running);
         running.clear();
         publish();
-        stopping.forEach((name, r) -> {
-            StoreIndex.forget(name);
+        stopping.forEach((fileName, r) -> {
+            StoreIndex.forget(r.hash());
             r.served().close();
         });
     }
@@ -245,6 +290,47 @@ public final class StoreFolder implements AutoCloseable {
         public ReteLauncher(String binary, long startTimeoutMs) {
             this.binary = binary;
             this.startTimeoutMs = startTimeoutMs;
+        }
+
+        /**
+         * Has rete verify the file against the content hash in its header, and reads the hash.
+         */
+        @Override
+        public String contentHash(Path file) throws IOException {
+            run("verify", file);
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("content_hash:\\s*\\[([^\\]]*)\\]").matcher(run("info", file));
+            if (!m.find()) {
+                throw new IOException(binary + " info did not give a content hash for " + file);
+            }
+            StringBuilder hex = new StringBuilder();
+            for (String b : m.group(1).split(",")) {
+                if (!b.isBlank()) {
+                    hex.append(String.format("%02x", Integer.parseInt(b.trim())));
+                }
+            }
+            if (hex.length() != 32) {
+                throw new IOException(binary + " info gave a content hash of " + hex.length() / 2 + " bytes for " + file + ", not of 16");
+            }
+            return hex.toString();
+        }
+
+        private String run(String command, Path file) throws IOException {
+            Process process = new ProcessBuilder(binary, command, file.toAbsolutePath().toString()).redirectErrorStream(true).start();
+            String output = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            try {
+                if (!process.waitFor(5, TimeUnit.MINUTES)) {
+                    process.destroyForcibly();
+                    throw new IOException(binary + " " + command + " did not finish for " + file);
+                }
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                process.destroyForcibly();
+                throw new IOException("interrupted while waiting for " + binary + " " + command);
+            }
+            if (process.exitValue() != 0) {
+                throw new IOException(binary + " " + command + " failed for " + file + ": " + output.strip());
+            }
+            return output;
         }
 
         @Override

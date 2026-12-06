@@ -46,8 +46,27 @@ class StoreFolderTest {
 
         final List<String> started = new ArrayList<>();
         final List<String> stopped = new ArrayList<>();
+        final List<String> verified = new ArrayList<>();
         final Map<String, Boolean> alive = new HashMap<>();
         boolean failing = false;
+
+        /**
+         * A hash over the bytes of the file, of the length of rete's. A file that says it is
+         * broken does not verify.
+         */
+        @Override
+        public String contentHash(Path file) throws IOException {
+            verified.add(file.getFileName().toString());
+            byte[] bytes = Files.readAllBytes(file);
+            if (new String(bytes).startsWith("broken")) {
+                throw new IOException("content hash mismatch");
+            }
+            try {
+                return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("MD5").digest(bytes));
+            } catch (java.security.NoSuchAlgorithmException ex) {
+                throw new IOException(ex);
+            }
+        }
 
         @Override
         public StoreFolder.Served start(Path file) throws IOException {
@@ -103,12 +122,22 @@ class StoreFolderTest {
         TestUtils.setupFakeEnv().reset();
     }
 
+    /**
+     * Puts a file into the folder whose content, and so its hash, follows from its name.
+     */
     private void put(String fileName) throws IOException {
-        Files.writeString(dir.resolve(fileName), "a registry file");
+        Files.writeString(dir.resolve(fileName), "the registry file " + fileName);
     }
 
+    /**
+     * The labels of the stores listed now, in the order they are listed in.
+     */
     private static List<String> listed() {
-        return List.copyOf(RegistryStores.named().keySet());
+        return RegistryStores.named().keySet().stream().map(name -> RegistryStores.label(name) == null ? name : RegistryStores.label(name)).sorted().toList();
+    }
+
+    private String hashOf(String fileName) throws IOException {
+        return launcher.contentHash(dir.resolve(fileName));
     }
 
     @Test
@@ -116,16 +145,81 @@ class StoreFolderTest {
         put("b.rete");
         put("a.rete");
         put("notes.txt");
+        put(".rete");
         Files.createDirectory(dir.resolve("c.rete"));
 
         folder.scan();
 
-        assertEquals(List.of("a", "b"), listed(), "by name, whatever the order in the folder");
-        assertEquals(List.of("a", "b"), folder.served());
-        assertTrue(StoreIndex.isBuilt("a") && StoreIndex.isBuilt("b"), "and the stores can be looked up by nanopub");
+        assertEquals(List.of("a", "b"), listed());
+        assertEquals(Map.of("a.rete", hashOf("a.rete"), "b.rete", hashOf("b.rete")), folder.served());
+        assertTrue(StoreIndex.isBuilt(hashOf("a.rete")) && StoreIndex.isBuilt(hashOf("b.rete")), "and the stores can be looked up by nanopub");
 
         folder.scan();
         assertEquals(2, launcher.started.size(), "a file that is served is left alone");
+    }
+
+    /**
+     * A store is named by the content hash of its file, not by the name of the file: the same
+     * file has the same path wherever it is served, and whatever it is called there. The name
+     * of the file is its label.
+     */
+    @Test
+    void aStoreIsNamedByTheHashOfItsFile() throws IOException {
+        put("Workshop 2026.rete");
+        String hash = hashOf("Workshop 2026.rete");
+        folder.scan();
+
+        assertEquals(java.util.Set.of(hash), RegistryStores.named().keySet());
+        assertTrue(hash.matches("[0-9a-f]{32}"));
+        assertTrue(ReadOnlyMode.STORE_NAME.matcher(hash).matches(), "a name a live registry accepts in a path");
+        assertEquals("Workshop 2026", RegistryStores.label(hash), "any file name will do, as it is not part of a path");
+
+        Files.move(dir.resolve("Workshop 2026.rete"), dir.resolve("renamed.rete"));
+        folder.scan();
+        assertEquals(java.util.Set.of(hash), RegistryStores.named().keySet(), "renamed, it is the same store");
+        assertEquals("renamed", RegistryStores.label(hash));
+    }
+
+    /**
+     * The same file under two names is one store.
+     */
+    @Test
+    void theSameFileTwiceIsServedOnce() throws IOException {
+        put("a.rete");
+        Files.copy(dir.resolve("a.rete"), dir.resolve("copy.rete"));
+
+        folder.scan();
+        folder.scan();
+
+        assertEquals(1, RegistryStores.named().size());
+        assertEquals(1, launcher.started.size());
+
+        Files.delete(dir.resolve("a.rete"));
+        folder.scan();
+        folder.scan();
+        assertEquals(List.of("copy"), listed(), "and with the one gone, the other is served");
+    }
+
+    /**
+     * A file that does not verify against the hash it carries, as one that was cut short on
+     * the way, is not served under that hash.
+     */
+    @Test
+    void aFileThatIsNotIntactIsNotServed() throws IOException {
+        Files.writeString(dir.resolve("a.rete"), "broken");
+        put("b.rete");
+
+        folder.scan();
+
+        assertEquals(List.of("b"), listed());
+        assertEquals(List.of("b.rete"), launcher.started);
+
+        // It is not verified over and over, but once it is another file, it is looked at again.
+        folder.scan();
+        assertEquals(1, launcher.verified.stream().filter("a.rete"::equals).count());
+        Files.writeString(dir.resolve("a.rete"), "now intact, and of another size");
+        folder.scan();
+        assertEquals(List.of("a", "b"), listed());
     }
 
     @Test
@@ -137,21 +231,23 @@ class StoreFolderTest {
         folder.scan();
         assertEquals(List.of("a", "b"), listed());
 
+        String hashOfA = hashOf("a.rete");
         Files.delete(dir.resolve("a.rete"));
         folder.scan();
         assertEquals(List.of("b"), listed());
         assertEquals(List.of("a.rete"), launcher.stopped);
-        assertFalse(StoreIndex.isBuilt("a"));
+        assertFalse(StoreIndex.isBuilt(hashOfA));
     }
 
     /**
-     * A file replaced under its name holds other nanopubs: the store is started anew, with an
-     * index of its own.
+     * A file replaced under its name is another file: the store it was is gone, and it is
+     * served as another store, under its own hash.
      */
     @Test
-    void aFileThatChangedIsServedAnew() throws IOException {
+    void aFileThatChangedIsAnotherStore() throws IOException {
         put("a.rete");
         folder.scan();
+        String before = hashOf("a.rete");
 
         Path replacement = dir.resolve("a.rete.tmp");
         Files.writeString(replacement, "another registry file, of another size");
@@ -161,10 +257,13 @@ class StoreFolderTest {
         assertEquals(List.of("a.rete", "a.rete"), launcher.started);
         assertEquals(List.of("a.rete"), launcher.stopped);
         assertEquals(List.of("a"), listed());
+        assertNotEquals(before, hashOf("a.rete"));
+        assertEquals(java.util.Set.of(hashOf("a.rete")), RegistryStores.named().keySet());
 
         Files.setLastModifiedTime(dir.resolve("a.rete"), FileTime.fromMillis(System.currentTimeMillis() + 60_000));
         folder.scan();
-        assertEquals(3, launcher.started.size(), "another modification time is another file, too");
+        assertEquals(3, launcher.started.size(), "with another modification time it is looked at again");
+        assertEquals(java.util.Set.of(hashOf("a.rete")), RegistryStores.named().keySet(), "and is the same store if it is the same file");
     }
 
     @Test
@@ -192,24 +291,23 @@ class StoreFolderTest {
     }
 
     /**
-     * The name of a store is part of its URL, so a file whose name cannot be one is not
-     * served. Neither is one named like a store that is configured by its endpoint.
+     * The stores configured by their endpoints are served alongside the files of the folder,
+     * under the names they are given.
      */
     @Test
-    void filesWithNamesThatCannotBeUsedAreNotServed() throws Exception {
+    void configuredStoresAreServedAlongside() throws Exception {
         folder.close();
         RegistryStore fixed = new SparqlRegistryStore(repository(build(options(2), List.of(simple(KEY2, "fixed")))), 0);
         folder = new StoreFolder(dir, launcher, Map.of("fixed", fixed));
-        put("Upper.rete");
-        put("with_underscore.rete");
         put("fixed.rete");
         put("ok-1.rete");
 
         folder.scan();
 
-        assertEquals(List.of("fixed", "ok-1"), listed());
+        assertEquals(List.of("fixed", "fixed", "ok-1"), listed(), "the configured one by its name, the files by their labels");
         assertSame(fixed, RegistryStores.named().get("fixed"));
-        assertEquals(List.of("ok-1.rete"), launcher.started);
+        assertNull(RegistryStores.label("fixed"));
+        assertEquals(3, RegistryStores.named().size());
         fixed.close();
     }
 
@@ -223,6 +321,7 @@ class StoreFolderTest {
 
         assertEquals(List.of("a.rete", "b.rete"), launcher.stopped);
         assertEquals(List.of(), listed());
+        assertEquals(Map.of(), folder.served());
     }
 
     /**
@@ -249,13 +348,27 @@ class StoreFolderTest {
         folder.scan();
 
         assertEquals(List.of("real"), listed());
+        // The store is named by the 16 bytes that follow the magic and the format version at
+        // the start of the file, which is where rete keeps the content hash.
+        byte[] header = java.util.Arrays.copyOf(Files.readAllBytes(dir.resolve("real.rete")), 24);
+        assertEquals("RETE", new String(header, 0, 4));
+        String hash = java.util.HexFormat.of().formatHex(header, 8, 24);
+        assertEquals(java.util.Set.of(hash), RegistryStores.named().keySet());
         String ac = TrustyUriUtils.getArtifactCode(np.getUri().stringValue());
-        try (RegistryReader reader = RegistryStores.named().get("real").reader()) {
+        try (RegistryReader reader = RegistryStores.named().get(hash).reader()) {
             assertEquals(1, reader.nanopubCount());
             assertTrue(reader.hasNanopub(ac));
             assertNotNull(reader.storeChecksum());
         }
-        assertEquals("real", StoreIndex.find(ac));
+        assertEquals(hash, StoreIndex.find(ac));
+
+        // Cut short, the file does not verify against the hash it carries, and is not served.
+        byte[] all = Files.readAllBytes(dir.resolve("real.rete"));
+        Path cut = dir.resolve("cut.tmp");
+        Files.write(cut, java.util.Arrays.copyOf(all, all.length - 100));
+        Files.move(cut, dir.resolve("cut.rete"), StandardCopyOption.ATOMIC_MOVE);
+        folder.scan();
+        assertEquals(List.of("real"), listed());
 
         Files.delete(dir.resolve("real.rete"));
         folder.scan();

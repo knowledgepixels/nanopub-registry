@@ -167,6 +167,33 @@ class DirectoryRoutesTest {
         assertEquals(resp.body(), get("/", "Accept", "application/json").body(), "which is what a client reading a registry's info asks for");
     }
 
+    /**
+     * A store served from a file in a folder is named by the content hash of the file. The
+     * listing says so, and gives the name of the file as its label.
+     */
+    @Test
+    void aStoreNamedByItsHashIsListedWithItsLabel() throws Exception {
+        Map<String, RegistryStore> before = RegistryStores.named();
+        Map<String, RegistryStore> stores = new LinkedHashMap<>();
+        String hash = "0123456789abcdef0123456789abcdef";
+        stores.put(hash, storeA);
+        RegistryStores.setNamed(stores, Map.of(hash, "Workshop <2026>"));
+        try {
+            Map<?, ?> listed = (Map<?, ?>) ((List<?>) new Gson().fromJson(get("/.json").body(), Map.class).get("stores")).get(0);
+            assertEquals(hash, listed.get("name"));
+            assertEquals("r/" + hash + "/", listed.get("path"));
+            assertEquals(hash, listed.get("contentHash"));
+            assertEquals("Workshop <2026>", listed.get("label"));
+            assertEquals(checksumA, listed.get("storeChecksum"));
+
+            String html = get("/", "Accept", "text/html").body();
+            assertTrue(html.contains("<a href=\"/r/" + hash + "/\">Workshop &lt;2026&gt;</a>"), html);
+            assertEquals(200, get("/r/" + hash + "/.json").statusCode());
+        } finally {
+            RegistryStores.setNamed(before);
+        }
+    }
+
     @Test
     void anUnchangedListIsAnsweredWithoutABody() throws Exception {
         String etag = header(get("/.json"), "ETag");

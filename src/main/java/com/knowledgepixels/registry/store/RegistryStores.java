@@ -30,6 +30,7 @@ public final class RegistryStores {
 
     private static volatile RegistryStore store = new MongoRegistryStore();
     private static volatile Map<String, RegistryStore> named = Map.of();
+    private static volatile Map<String, String> labels = Map.of();
 
     private RegistryStores() {
     }
@@ -49,7 +50,24 @@ public final class RegistryStores {
      * Sets the stores of a directory, by name, in the order they are listed in.
      */
     public static void setNamed(Map<String, RegistryStore> stores) {
+        setNamed(stores, Map.of());
+    }
+
+    /**
+     * Sets the stores of a directory, with the labels of the ones whose name says nothing to
+     * a reader: a store served from a file in a folder is named by the hash of the file, and
+     * labelled with the name of the file.
+     */
+    public static void setNamed(Map<String, RegistryStore> stores, Map<String, String> storeLabels) {
+        labels = Map.copyOf(storeLabels);
         named = Collections.unmodifiableMap(new LinkedHashMap<>(stores));
+    }
+
+    /**
+     * The label of a store of a directory, or null if it has none besides its name.
+     */
+    public static String label(String name) {
+        return labels.get(name);
     }
 
     /**
