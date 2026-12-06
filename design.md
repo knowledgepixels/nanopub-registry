@@ -338,7 +338,8 @@ are rebuilt in every trust cycle. A comparison that fails is logged and does not
 
 A *store* is a read-only registry: a fixed set of nanopubs served from a file. It announces what it holds as one
 checksum over all its nanopubs (`Nanopub-Registry-Store-Checksum`), which only depends on which nanopubs they are. A
-*directory* hosts stores, each under a path `r/<name>/`, and is itself listed as a registry: at its root it serves its
+*directory* hosts stores, each under a path `r/<name>/`, where the name is one the directory gives the store or the
+content hash of its file, and is itself listed as a registry: at its root it serves its
 info and single nanopubs (`np/<artifact code>`, from whichever store holds it), and nothing else. Its info
 (`/.json`) lists the stores with their paths and checksums.
 
@@ -357,8 +358,10 @@ A directory among the peers is recognised by its header and followed by `StoreDi
   being read. The store's own answers have to announce the checksum it is listed with, or it is not taken up.
 - Bounds, as a directory is not trusted to be careful: at most `REGISTRY_STORE_LIMIT` stores (default 1000; a longer
   list is refused as a whole), at most 100,000 pubkeys per store, paths only of the form `r/<name>/` under the
-  directory's own URL, no redirects followed, a store with a new checksum taken up at most once a day, and at most 20
-  stores taken up per check, the rest on the passes that follow. A store that could not be taken up is tried again at
+  directory's own URL, no redirects followed, a store with a new checksum taken up at most once a day, at most
+  `REGISTRY_STORE_DAILY_LIMIT` stores of a directory taken up within a day (default 200), and at most 20 per check, the
+  rest on the passes that follow. The daily limit is what bounds a directory that names its stores by the hash of
+  their files, where every other file is another store. A store that could not be taken up is tried again at
   the next check.
 - A store that is not listed any more keeps its rows for 30 days, so that it costs nothing if it is listed again.
   Nothing taken from it is undone: nanopubs stay, as published nanopubs do.

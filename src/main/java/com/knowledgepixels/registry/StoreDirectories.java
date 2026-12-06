@@ -146,6 +146,16 @@ public final class StoreDirectories {
         return Integer.parseInt(Utils.getEnv("REGISTRY_STORE_LIMIT", "1000"));
     }
 
+    /**
+     * How many stores of one directory are taken up within a day: REGISTRY_STORE_DAILY_LIMIT,
+     * 200 by default. A directory names a store by a path of its choosing, and where that is
+     * the hash of a file, every other file is another store: this is what keeps a directory
+     * from having this registry read stores without end.
+     */
+    static int storeDailyLimit() {
+        return Integer.parseInt(Utils.getEnv("REGISTRY_STORE_DAILY_LIMIT", "200"));
+    }
+
     static boolean isEnabled() {
         return checkIntervalMs() > 0;
     }
@@ -314,6 +324,10 @@ public final class StoreDirectories {
     private static Outcome reconcile(ClientSession s, String directoryUrl, List<ListedStore> listed, long now) {
         Outcome outcome = Outcome.IN_LINE;
         int takenUp = 0;
+        long takenUpToday = collection(STORES).countDocuments(s, new Document("directory", directoryUrl)
+                .append("takenAt", new Document("$gt", new Date(now - RETAKE_INTERVAL_MS))));
+        int dailyLimit = storeDailyLimit();
+        boolean limitLogged = false;
         Set<String> listedUrls = new HashSet<>();
         for (ListedStore store : listed) {
             listedUrls.add(store.url());
@@ -332,6 +346,16 @@ public final class StoreDirectories {
                 }
                 continue;
             }
+            if (takenUpToday >= dailyLimit) {
+                if (!limitLogged) {
+                    logger.warn("Directory {} lists more new stores than the {} that are taken up within a day (REGISTRY_STORE_DAILY_LIMIT); the rest waits", directoryUrl, dailyLimit);
+                    limitLogged = true;
+                }
+                if (outcome == Outcome.IN_LINE) {
+                    outcome = Outcome.TO_TRY_AGAIN;
+                }
+                continue;
+            }
             if (takenUp >= MAX_TAKE_UPS_PER_CHECK) {
                 outcome = Outcome.MORE_TO_TAKE_UP;
                 continue;
@@ -339,6 +363,7 @@ public final class StoreDirectories {
             takenUp++;
             try {
                 takeUp(s, directoryUrl, store, now);
+                takenUpToday++;
             } catch (IOException | RuntimeException ex) {
                 logger.warn("Store {} could not be taken up: {} ({})", store.url(), ex.getMessage(), ex.getClass().getSimpleName());
                 if (outcome == Outcome.IN_LINE) {
