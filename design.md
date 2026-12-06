@@ -297,8 +297,15 @@ The `CHECK_NEW` task invokes `RegistryPeerConnector.checkPeers()`, which iterate
 **Per-peer sync steps:**
 
 1. Send HTTP HEAD request to peer URL; extract `Nanopub-Registry-Status`, `Nanopub-Registry-Setup-Id`, and `Nanopub-Registry-SeqNum` (or `Nanopub-Registry-Load-Counter` for old peers) from response headers.
-2. Skip peers with non-ready status (only `ready` and `updating` are accepted).
+2. Skip peers with non-ready status (only `ready` and `updating` are accepted), and peers that declare themselves
+   read-only (`Nanopub-Registry-Read-Only: true`): such a registry serves a fixed set of nanopubs built from what the
+   network held at some point, so it has nothing a live registry lacks (issue #268). The list fetches of `LOAD_CORE`
+   and `LOAD_FULL` leave such peers out as well. A single nanopub may still be fetched from one by its id.
 3. If `setupId` changed since last check, delete stored peer state and treat as new.
+   A new peer is read from the start, which downloads every nanopub it holds. Under quota enforcement that brings
+   little that is taken, and what it does bring is on the peer's lists, which `LOAD_FULL` loads and compares with
+   (see below). There, a new peer is followed from its current counter on instead (issue #267), as long as full
+   loading and the comparisons of loaded accounts' lists are on.
 4. If `seqNum` is unchanged, skip (nothing new).
 5. **Incremental sync**: fetch recent nanopubs via `/nanopubs.jelly?afterSeqNum=X`. Nanopubs of uncovered types are filtered client-side, and under quota enforcement so are the ones a POST would not get in (see [Who may publish](#who-may-publish)).
 6. **Discover pubkeys**: fetch `/pubkeys.json` from the peer and create `encountered` intro lists for any unknown pubkeys, so they can be loaded later via `RUN_OPTIONAL_LOAD`.
@@ -427,9 +434,11 @@ it, which is what it is for. That it accepts nothing and follows nobody is said 
 by the status. It never contacts a peer itself. To a live registry that lists it as a peer, it is a peer that is
 behind: it lacks everything published after its file was built. Live registries cope with such a peer (issues #265 and
 #266): they count endorsements from their own lists, and load each list from every peer whose copy differs, so a peer
-that is behind delays nothing for good and removes nothing. What remains is traffic that brings nothing: one download
-of all its nanopubs, and list fetches. Issue #268 is about live registries leaving out peers that declare themselves
-read-only. Its lists report the checksum of their last entry in `/list/{pubkeyHash}.json`, as on any registry.
+that is behind delays nothing for good and removes nothing. What would remain is traffic that brings nothing while its
+file is current: one download of all its nanopubs, and list fetches. Live registries therefore leave out peers that
+declare themselves read-only (issue #268, see "Per-peer sync steps"): they follow no stream of such a peer and fetch no
+lists from it, and only ask it for a single nanopub by its id. Its lists report the checksum of their last entry in
+`/list/{pubkeyHash}.json`, as on any registry.
 
 ### Measured on the full network (2026-12-05)
 
