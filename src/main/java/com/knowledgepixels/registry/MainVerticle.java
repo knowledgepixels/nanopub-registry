@@ -58,56 +58,15 @@ public class MainVerticle extends AbstractVerticle {
             }
         });
 
-        router.route(HttpMethod.GET, "/agent*").handler(c -> {
-            // /agent/... | /agents | /agentAccounts
-            logger.debug("Routing GET /agent* -> ListPage for {}", c.request().path());
-            ListPage.show(c);
-        });
-        router.route(HttpMethod.GET, "/nanopubs*").handler(c -> {
-            logger.debug("Routing GET /nanopubs* -> ListPage for {}", c.request().path());
-            ListPage.show(c);
-        });
-        router.route(HttpMethod.GET, "/list*").handler(c -> {
-            logger.debug("Routing GET /list* -> ListPage for {}", c.request().path());
-            ListPage.show(c);
-        });
-        router.route(HttpMethod.GET, "/pubkeys*").handler(c -> {
-            logger.debug("Routing GET /pubkeys* -> ListPage for {}", c.request().path());
-            ListPage.show(c);
-        });
-        router.route(HttpMethod.GET, "/np/").handler(c -> {
-            logger.debug("Redirecting /np/ to / for {}", c.request().remoteAddress());
-            c.response().putHeader("Location", "/").setStatusCode(307).end();
-        });
-        router.route(HttpMethod.GET, "/np/*").handler(c -> {
-            logger.debug("Routing GET /np/* -> NanopubPage for {}", c.request().path());
-            NanopubPage.show(c);
-        });
-        router.route(HttpMethod.GET, "/get/").handler(c -> {
-            logger.debug("Redirecting /get/ to / for {}", c.request().remoteAddress());
-            c.response().putHeader("Location", "/").setStatusCode(307).end();
-        });
-        router.route(HttpMethod.GET, "/get/*").handler(c -> {
-            logger.debug("Routing GET /get/* -> NanopubPage (forwardHtml=true) for {}", c.request().path());
-            NanopubPage.show(c, true);
-        });
-        router.route(HttpMethod.GET, "/debug/*").handler(c -> {
-            if (ReadOnlyMode.isEnabled()) {
-                // nothing to debug: no tasks, no peers, no trust computation
-                c.response().setStatusCode(404).end();
-                return;
-            }
-            logger.debug("Routing GET /debug/* -> DebugPage for {}", c.request().path());
-            DebugPage.show(c);
-        });
-        router.route(HttpMethod.GET, "/trust-state*").handler(c -> {
-            logger.debug("Routing GET /trust-state* -> TrustStatePage for {}", c.request().path());
-            TrustStatePage.show(c);
-        });
-        router.route(HttpMethod.GET, "/style.css").handler(c -> {
-            logger.debug("Routing GET /style.css -> ResourcePage for {}", c.request().path());
-            ResourcePage.show(c, "style.css", "text/css");
-        });
+        // A directory of stores serves the read API once per store, under /r/<name>/, and at
+        // the root only its own info and single nanopubs. Any other registry serves it at the
+        // root.
+        boolean directory = ReadOnlyMode.isDirectory();
+        if (directory) {
+            Routes.registerDirectory(router);
+        } else {
+            Routes.registerRegistry(router, "");
+        }
 
         // Metrics
         final var metricsHttpServer = vertx.createHttpServer();
@@ -126,17 +85,10 @@ public class MainVerticle extends AbstractVerticle {
         } else {
             logger.debug("PrometheusMeterRegistry retrieved for metrics exposure");
         }
-        final var collector = new MetricsCollector(metricsRegistry);
+        // The stores of a directory are known by name from the configuration, before they are
+        // opened below, so that each gets its own set of gauges.
+        final var collector = new MetricsCollector(metricsRegistry, directory ? ReadOnlyMode.storeUrls().keySet() : java.util.Set.of());
         metricsRouter.route("/metrics").handler(PrometheusScrapingHandler.create(metricsRegistry));
-
-        router.route(HttpMethod.GET, "/*").handler(c -> {
-            logger.debug("Routing GET /* -> MainPage for {}", c.request().path());
-            MainPage.show(c);
-        });
-        router.route(HttpMethod.HEAD, "/*").handler(c -> {
-            logger.debug("Routing HEAD /* -> MainPage for {}", c.request().path());
-            MainPage.show(c);
-        });
 
         Handler<RoutingContext> postHandler = c -> {
             logger.info("Received POST {}", c.request().path());
@@ -229,14 +181,25 @@ public class MainVerticle extends AbstractVerticle {
                 });
             });
         };
-        router.route(HttpMethod.POST, "/").handler(postHandler);
-        router.route(HttpMethod.POST, "/np/").handler(postHandler);
+        if (!directory) {
+            router.route(HttpMethod.POST, "/").handler(postHandler);
+            router.route(HttpMethod.POST, "/np/").handler(postHandler);
+        }
 
         // INIT
         vertx.executeBlocking(() -> {
             CoverageFilter.init();
             AgentFilter.init();
-            if (ReadOnlyMode.isEnabled()) {
+            if (ReadOnlyMode.isDirectory()) {
+                // Several static registry files, each behind a SPARQL endpoint of its own.
+                java.util.Map<String, com.knowledgepixels.registry.store.RegistryStore> stores = new java.util.LinkedHashMap<>();
+                ReadOnlyMode.storeUrls().forEach((name, url) -> {
+                    logger.info("Read-only mode: serving store {} from {}", name, url);
+                    stores.put(name, SparqlRegistryStore.forEndpoint(url));
+                });
+                RegistryStores.setNamed(stores);
+                StoreIndex.buildMissing();
+            } else if (ReadOnlyMode.isEnabled()) {
                 // A static registry file behind a SPARQL endpoint: nothing to initialize, no
                 // tasks to run. Task is never referenced on this path, so it is not even loaded.
                 logger.info("Read-only mode: serving from {}", ReadOnlyMode.sparqlUrl());
@@ -255,11 +218,20 @@ public class MainVerticle extends AbstractVerticle {
         // Periodic metrics update
         vertx.setPeriodic(1000, id -> collector.updateMetrics());
 
+        if (directory) {
+            // A store whose endpoint was not up yet when its index was to be built gets it
+            // once it is; until then it is asked for every nanopub.
+            vertx.setPeriodic(60_000, id -> vertx.executeBlocking(() -> {
+                StoreIndex.buildMissing();
+                return null;
+            }));
+        }
+
         // SHUTDOWN
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             try {
                 logger.info("Gracefully shutting down...");
-                RegistryStores.get().close();
+                RegistryStores.closeAll();
                 vertx.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
                 logger.info("Graceful shutdown completed");
             } catch (Exception ex) {

@@ -37,7 +37,7 @@ public class TrustStatePage extends Page {
     public static void show(RoutingContext context) {
         TrustStatePage page;
         logger.info("Received trust-state request: {}", context.request().path());
-        try (RegistryReader r = RegistryStores.get().snapshotReader()) {
+        try (RegistryReader r = RegistryStores.forRequest(context).snapshotReader()) {
             page = new TrustStatePage(r, context);
             page.show();
         } catch (IOException ex) {
@@ -116,7 +116,7 @@ public class TrustStatePage extends Page {
         } else {
             printHtmlHeader("Trust State History - Nanopub Registry");
             println("<h1>Trust State History</h1>");
-            println("<p><a href=\"/\">&lt; Home</a></p>");
+            println("<p><a href=\"" + base() + "/\">&lt; Home</a></p>");
             println("<h3>Formats</h3>");
             println("<p>");
             println("<a href=\"trust-state.json\">.json</a> |");
@@ -128,7 +128,7 @@ public class TrustStatePage extends Page {
                 Document d = it.next();
                 String hash = d.getString("_id");
                 println("<li>");
-                println("<a href=\"/trust-state/" + hash + "\"><code>" + getLabel(hash) + "</code></a>");
+                println("<a href=\"" + base() + "/trust-state/" + hash + "\"><code>" + getLabel(hash) + "</code></a>");
                 print(", counter " + d.get("trustStateCounter"));
                 Object createdAt = d.get("createdAt");
                 if (createdAt != null) {
@@ -179,7 +179,7 @@ public class TrustStatePage extends Page {
         // HTML detail view
         printHtmlHeader("Trust State " + getLabel(hash) + " - Nanopub Registry");
         println("<h1>Trust State <code>" + getLabel(hash) + "</code></h1>");
-        println("<p><a href=\"/trust-state\">&lt; Trust State History</a></p>");
+        println("<p><a href=\"" + base() + "/trust-state\">&lt; Trust State History</a></p>");
         println("<h3>Formats</h3>");
         println("<p>");
         println("<a href=\"" + hash + ".json\">.json</a> |");
@@ -217,9 +217,9 @@ public class TrustStatePage extends Page {
                 String agent = a.getString("agent");
                 String name = a.getString("name");
                 println("<li>");
-                println("<a href=\"/list/" + pubkey + "\"><code>" + getLabel(pubkey) + "</code></a>");
+                println("<a href=\"" + base() + "/list/" + pubkey + "\"><code>" + getLabel(pubkey) + "</code></a>");
                 if (agent != null && !agent.isBlank()) {
-                    print(" by <a href=\"/agent?id=" + Utils.urlEncode(agent) + "\">" + Utils.getAgentLabel(agent) + "</a>");
+                    print(" by <a href=\"" + base() + "/agent?id=" + Utils.urlEncode(agent) + "\">" + Utils.getAgentLabel(agent) + "</a>");
                     if (name != null && !name.isBlank()) {
                         print(" (" + name + ")");
                     }
@@ -228,7 +228,7 @@ public class TrustStatePage extends Page {
                 if (introNanopub != null && !introNanopub.isBlank()) {
                     // introNanopub is a full nanopub URI; link via the in-registry /np/<artifactCode>
                     // convention (see ListPage), not urlEncode (that escapes the scheme too).
-                    print(" via <a href=\"/np/" + TrustyUriUtils.getArtifactCode(introNanopub) + "\">intro</a>");
+                    print(" via <a href=\"" + base() + "/np/" + TrustyUriUtils.getArtifactCode(introNanopub) + "\">intro</a>");
                 }
                 print(", status: " + a.get("status"));
                 print(", depth: " + a.get("depth"));

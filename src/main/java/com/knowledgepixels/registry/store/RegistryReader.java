@@ -54,6 +54,11 @@ public interface RegistryReader extends AutoCloseable {
     Document getNanopub(String artifactCode);
 
     /**
+     * Whether a nanopub with the given artifact code is stored, without reading its content.
+     */
+    boolean hasNanopub(String artifactCode);
+
+    /**
      * The highest load counter, or null when no nanopub is stored.
      */
     Long maxCounter();

@@ -40,7 +40,7 @@ public class NanopubPage extends Page {
     public static void show(RoutingContext context, boolean forwardHtml) {
         NanopubPage page;
         logger.info("Received nanopub request: {} forwardHtml={}", context.request().path(), forwardHtml);
-        try (RegistryReader r = RegistryStores.get().snapshotReader()) {
+        try (RegistryReader r = RegistryStores.forRequest(context).snapshotReader()) {
             page = new NanopubPage(r, context, forwardHtml);
             page.show();
         } catch (IOException ex) {
@@ -148,22 +148,22 @@ public class NanopubPage extends Page {
                 logger.info("Rendering HTML detail view for nanopub {}", ac);
                 printHtmlHeader("Nanopublication " + ac + " - Nanopub Registry");
                 println("<h1>Nanopublication</h1>");
-                println("<p><a href=\"/\">&lt; Home</a></p>");
+                println("<p><a href=\"" + base() + "/\">&lt; Home</a></p>");
                 println("<h3>ID</h3>");
                 String fullId = npDoc.getString("fullId");
                 println("<p><a href=\"" + fullId + "\"><code>" + fullId + "</code></a></p>");
                 println("<h3>Formats</h3>");
                 println("<p>");
-                println("<a href=\"/np/" + ac + ".trig\">.trig</a> |");
-                println("<a href=\"/np/" + ac + ".trig.txt\">.trig.txt</a> |");
-                println("<a href=\"/np/" + ac + ".jelly\">.jelly</a> |");
-                println("<a href=\"/np/" + ac + ".jelly.txt\">.jelly.txt</a> |");
-                println("<a href=\"/np/" + ac + ".jsonld\">.jsonld</a> |");
-                println("<a href=\"/np/" + ac + ".jsonld.txt\">.jsonld.txt</a> |");
-                println("<a href=\"/np/" + ac + ".nq\">.nq</a> |");
-                println("<a href=\"/np/" + ac + ".nq.txt\">.nq.txt</a> |");
-                println("<a href=\"/np/" + ac + ".xml\">.xml</a> |");
-                println("<a href=\"/np/" + ac + ".xml.txt\">.xml.txt</a>");
+                println("<a href=\"" + base() + "/np/" + ac + ".trig\">.trig</a> |");
+                println("<a href=\"" + base() + "/np/" + ac + ".trig.txt\">.trig.txt</a> |");
+                println("<a href=\"" + base() + "/np/" + ac + ".jelly\">.jelly</a> |");
+                println("<a href=\"" + base() + "/np/" + ac + ".jelly.txt\">.jelly.txt</a> |");
+                println("<a href=\"" + base() + "/np/" + ac + ".jsonld\">.jsonld</a> |");
+                println("<a href=\"" + base() + "/np/" + ac + ".jsonld.txt\">.jsonld.txt</a> |");
+                println("<a href=\"" + base() + "/np/" + ac + ".nq\">.nq</a> |");
+                println("<a href=\"" + base() + "/np/" + ac + ".nq.txt\">.nq.txt</a> |");
+                println("<a href=\"" + base() + "/np/" + ac + ".xml\">.xml</a> |");
+                println("<a href=\"" + base() + "/np/" + ac + ".xml.txt\">.xml.txt</a>");
                 println("</p>");
                 println("<h3>Content</h3>");
                 println("<pre>");

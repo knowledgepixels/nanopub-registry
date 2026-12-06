@@ -88,6 +88,11 @@ public class MongoRegistryReader implements RegistryReader {
     }
 
     @Override
+    public boolean hasNanopub(String artifactCode) {
+        return collection(Collection.NANOPUBS.toString()).find(new Document("_id", artifactCode)).projection(new Document("_id", 1)).first() != null;
+    }
+
+    @Override
     public Long maxCounter() {
         Object v = RegistryDB.getMaxValue(session, Collection.NANOPUBS.toString(), "counter");
         return v instanceof Number n ? n.longValue() : null;

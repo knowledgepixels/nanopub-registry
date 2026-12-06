@@ -1,0 +1,336 @@
+package com.knowledgepixels.registry;
+
+import com.google.gson.Gson;
+import com.knowledgepixels.registry.store.MongoRegistryStore;
+import com.knowledgepixels.registry.store.RegistryReader;
+import com.knowledgepixels.registry.store.RegistryStore;
+import com.knowledgepixels.registry.store.RegistryStores;
+import com.knowledgepixels.registry.store.SparqlRegistryStore;
+import com.knowledgepixels.registry.utils.TestUtils;
+import io.vertx.core.Vertx;
+import io.vertx.core.http.HttpServer;
+import io.vertx.ext.web.Router;
+import net.trustyuri.TrustyUriUtils;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.nanopub.Nanopub;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.util.Date;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+
+import static com.knowledgepixels.registry.utils.ReadOnlyFixtures.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * A directory of stores, through a real router and over HTTP: each store is a registry of
+ * its own under {@code /r/<name>/}, and the root serves the directory's info and single
+ * nanopubs, and nothing else.
+ */
+class DirectoryRoutesTest {
+
+    private static Vertx vertx;
+    private static HttpServer server;
+    private static String root;
+    private static final HttpClient http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
+
+    private static Nanopub inA, inB, inBoth;
+    private static String pkA;
+    private static SparqlRegistryStore storeA, storeB;
+    private static String checksumA, checksumB;
+
+    /**
+     * A store whose endpoint does not answer.
+     */
+    private static final RegistryStore DOWN = new RegistryStore() {
+        @Override
+        public RegistryReader reader() {
+            throw new IllegalStateException("connection refused");
+        }
+
+        @Override
+        public RegistryReader snapshotReader() {
+            return reader();
+        }
+
+        @Override
+        public void close() {
+        }
+    };
+
+    @BeforeAll
+    static void setUp() throws Exception {
+        TestUtils.setupFakeEnv().addVariable(ReadOnlyMode.STORES_ENV, "a=http://rete-a:7878/sparql b=http://rete-b:7878/sparql down=http://nowhere:1/sparql").build();
+        inA = simple(KEY1, "only in a", TYPE_A);
+        inB = simple(KEY2, "only in b", TYPE_A);
+        inBoth = simple(KEY1, "in both", TYPE_B);
+        pkA = Utils.getHash(RegistryDB.getPubkey(inA));
+        storeA = new SparqlRegistryStore(repository(build(options(2), List.of(intro(KEY1, ALICE, "Alice", new Date()), inA, inBoth))), 0);
+        storeB = new SparqlRegistryStore(repository(build(options(2), List.of(inB, inBoth))), 0);
+        Map<String, RegistryStore> stores = new LinkedHashMap<>();
+        stores.put("a", storeA);
+        stores.put("b", storeB);
+        stores.put("down", DOWN);
+        RegistryStores.setNamed(stores);
+        try (RegistryReader r = storeA.reader()) {
+            checksumA = r.storeChecksum();
+        }
+        try (RegistryReader r = storeB.reader()) {
+            checksumB = r.storeChecksum();
+        }
+
+        vertx = Vertx.vertx();
+        Router router = Router.router(vertx);
+        Routes.registerDirectory(router);
+        server = vertx.createHttpServer().requestHandler(router).listen(0).toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+        root = "http://localhost:" + server.actualPort();
+    }
+
+    @AfterAll
+    static void tearDown() throws Exception {
+        server.close().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+        vertx.close().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+        RegistryStores.setNamed(Map.of());
+        RegistryStores.set(new MongoRegistryStore());
+        StoreIndex.clear();
+        storeA.close();
+        storeB.close();
+        TestUtils.setupFakeEnv().reset();
+    }
+
+    @BeforeEach
+    void forgetIndexes() {
+        StoreIndex.clear();
+    }
+
+    private static String ac(Nanopub np) {
+        return TrustyUriUtils.getArtifactCode(np.getUri().stringValue());
+    }
+
+    private static HttpResponse<String> send(String method, String path, String... headers) throws Exception {
+        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(root + path)).method(method, HttpRequest.BodyPublishers.noBody());
+        for (int i = 0; i < headers.length; i += 2) {
+            request.header(headers[i], headers[i + 1]);
+        }
+        return http.send(request.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static HttpResponse<String> get(String path, String... headers) throws Exception {
+        return send("GET", path, headers);
+    }
+
+    private static String header(HttpResponse<?> resp, String name) {
+        return resp.headers().firstValue(name).orElse(null);
+    }
+
+    // ------------------------------------------------------------------ the directory itself
+
+    /**
+     * The info lists every store with its path and the checksum it announces, so that one
+     * request tells what there is and whether any of it changed. It answers as a read-only
+     * registry that is ready, which is what it is listed as.
+     */
+    @Test
+    void theInfoListsTheStores() throws Exception {
+        HttpResponse<String> resp = get("/.json");
+        assertEquals(200, resp.statusCode());
+        assertEquals("true", header(resp, "Nanopub-Registry-Directory"));
+        assertEquals("true", header(resp, "Nanopub-Registry-Read-Only"));
+        assertEquals("ready", header(resp, "Nanopub-Registry-Status"));
+        assertNull(header(resp, "Nanopub-Registry-Load-Counter"), "it has no stream to follow");
+
+        Map<?, ?> info = new Gson().fromJson(resp.body(), Map.class);
+        assertEquals("ready", info.get("status"));
+        assertEquals(true, info.get("isReadOnly"));
+        assertEquals(true, info.get("isDirectory"));
+        List<?> stores = (List<?>) info.get("stores");
+        assertEquals(3, stores.size());
+        Map<?, ?> a = (Map<?, ?>) stores.get(0);
+        assertEquals("a", a.get("name"));
+        assertEquals("r/a/", a.get("path"));
+        assertEquals(checksumA, a.get("storeChecksum"));
+        assertEquals(3.0, a.get("nanopubCount"));
+        assertEquals(1.0, a.get("pubkeyCount"));
+        assertEquals(checksumB, ((Map<?, ?>) stores.get(1)).get("storeChecksum"));
+        Map<?, ?> down = (Map<?, ?>) stores.get(2);
+        assertEquals("unavailable", down.get("status"));
+        assertNull(down.get("storeChecksum"), "a store that does not answer is listed without a checksum");
+
+        assertEquals(resp.body(), get("/", "Accept", "application/json").body(), "which is what a client reading a registry's info asks for");
+    }
+
+    @Test
+    void anUnchangedListIsAnsweredWithoutABody() throws Exception {
+        String etag = header(get("/.json"), "ETag");
+        assertNotNull(etag);
+
+        HttpResponse<String> again = get("/.json", "If-None-Match", etag);
+        assertEquals(304, again.statusCode());
+        assertEquals("", again.body());
+        assertEquals(200, get("/.json", "If-None-Match", "\"something else\"").statusCode());
+    }
+
+    @Test
+    void theRootPageLinksToTheStores() throws Exception {
+        HttpResponse<String> resp = get("/", "Accept", "text/html");
+        assertEquals(200, resp.statusCode());
+        assertTrue(resp.body().contains("<a href=\"/r/a/\">a</a>"), resp.body());
+        assertTrue(resp.body().contains("<a href=\"/r/b/\">b</a>"));
+        assertEquals(200, get("/style.css").statusCode());
+        assertEquals(200, send("HEAD", "/").statusCode());
+    }
+
+    /**
+     * Lists and the stream only make sense for one store. At the root they are not found,
+     * rather than answered with the directory's page.
+     */
+    @Test
+    void theRootServesNothingElse() throws Exception {
+        for (String path : List.of("/nanopubs.jelly", "/nanopubs.json", "/pubkeys.json", "/list/" + pkA + ".json", "/list.json", "/trust-state.json", "/anything")) {
+            assertEquals(404, get(path).statusCode(), path);
+        }
+    }
+
+    @Test
+    void nothingIsPublishedToADirectoryOrItsStores() throws Exception {
+        for (String path : List.of("/", "/np/", "/r/a/", "/r/a/np/")) {
+            HttpResponse<String> resp = send("POST", path);
+            assertEquals(405, resp.statusCode(), path);
+            assertEquals("GET, HEAD", header(resp, "Allow"));
+        }
+    }
+
+    // ------------------------------------------------------------------ single nanopubs
+
+    /**
+     * The directory serves a nanopub itself, from whichever store holds it, and says which
+     * one that is. It never redirects.
+     */
+    @Test
+    void aNanopubIsServedFromTheStoreThatHoldsIt() throws Exception {
+        HttpResponse<String> resp = get("/np/" + ac(inB) + ".trig");
+        assertEquals(200, resp.statusCode());
+        assertTrue(resp.body().contains("only in b"));
+        assertEquals("b", header(resp, "Nanopub-Registry-Store"));
+        assertEquals(checksumB, header(resp, "Nanopub-Registry-Store-Checksum"));
+
+        assertEquals("a", header(get("/np/" + ac(inBoth) + ".trig"), "Nanopub-Registry-Store"), "of several, the one listed first");
+        assertEquals(200, get("/np/" + ac(inA), "Accept", "application/trig").statusCode(), "without an extension, as a client asks");
+    }
+
+    @Test
+    void aNanopubNoStoreHoldsIsNotFound() throws Exception {
+        Nanopub nowhere = simple(KEY2, "nowhere");
+        HttpResponse<String> resp = get("/np/" + ac(nowhere) + ".trig");
+        assertEquals(404, resp.statusCode());
+        assertNull(header(resp, "Location"));
+        assertEquals(404, get("/np/not-an-artifact-code").statusCode());
+    }
+
+    /**
+     * With its index built, a store is only asked for the nanopubs the index has, and still
+     * asked: other artifact codes start with the same bits. Here the index says a store has a
+     * nanopub that it does not have, which the question to the store sets right.
+     */
+    @Test
+    void theIndexOfAStoreIsCheckedAgainstTheStore() throws Exception {
+        StoreIndex.buildMissing();
+        assertTrue(StoreIndex.isBuilt("a") && StoreIndex.isBuilt("b"));
+        assertFalse(StoreIndex.isBuilt("down"), "a store that does not answer has none, and is tried again later");
+        assertEquals("a", StoreIndex.find(ac(inA)));
+        assertEquals("b", StoreIndex.find(ac(inB)));
+        assertNull(StoreIndex.find(ac(simple(KEY2, "nowhere"))));
+
+        // Swap the stores under the names their indexes were built for.
+        Map<String, RegistryStore> swapped = new LinkedHashMap<>();
+        swapped.put("a", storeB);
+        swapped.put("b", storeA);
+        Map<String, RegistryStore> before = RegistryStores.named();
+        RegistryStores.setNamed(swapped);
+        try {
+            assertNull(StoreIndex.find(ac(inA)), "the index of 'a' has it, the store under that name does not, and the index of 'b' lacks it");
+        } finally {
+            RegistryStores.setNamed(before);
+        }
+    }
+
+    // ------------------------------------------------------------------ the stores
+
+    /**
+     * Under its path a store is a registry like any other read-only one.
+     */
+    @Test
+    void aStoreIsARegistryOfItsOwn() throws Exception {
+        HttpResponse<String> info = get("/r/a/.json");
+        assertEquals(200, info.statusCode());
+        Map<?, ?> json = new Gson().fromJson(info.body(), Map.class);
+        assertEquals(3.0, json.get("nanopubCount"));
+        assertEquals(checksumA, json.get("storeChecksum"));
+        assertEquals(true, json.get("isReadOnly"));
+        assertEquals(checksumA, header(info, "Nanopub-Registry-Store-Checksum"));
+        assertEquals("3", header(info, "Nanopub-Registry-Load-Counter"));
+        assertNull(header(info, "Nanopub-Registry-Directory"));
+
+        assertEquals(200, get("/r/a/np/" + ac(inA) + ".trig").statusCode());
+        assertNotEquals(200, get("/r/b/np/" + ac(inA) + ".trig").statusCode(), "each store serves its own nanopubs only");
+        assertTrue(get("/r/a/pubkeys.json").body().contains(pkA));
+        assertTrue(get("/r/a/list/" + pkA + ".json").body().contains("checksum"));
+        assertTrue(get("/r/a/list/" + pkA + "/$.json").body().contains(ac(inA)));
+        assertEquals(200, get("/r/a/list/" + pkA + "/$.jelly").statusCode());
+        assertEquals(200, get("/r/a/nanopubs.jelly?afterCounter=0").statusCode());
+        assertEquals(200, get("/r/a/style.css").statusCode());
+        assertEquals(404, get("/r/a/debug/tasks").statusCode());
+    }
+
+    /**
+     * What follows a store on its counter, such as Nanopub Query, asks for its headers alone.
+     */
+    @Test
+    void aStoreAnswersAHeadRequestWithItsHeaders() throws Exception {
+        HttpResponse<String> resp = send("HEAD", "/r/b/");
+        assertEquals(200, resp.statusCode());
+        assertEquals("ready", header(resp, "Nanopub-Registry-Status"));
+        assertEquals("2", header(resp, "Nanopub-Registry-Load-Counter"));
+        assertEquals("4242", header(resp, "Nanopub-Registry-Setup-Id"));
+    }
+
+    /**
+     * The pages of a store link to each other under the store's path, not to the root, where
+     * the directory would answer.
+     */
+    @Test
+    void thePagesOfAStoreLinkWithinTheStore() throws Exception {
+        for (String path : List.of("/r/a/", "/r/a/pubkeys", "/r/a/list/" + pkA, "/r/a/list/" + pkA + "/$", "/r/a/nanopubs", "/r/a/np/" + ac(inA))) {
+            HttpResponse<String> resp = get(path, "Accept", "text/html");
+            assertEquals(200, resp.statusCode(), path);
+            assertFalse(resp.body().contains("href=\"/\"") || resp.body().matches("(?s).*href=\"/(?!r/a/)[a-z].*"), path + " links outside its store:\n" + resp.body());
+            assertTrue(resp.body().contains("href=\"/r/a/"), path);
+        }
+    }
+
+    @Test
+    void aStoreUrlEndsInASlash() throws Exception {
+        HttpResponse<String> resp = get("/r/a");
+        assertEquals(308, resp.statusCode());
+        assertEquals("/r/a/", header(resp, "Location"));
+        assertEquals(307, get("/r/a/np/").statusCode());
+        assertEquals("/r/a/", header(get("/r/a/np/"), "Location"));
+    }
+
+    @Test
+    void anUnknownStoreIsNotFoundAndOneThatIsDownIsUnavailable() throws Exception {
+        assertEquals(404, get("/r/nope/").statusCode());
+        assertEquals(404, get("/r/nope/np/" + ac(inA)).statusCode());
+        assertEquals(503, get("/r/down/").statusCode());
+        assertEquals(503, get("/r/down/list/" + pkA + ".json").statusCode());
+    }
+
+}

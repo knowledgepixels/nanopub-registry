@@ -151,6 +151,8 @@ All responses include the following headers:
 - `Nanopub-Registry-Test-Instance` — `true` if this is a test instance
 - `Nanopub-Registry-Read-Only` — `true` if this registry serves a fixed registry file (see Read-only Mode)
 - `Nanopub-Registry-Store-Checksum` — only from a read-only registry: the checksum over all nanopubs it holds
+- `Nanopub-Registry-Directory` — `true` from the root of a directory of stores (see Read-only Mode), which sends no setup id or load counter
+- `Nanopub-Registry-Store` — on a nanopub served by a directory: the name of the store it comes from
 - `Nanopub-Registry-Coverage-Types` — comma-separated type hashes this registry covers (absent if all types covered)
 
 Endpoints:
@@ -362,6 +364,37 @@ MongoDB is not initialized, no task runs, `POST /` answers `405` and `/debug/*` 
 the `RegistryReader` interface (`store/`), which has a MongoDB and a SPARQL implementation. The coverage it reports
 (`coverageTypes`, `coverageAgents`, in `/.json` and the headers) is the one the file was built with, not the process
 configuration, and it lists no quota authorities.
+
+### A directory of stores
+
+With `REGISTRY_READ_ONLY_STORES` set to `name=sparqlUrl` pairs instead, one instance serves several registry files
+side by side. Each file is a *store*, and the instance a *directory* of them (`ReadOnlyMode.isDirectory`, `Routes`,
+`DirectoryPage`).
+
+- **A store** is served under `/r/<name>/` as a registry of its own, with everything a read-only registry serves.
+  The router puts the store's name into the routing context; the pages take their store from there
+  (`RegistryStores.forRequest`) and put the path in front of their links (`Page.base`). A name that no store has
+  answers `404`, a store whose endpoint does not answer `503`, and `/r/<name>` redirects to `/r/<name>/`.
+- **The directory** is listed as a registry, and at its root answers as a read-only one that serves its info and
+  single nanopubs, and nothing else. Lists and the stream of nanopubs only make sense for one store: counters and list
+  positions are each store's own. So `/nanopubs.jelly`, `/list/…`, `/pubkeys` and the like answer `404` there.
+  - `/` and `/.json` give `status` (`ready`), `isReadOnly`, `isDirectory` and `stores`: per store its `name`, `path`
+    (`r/<name>/`), `storeChecksum`, `setupId`, `nanopubCount`, `pubkeyCount`, coverage and `status`. A store that does
+    not answer is listed as `unavailable`, without a checksum. The headers are `Nanopub-Registry-Status: ready`,
+    `Nanopub-Registry-Read-Only: true` and `Nanopub-Registry-Directory: true`, with no setup id or load counter, and
+    an `ETag` over the list of stores: `If-None-Match` with it is answered `304`. One request so tells a follower
+    what stores there are and whether any of them changed.
+  - `/np/<artifact code>` serves the nanopub from whichever store holds it (the first listed, if several do), with
+    that store's headers and `Nanopub-Registry-Store: <name>`, or `404`. The directory answers itself and never
+    redirects. Clients that ask every registry for a nanopub by its id, as nanopub-java does, so find what the stores
+    hold without knowing about directories.
+- **Which store holds a nanopub** is told by `StoreIndex`: per store, the first 64 bits of each artifact code, sorted,
+  at 8 bytes per nanopub, built in the background from the id chain. A store whose index lacks the bits of a code is
+  not asked; one that has them is, as the bits are not the code. A store without an index yet is asked every time.
+- A `POST` anywhere answers `405`. Metrics carry a `store` tag per store.
+
+Each store needs a SPARQL endpoint of its own, as `rete serve` serves one file. The directory shares the registry
+process, its port and its listing.
 
 ### The registry file
 

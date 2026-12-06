@@ -1,6 +1,7 @@
 package com.knowledgepixels.registry;
 
 import com.knowledgepixels.registry.store.RegistryReader;
+import com.knowledgepixels.registry.store.RegistryStores;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.ext.web.RoutingContext;
 import org.apache.commons.lang.StringEscapeUtils;
@@ -20,6 +21,7 @@ public abstract class Page {
 
     private RoutingContext context;
     protected final RegistryReader reader;
+    private final String basePath;
     protected Map<String, Object> serverInfo;
 
     private String presentationFormat;
@@ -67,7 +69,14 @@ public abstract class Page {
             context.response().putHeader("Nanopub-Registry-Store-Checksum", storeChecksum);
         }
 
-        String r = context.request().path().substring(1);
+        basePath = RegistryStores.basePath(context);
+        String path = context.request().path();
+        if (!basePath.isEmpty() && path.startsWith(basePath + "/")) {
+            // A store of a directory, served under /r/<name>/: what follows is a request to
+            // that store, as it would be at the root of a registry that serves one store.
+            path = path.substring(basePath.length());
+        }
+        String r = path.substring(1);
         if (r.endsWith(".txt")) {
             presentationFormat = "text/plain";
             r = r.replaceFirst("\\.txt$", "");
@@ -90,6 +99,14 @@ public abstract class Page {
         if (serverInfo.get("setupId") == null || serverInfo.get("status") == null) {
             logger.warn("Server info incomplete for request {}: setupId={} status={}", getFullRequest(), serverInfo.get("setupId"), serverInfo.get("status"));
         }
+    }
+
+    /**
+     * The path this request's registry is served under, to put in front of the links to its
+     * pages: empty for a registry at the root, {@code /r/<name>} for a store of a directory.
+     */
+    protected String base() {
+        return basePath;
     }
 
     /**
@@ -154,7 +171,7 @@ public abstract class Page {
         println("<html><head>");
         println("<title>" + title + "</title>");
         println("<meta charset=\"utf-8\"/>");
-        println("<link rel=\"stylesheet\" href=\"/style.css\" type=\"text/css\" media=\"screen\" title=\"Stylesheet\" />");
+        println("<link rel=\"stylesheet\" href=\"" + base() + "/style.css\" type=\"text/css\" media=\"screen\" title=\"Stylesheet\" />");
         println("</head><body>");
     }
 
