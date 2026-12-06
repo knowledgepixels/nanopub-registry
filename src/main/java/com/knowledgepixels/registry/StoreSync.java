@@ -341,8 +341,11 @@ public final class StoreSync {
             }
             boolean maintenanceList = AgentFilter.isMaintenanceList(typeHash, pubkey);
             if (!maintenanceList && AgentFilter.isOverQuota(s, pubkey)) {
+                // One list that lacks something the quota has no room for settles it. The
+                // maintenance lists, which have a margin of their own, come first in the
+                // order, so none of the lists after this one is asked for.
                 stoppedAtQuota = true;
-                continue;
+                break;
             }
             AtomicBoolean full = new AtomicBoolean(false);
             Reading reading = new Reading();
