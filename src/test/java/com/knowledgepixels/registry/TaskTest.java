@@ -3551,6 +3551,27 @@ class TaskTest {
     }
 
     /**
+     * With no account to load, LOAD_FULL also has the stores of the directories among the
+     * peers looked at, for what they hold that this registry has not taken from them yet. Not
+     * while there are accounts to load.
+     */
+    @Test
+    void loadFullLooksAtTheStoresWhenItHasNothingToLoad() throws Exception {
+        seedLoadedAccountHoldingOneOfTwoNanopubs();
+        try (MockedStatic<StoreSync> stores = mockStatic(StoreSync.class)) {
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+            stores.verify(() -> StoreSync.next(any()), Mockito.times(1));
+        }
+
+        seed(Collection.ACCOUNTS.toString(), new Document("agent", "B").append("pubkey", "b".repeat(64))
+                .append("status", EntryStatus.toLoad.getValue()));
+        try (MockedStatic<StoreSync> stores = mockStatic(StoreSync.class)) {
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+            stores.verify(() -> StoreSync.next(any()), Mockito.never());
+        }
+    }
+
+    /**
      * The accounts are compared in turn, the one compared longest ago or never first, and one
      * per round at most: the next one waits, so that the comparisons are spread over the
      * interval.

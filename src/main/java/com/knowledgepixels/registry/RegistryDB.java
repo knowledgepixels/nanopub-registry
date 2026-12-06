@@ -920,7 +920,7 @@ public class RegistryDB {
     }
 
     /** Whether the given type is among the types of a nanopub, as {@link NanopubUtils#getTypes} reports them. */
-    private static boolean hasType(Set<IRI> nanopubTypes, String type) {
+    static boolean hasType(Set<IRI> nanopubTypes, String type) {
         for (IRI t : nanopubTypes) {
             if (t.stringValue().equals(type)) {
                 return true;

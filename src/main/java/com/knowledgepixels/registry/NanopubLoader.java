@@ -426,17 +426,9 @@ public class NanopubLoader {
                     EntityUtils.consumeQuietly(resp.getEntity());
                     continue;
                 }
-                Map<String, PeerList> lists = new HashMap<>();
+                Map<String, PeerList> lists;
                 try (InputStream is = resp.getEntity().getContent()) {
-                    for (JsonElement list : JsonParser.parseReader(new InputStreamReader(is, StandardCharsets.UTF_8)).getAsJsonArray()) {
-                        JsonObject l = list.getAsJsonObject();
-                        if (!l.has("type")) {
-                            continue;
-                        }
-                        JsonElement checksum = l.get("checksum");
-                        lists.put(l.get("type").getAsString(), new PeerList(listSize(l),
-                                (checksum == null || checksum.isJsonNull()) ? null : checksum.getAsString()));
-                    }
+                    lists = parsePeerLists(is);
                 }
                 listsByPeer.put(peerUrl, lists);
             } catch (IOException | RuntimeException ex) {
@@ -444,6 +436,27 @@ public class NanopubLoader {
             }
         }
         return listsByPeer;
+    }
+
+    /**
+     * Reads the lists of a pubkey from what a registry answers for {@code /list/<pubkey>.json}.
+     *
+     * @param is the answer's body
+     * @return the lists by type hash ("$" for the list of all nanopubs of the pubkey)
+     * @throws RuntimeException if it is not the JSON such an answer is made of
+     */
+    static Map<String, PeerList> parsePeerLists(InputStream is) {
+        Map<String, PeerList> lists = new HashMap<>();
+        for (JsonElement list : JsonParser.parseReader(new InputStreamReader(is, StandardCharsets.UTF_8)).getAsJsonArray()) {
+            JsonObject l = list.getAsJsonObject();
+            if (!l.has("type")) {
+                continue;
+            }
+            JsonElement checksum = l.get("checksum");
+            lists.put(l.get("type").getAsString(), new PeerList(listSize(l),
+                    (checksum == null || checksum.isJsonNull()) ? null : checksum.getAsString()));
+        }
+        return lists;
     }
 
     /**
