@@ -17,7 +17,7 @@ public class ResourcePage extends Page {
 
     public static void show(RoutingContext context, String resourceName, String resourceType) {
         ResourcePage page;
-        try (RegistryReader r = RegistryStores.get().snapshotReader()) {
+        try (RegistryReader r = RegistryStores.forRequest(context).snapshotReader()) {
             page = new ResourcePage(r, context, resourceName, resourceType);
             page.show();
         } catch (IOException ex) {

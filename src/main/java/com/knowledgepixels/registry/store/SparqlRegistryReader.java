@@ -110,6 +110,11 @@ public class SparqlRegistryReader implements RegistryReader {
     }
 
     @Override
+    public boolean hasNanopub(String artifactCode) {
+        return !select("SELECT ?c WHERE { GRAPH " + REG + " { <" + npNode(artifactCode) + "> npa:counter ?c } }").isEmpty();
+    }
+
+    @Override
     public Long maxCounter() {
         long c = longProp(registry(), "loadCounter");
         return c == 0 ? null : c;

@@ -81,6 +81,21 @@ java -cp target/nanopub-registry-*-fat.jar com.knowledgepixels.registry.readonly
 list's position and checksum chain and the counter and id chains, and checks the trust state. See the
 [design document](design.md#read-only-mode) for the file's layout.
 
+### Several files behind one address
+
+One instance can serve several registry files, each as a registry of its own under a path. Give it the files' SPARQL
+endpoints by name instead of the single one:
+
+```
+REGISTRY_READ_ONLY_STORES=one=http://rete-one:7878/sparql two=http://rete-two:7878/sparql
+```
+
+Each file, a *store*, is then served under `/r/<name>/` (`/r/one/`, `/r/two/`), with everything a read-only instance
+serves. The root is a *directory*: its info (`/.json`) lists the stores with their paths and checksums, and
+`/np/<artifact code>` serves a nanopublication from whichever store holds it. Each store needs a `rete serve` of its
+own, as that serves one file; `docker-compose.readonly.yml` has a second one commented out. Names are made of
+lower-case letters, digits and hyphens.
+
 ## Development
 
 The recommended development environment is Docker Compose too. Optional development features like remote JVM

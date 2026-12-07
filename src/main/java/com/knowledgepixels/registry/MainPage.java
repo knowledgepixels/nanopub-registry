@@ -15,7 +15,7 @@ public class MainPage extends Page {
     public static void show(RoutingContext context) {
         MainPage page;
         logger.info("Received main request: {}", context.request().path());
-        try (RegistryReader r = RegistryStores.get().snapshotReader()) {
+        try (RegistryReader r = RegistryStores.forRequest(context).snapshotReader()) {
             page = new MainPage(r, context);
             page.show();
         } catch (IOException ex) {
@@ -34,12 +34,12 @@ public class MainPage extends Page {
     /**
      * A link to a setting nanopub; a read-only registry built without one has none.
      */
-    private static String settingLink(Object settingAc) {
+    private String settingLink(Object settingAc) {
         if (settingAc == null) {
             return "none";
         }
         String s = settingAc.toString();
-        return "<a href=\"/np/" + s + "\"><code>" + (s.length() > 10 ? s.substring(0, 10) : s) + "</code></a>";
+        return "<a href=\"" + base() + "/np/" + s + "\"><code>" + (s.length() > 10 ? s.substring(0, 10) : s) + "</code></a>";
     }
 
     protected void show() throws IOException {
@@ -93,7 +93,7 @@ public class MainPage extends Page {
             // their trust state hash, so they are shown for anyone comparing registries.
             StringBuilder quotaAuthorities = new StringBuilder();
             for (String authority : RegistryInfo.quotaAuthorities()) {
-                quotaAuthorities.append(" <a href=\"/list/").append(authority).append("\"><code>").append(authority, 0, 10).append("</code></a>");
+                quotaAuthorities.append(" <a href=\"" + base() + "/list/").append(authority).append("\"><code>").append(authority, 0, 10).append("</code></a>");
             }
             println("<li><em>quotaAuthorities:</em>" + (quotaAuthorities.isEmpty() ? " none" : quotaAuthorities) + "</li>");
             println("<li><em>optionalLoadEnabled:</em> " + !"false".equals(Utils.getEnv("REGISTRY_ENABLE_OPTIONAL_LOAD", null)) + "</li>");
@@ -133,7 +133,7 @@ public class MainPage extends Page {
                 println("<p><em>(loading...)</em></p>");
             } else {
                 println("<p>Count: " + reader.pubkeyNanopubCounts().size() + "</p>");
-                println("<p><a href=\"/pubkeys\">&gt; pubkeys</a></p>");
+                println("<p><a href=\"" + base() + "/pubkeys\">&gt; pubkeys</a></p>");
             }
 
             // a read-only registry computes no trust, so the trust sections do not apply
@@ -144,7 +144,7 @@ public class MainPage extends Page {
                         println("<p><em>(loading...)</em></p>");
                     } else {
                         println("<p>Count: " + reader.agentCount() + "</p>");
-                        println("<p><a href=\"/agents\">&gt; agents</a></pi>");
+                        println("<p><a href=\"" + base() + "/agents\">&gt; agents</a></pi>");
                     }
                 }
 
@@ -153,17 +153,17 @@ public class MainPage extends Page {
                     println("<p><em>(loading...)</em></p>");
                 } else {
                     println("<p>Accounts: " + reader.accountCount() + "</p>");
-                    println("<p><a href=\"/list\">&gt; current trust state</a></pi>");
+                    println("<p><a href=\"" + base() + "/list\">&gt; current trust state</a></pi>");
                 }
 
                 println("<h3>Trust State History</h3>");
                 println("<p>Retained snapshots: " + reader.trustStateSnapshotCount() + "</p>");
-                println("<p><a href=\"/trust-state\">&gt; trust state history</a></p>");
+                println("<p><a href=\"" + base() + "/trust-state\">&gt; trust state history</a></p>");
             }
 
             println("<h3>Nanopubs</h3>");
             println("<p>Count: " + reader.nanopubCount() + "</p>");
-            println("<p><a href=\"/nanopubs\">&gt; nanopubs</a></pi>");
+            println("<p><a href=\"" + base() + "/nanopubs\">&gt; nanopubs</a></pi>");
             printHtmlFooter();
         }
     }

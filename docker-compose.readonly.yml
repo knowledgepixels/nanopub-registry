@@ -15,6 +15,9 @@ services:
       - "127.0.0.1:9293:9293"
     environment:
       - REGISTRY_READ_ONLY_SPARQL_URL=http://rete:7878/sparql
+      # To serve several files, each as a registry of its own under /r/<name>/, give them by name instead of
+      # the line above, and add a rete service per file (see the one commented out below):
+      # - REGISTRY_READ_ONLY_STORES=one=http://rete:7878/sparql two=http://rete-two:7878/sparql
       # The public URL of this instance:
       - REGISTRY_SERVICE_URL=https://url.of.this.registry.com/
     depends_on:
@@ -33,3 +36,14 @@ services:
         source: ${READONLY_DATA_DIR:-./data/readonly}
         target: /data
         read_only: true
+
+  # A second file, for REGISTRY_READ_ONLY_STORES. rete serves one file per process.
+  # rete-two:
+  #   image: ghcr.io/caviri/rete-cli:0.5.0
+  #   restart: unless-stopped
+  #   command: ["serve", "/data/registry.rete", "--bind", "0.0.0.0:7878"]
+  #   volumes:
+  #     - type: bind
+  #       source: ./data/readonly-two
+  #       target: /data
+  #       read_only: true
