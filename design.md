@@ -482,9 +482,12 @@ is a store, and the directory runs the endpoints itself.
   path on every directory that serves it, a directory that takes a copy from another can check it against its path,
   two files never clash over a name, and a URL never comes to mean other nanopubs. The hash is not the store checksum:
   two files built separately from the same nanopubs have the same store checksum and different content hashes, as
-  the builder writes the time of the build and a setupId into the file.
+  the builder writes the time of the build and a setupId into the file. A rete version that writes another format
+  makes another file of the same N-Quads too (0.5 writes `0x06`, 0.7 writes `0x08`). Two runs of rete 0.7.11 over the
+  same N-Quads gave the same content hash; two of 0.5.0 did not. `rete info` has no machine-readable output and
+  changed what it prints in 0.5.6; the hash is read from either form.
 - *Scanning.* Every `REGISTRY_READ_ONLY_STORE_SCAN_INTERVAL` seconds (default 30) the folder is looked at. A new
-  file is verified against its hash (`rete verify`, a second for the 421 MB file of the full network), and one that is
+  file is verified against its hash (`rete verify`, 14 seconds for the 380 MB file of the full network), and one that is
   not intact is not served, and not looked at again until it is another file. Then
   `rete serve <file> --bind 127.0.0.1:<free port>` is started as a child process, with updates locked behind a random
   token; once it answers, the store is listed and its index built. For a file that is gone the store is unlisted, then
@@ -589,6 +592,12 @@ All 109,487 nanopubs of registry.knowledgepixels.com, exported as one Jelly stre
 The checksum of each of its 10,629 lists equals that of the same list on the source registry, so a live registry
 comparing lists with it finds nothing to fetch. The registry itself was run from the jar without a heap limit for these
 measurements; in a container it took 1.2 GB when measured on 2026-11-03, with 102,500 nanopubs.
+
+These figures are of rete 0.5.0. With rete 0.7.11 on the same input (2026-12-07): `rete build` takes 4m24s, where
+0.5.0 took 1m55s that day, at the same peak memory (3.7 GB); `registry.rete` is 380 MB; `rete verify` takes 14
+seconds, as it checks more (0.7 seconds with 0.5.0); `rete serve` starts as fast and holds as much (0.9 seconds,
+0.4 GB before the first query). `Validate --sample 50` found no problems, in the file 0.7.11 built and in the one
+0.5.0 built, both served by 0.7.11.
 
 ### Validation
 

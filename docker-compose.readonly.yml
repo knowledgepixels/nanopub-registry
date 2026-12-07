@@ -28,7 +28,7 @@ services:
       - rete
 
   rete:
-    image: ghcr.io/caviri/rete-cli:0.5.0
+    image: ghcr.io/caviri/rete-cli:0.7.11
     restart: unless-stopped
     command: ["serve", "/data/registry.rete", "--bind", "0.0.0.0:7878"]
     ports:
@@ -43,7 +43,7 @@ services:
 
   # A second file, for REGISTRY_READ_ONLY_STORES. rete serves one file per process.
   # rete-two:
-  #   image: ghcr.io/caviri/rete-cli:0.5.0
+  #   image: ghcr.io/caviri/rete-cli:0.7.11  # the version of the rete service above
   #   restart: unless-stopped
   #   command: ["serve", "/data/registry.rete", "--bind", "0.0.0.0:7878"]
   #   volumes:

@@ -67,7 +67,9 @@ scripts/build-readonly.sh data/readonly dumps/*.trig.gz -- --setting setting.tri
 The script runs the registry's `Build` command, which verifies every nanopub (trusty artifact code, signature, size
 limits) and writes `data/readonly/registry.nq.gz`, and then `rete build` in the `ghcr.io/caviri/rete-cli` container,
 which turns that into `data/readonly/registry.rete`. Keep the `.nq.gz`: the rete format is pre-1.0, and a format change
-means re-running only the second step. `Build --help` lists the options (coverage, `--no-content-quads` for a smaller
+means re-running only the second step. The rete version is the one `readonly.Dockerfile` names (0.7, which writes
+format `0x08`). It also serves the files that rete 0.5 wrote (`0x06`), so an existing file needs no rebuild; a file
+it writes is not read by a rete before 0.7. `Build --help` lists the options (coverage, `--no-content-quads` for a smaller
 registry-only file, `--skip-verify`, batch size).
 
 Run it, and check the file through the running sidecar:
