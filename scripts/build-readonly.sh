@@ -9,6 +9,15 @@
 #
 # Needs the fat jar in target/ (./mvnw package -DskipTests) and Docker. Keep the .nq.gz:
 # the rete format is pre-1.0, and a format change means re-running only the second step.
+#
+# For a large input, both steps need to be given memory or told to do with less:
+#   JAVA_OPTS        for the first step, which keeps about 1 KB per nanopub on the heap (109,000
+#                    nanopubs build with -Xmx256m, with 113 MB in use at the end), so e.g.
+#                    JAVA_OPTS=-Xmx12g for 8 million
+#   RETE_BUILD_OPTS  further options for rete build. Without any it holds the whole graph in
+#                    memory (3.7 GB for 109,000 nanopubs); RETE_BUILD_OPTS="--memory-budget-mb 4096"
+#                    has it build within about that much, with temporary files next to the output
+#                    (measured with 1024: 1.3 GB at the peak, and 5m46s where it took 4m24s).
 set -euo pipefail
 
 # The rete version is the one readonly.Dockerfile names, so that a file is built by the version that serves it.
@@ -40,7 +49,7 @@ java ${JAVA_OPTS:-} -cp "$JAR" com.knowledgepixels.registry.readonly.Build \
 
 echo "== 2/2 building $outdir/registry.rete with $RETE_IMAGE"
 docker run --rm -v "$(cd "$outdir" && pwd):/data" "$RETE_IMAGE" \
-  build /data/registry.nq.gz -o /data/registry.rete --card --title "Nanopub Registry snapshot"
+  build /data/registry.nq.gz -o /data/registry.rete --card --title "Nanopub Registry snapshot" ${RETE_BUILD_OPTS:-}
 
 echo "== done: $(ls -la "$outdir/registry.rete" | awk '{print $5}') bytes"
 echo "   serve with: READONLY_DATA_DIR=$outdir docker compose -f docker-compose.readonly.yml up -d"
