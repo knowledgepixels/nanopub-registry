@@ -368,8 +368,36 @@ A directory among the peers is recognised by its header and followed by `StoreDi
   Nothing taken from it is undone: nanopubs stay, as published nanopubs do.
 
 A single nanopub that no live peer has is asked for at the directories too, which is how an introduction that only a
-store holds is found when an endorsement names it. Loading the lists of approved accounts from stores builds on the
-rows above and is not part of this yet.
+store holds is found when an endorsement names it.
+
+**Taking from stores** (`StoreSync`): whenever `LOAD_FULL` has no account to load, one row of `storePubkeys` that is
+due is worked through, never inside the trust calculation, so that a slow store holds up neither.
+
+- *Core lists.* A row is due if the registry keeps the core lists of its pubkey (its intro list is `loaded`, as
+  `LOAD_CORE` leaves it for a reached account) and `coreDone` is not set. The store's intro and endorsement lists are
+  compared with the registry's own, and what these lack is loaded, whatever the quota, as core lists from a live peer
+  are. Only nanopubs of the list's type, and ones that invalidate another, are taken from such a list. What is new
+  sets the trust update trigger, and the next calculation counts it; a chain of endorsements that only a store holds is
+  so followed one calculation per step.
+- *Full lists.* A row is due if its pubkey is a `loaded` account and `fullDone` is not the coverage in effect. The
+  lists are loaded in the order `LOAD_FULL` uses, with coverage and quota applied as for a live peer. If the quota
+  keeps some of it out, the row records `blockedAtQuota` and is due again once the account's quota is larger. The
+  status of the account is never changed: it is part of the published trust state, and has to come out the same on a
+  registry that got the same nanopubs from a live peer.
+- *What a list lacks.* Lists with the same checksum hold the same nanopubs, and nothing more is asked. Otherwise the
+  store's entries (`list/<pubkey>/<type>.json`) are read and compared with the registry's list: a store that holds
+  nothing new, the usual case for one built from what the network held at some point, costs no nanopub download.
+  If something is missing, the list is read from the first missing entry on (`afterChecksums` with the store's own
+  checksum of the entry before it).
+- *Done means checked.* Every answer has to be that of a read-only registry announcing the checksum the row is for; a
+  list has to be as long as the store said and go on with the nanopub asked for. Full lists are recorded as done when
+  nothing on them is missing any more, or when a pass added nothing: what is left then cannot be taken (not covered,
+  or refused). A pass has 30 seconds, as it runs on the task thread; the next one goes on from where it stopped.
+- *When it goes wrong.* A store whose answer fails or is not as it should be is left alone for ten minutes, with
+  nothing recorded, and the other stores are gone on with. Stores that are not listed any more are not asked.
+
+`LOAD_CORE`, the loading of an account in `LOAD_FULL` and the comparisons of loaded accounts never ask a store.
+Without quota enforcement, the nanopubs of pubkeys that are not approved are not taken from stores.
 
 **Not yet implemented optimizations:**
 - Per-pubkey/type position tracking for incremental sync (currently downloads full lists)
@@ -507,9 +535,11 @@ Field type legend: primary# / unique* / combined-unique** / indexed^ (all with p
       (one document per store of a directory among the peers; unlistedSince only while its directory does not list it)
       ...
     storePubkeys:
-      { store^:'https://stores.example.com/r/a/', checksum:'XyZ…', pubkey^:a83 }
-      (one document per store and pubkey it holds nanopubs of, unique; what was taken from the store for the pubkey
-      is recorded here)
+      { store^:'https://stores.example.com/r/a/', checksum:'XyZ…', pubkey^:a83, coreDone:2026-12-06T08:05:00Z,
+        fullDone:'types: all', fullDoneAt:2026-12-06T08:06:00Z, blockedAtQuota:1000 }
+      (one document per store and pubkey it holds nanopubs of, unique; coreDone once the pubkey's intro and
+      endorsement lists were taken from the store, fullDone with the coverage its other lists were taken under,
+      blockedAtQuota while the pubkey's quota keeps some of them out)
       ...
     tasks:
       { notBefore^:1710672000000, action^:CHECK_NEW }
