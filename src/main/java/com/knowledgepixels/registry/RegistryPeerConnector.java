@@ -19,6 +19,8 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static com.knowledgepixels.registry.RegistryDB.*;
@@ -31,6 +33,71 @@ public class RegistryPeerConnector {
     private RegistryPeerConnector() {}
 
     private static final Logger logger = LoggerFactory.getLogger(RegistryPeerConnector.class);
+
+    /**
+     * What a peer is, as far as syncing with it goes.
+     */
+    enum PeerKind {
+        /**
+         * A registry that takes new nanopubs, to sync with.
+         */
+        LIVE,
+        /**
+         * A read-only registry: nothing is loaded from it as a peer (issue #268).
+         */
+        READ_ONLY,
+        /**
+         * A directory of stores, followed by {@link StoreDirectories}.
+         */
+        DIRECTORY
+    }
+
+    private record KnownKind(PeerKind kind, long until) {
+    }
+
+    /**
+     * How long it is remembered that a peer is read-only or a directory, in milliseconds.
+     * Until then it is not asked again what it is, which would otherwise happen on every pass
+     * of the loading loop, about once a second.
+     */
+    static final long PEER_KIND_TTL_MS = 10 * 60 * 1000;
+
+    private static final Map<String, KnownKind> peerKinds = new ConcurrentHashMap<>();
+
+    /**
+     * What a peer is known to be, or null if it has not been asked lately.
+     */
+    static PeerKind knownKind(String peerUrl) {
+        KnownKind known = peerKinds.get(peerUrl);
+        return known == null || known.until() < System.currentTimeMillis() ? null : known.kind();
+    }
+
+    static void rememberKind(String peerUrl, PeerKind kind) {
+        peerKinds.put(peerUrl, new KnownKind(kind, System.currentTimeMillis() + PEER_KIND_TTL_MS));
+    }
+
+    /**
+     * Forgets what the peers are known to be. For tests.
+     */
+    static void forgetKinds() {
+        peerKinds.clear();
+    }
+
+    /**
+     * The peers to load lists from and to sync with: all of {@link Utils#getPeerUrls()} but
+     * the ones known to be read-only or a directory, which do not serve this registry any
+     * list. One that has not been asked lately is included; the request then tells.
+     */
+    static List<String> livePeerUrls() {
+        List<String> live = new ArrayList<>();
+        for (String peerUrl : Utils.getPeerUrls()) {
+            PeerKind kind = knownKind(peerUrl);
+            if (kind == null || kind == PeerKind.LIVE) {
+                live.add(peerUrl);
+            }
+        }
+        return live;
+    }
 
     public static void checkPeers(ClientSession s) {
         List<String> peerUrls = new ArrayList<>(Utils.getPeerUrls());
@@ -46,6 +113,13 @@ public class RegistryPeerConnector {
     }
 
     static void checkPeer(ClientSession s, String peerUrl) throws IOException {
+        PeerKind known = knownKind(peerUrl);
+        if (known == PeerKind.DIRECTORY) {
+            StoreDirectories.check(s, peerUrl);
+            return;
+        } else if (known == PeerKind.READ_ONLY) {
+            return;
+        }
         logger.info("Checking peer: {}", peerUrl);
 
         HttpResponse resp = NanopubUtils.getHttpClient().execute(new HttpHead(peerUrl));
@@ -62,11 +136,22 @@ public class RegistryPeerConnector {
             return;
         }
 
+        if (isDirectory(resp)) {
+            // A directory of stores: it serves no stream and no lists itself. What its stores
+            // hold is taken from them, each read once (see StoreDirectories). With the
+            // following of directories switched off, it is left alone like a read-only peer.
+            logger.info("Peer {} is a directory of stores{}", peerUrl, StoreDirectories.isEnabled() ? "" : "; not following it (REGISTRY_STORE_CHECK_INTERVAL is 0)");
+            rememberKind(peerUrl, PeerKind.DIRECTORY);
+            StoreDirectories.check(s, peerUrl);
+            return;
+        }
+
         if (isReadOnly(resp)) {
             // A read-only registry serves a fixed set of nanopubs built from what the network
             // held at some point, and follows nobody: it has nothing a live registry lacks, and
             // syncing with it only costs the download of all it has (issue #268).
             logger.info("Skipping peer {} because it is read-only", peerUrl);
+            rememberKind(peerUrl, PeerKind.READ_ONLY);
             return;
         }
 
@@ -257,6 +342,14 @@ public class RegistryPeerConnector {
 
     static boolean isTestInstance(HttpResponse resp) {
         return "true".equals(getHeader(resp, "Nanopub-Registry-Test-Instance"));
+    }
+
+    /**
+     * Whether a peer declares itself a directory of stores: a read-only registry that serves
+     * its info and single nanopubs, and lists the stores it hosts (see {@link StoreDirectories}).
+     */
+    static boolean isDirectory(HttpResponse resp) {
+        return "true".equals(getHeader(resp, "Nanopub-Registry-Directory"));
     }
 
     /**
