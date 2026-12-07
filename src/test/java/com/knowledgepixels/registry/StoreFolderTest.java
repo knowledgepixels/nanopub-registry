@@ -325,6 +325,60 @@ class StoreFolderTest {
     }
 
     /**
+     * rete info has no machine-readable output, and what it prints changed in 0.5.6. These
+     * are the first lines it gives for the same file in 0.5.0 and in 0.7.11.
+     */
+    @Test
+    void readsTheContentHashFromEitherFormOfReteInfo() {
+        String hash = "4c880474fc9241d38164f163d2afd590";
+        String debugDump = """
+                format version: 0x06
+                Header06 {
+                    flags: 9,
+                    content_hash: [
+                        76,
+                        136,
+                        4,
+                        116,
+                        252,
+                        146,
+                        65,
+                        211,
+                        129,
+                        100,
+                        241,
+                        99,
+                        210,
+                        175,
+                        213,
+                        144,
+                    ],
+                    file_len: 228542,
+                    root_len: 378,
+                """;
+        String summary = """
+                format version: 0x06
+                format 0x06 — 228542 bytes, content hash 4c880474fc9241d38164f163d2afd590
+                  flags        : named graphs, quad tiles graph-major
+                  front        : root 378 B at 128, card region 1631 B (card 0 B, record 1631 B), data at 2791
+                  sections     :
+                    dict-leaves             2137 + 343          digest d3542aa8bd2d8553cad3b7e2c6848f44
+                """;
+        assertEquals(hash, StoreFolder.ReteLauncher.parseContentHash(debugDump));
+        assertEquals(hash, StoreFolder.ReteLauncher.parseContentHash(summary));
+        // With --raw, 0.5.6 and later print both; they say the same.
+        assertEquals(hash, StoreFolder.ReteLauncher.parseContentHash(summary + debugDump));
+
+        // Nothing that is not a hash of 16 bytes passes for one: a section digest is not it,
+        // and neither is a list that is too short or holds something else than bytes.
+        assertNull(StoreFolder.ReteLauncher.parseContentHash("format version: 0x06\n    dict-leaves  2137 + 343  digest d3542aa8bd2d8553cad3b7e2c6848f44\n"));
+        assertNull(StoreFolder.ReteLauncher.parseContentHash("content hash 4c880474fc9241d3\n"));
+        assertNull(StoreFolder.ReteLauncher.parseContentHash("content_hash: [76, 136, 4],\n"));
+        assertNull(StoreFolder.ReteLauncher.parseContentHash("content_hash: [76, 136, 4, 116, 252, 146, 65, 211, 129, 100, 241, 99, 210, 175, 213, 300],\n"));
+        assertNull(StoreFolder.ReteLauncher.parseContentHash(""));
+    }
+
+    /**
      * With the real thing: a registry file built and served by the rete binary, started and
      * stopped by the folder. Run with {@code -Drete.binary=/path/to/rete}.
      */

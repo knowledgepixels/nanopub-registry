@@ -298,20 +298,49 @@ public final class StoreFolder implements AutoCloseable {
         @Override
         public String contentHash(Path file) throws IOException {
             run("verify", file);
-            java.util.regex.Matcher m = java.util.regex.Pattern.compile("content_hash:\\s*\\[([^\\]]*)\\]").matcher(run("info", file));
-            if (!m.find()) {
-                throw new IOException(binary + " info did not give a content hash for " + file);
+            String hash = parseContentHash(run("info", file));
+            if (hash == null) {
+                throw new IOException(binary + " info did not give a content hash of 16 bytes for " + file);
+            }
+            return hash;
+        }
+
+        // What rete info prints from 0.5.6 on: "format 0x06 — 228542 bytes, content hash 4c88…d590".
+        private static final java.util.regex.Pattern SUMMARY_HASH = java.util.regex.Pattern.compile("content hash\\s+([0-9a-f]{32})\\b");
+        // What it printed up to 0.5.5, and still prints with --raw: the header as Rust Debug
+        // output, with the hash as a list of 16 byte values.
+        private static final java.util.regex.Pattern DEBUG_HASH = java.util.regex.Pattern.compile("content_hash:\\s*\\[([^\\]]*)\\]");
+
+        /**
+         * The content hash in what {@code rete info} printed, as 32 hex characters, or null if
+         * there is none of 16 bytes in it. rete has no machine-readable output for this, and
+         * changed what it prints in 0.5.6, so both forms are read.
+         */
+        static String parseContentHash(String infoOutput) {
+            java.util.regex.Matcher summary = SUMMARY_HASH.matcher(infoOutput);
+            if (summary.find()) {
+                return summary.group(1);
+            }
+            java.util.regex.Matcher debug = DEBUG_HASH.matcher(infoOutput);
+            if (!debug.find()) {
+                return null;
             }
             StringBuilder hex = new StringBuilder();
-            for (String b : m.group(1).split(",")) {
-                if (!b.isBlank()) {
-                    hex.append(String.format("%02x", Integer.parseInt(b.trim())));
+            for (String b : debug.group(1).split(",")) {
+                if (b.isBlank()) {
+                    continue;
+                }
+                try {
+                    int value = Integer.parseInt(b.trim());
+                    if (value < 0 || value > 255) {
+                        return null;
+                    }
+                    hex.append(String.format("%02x", value));
+                } catch (NumberFormatException ex) {
+                    return null;
                 }
             }
-            if (hex.length() != 32) {
-                throw new IOException(binary + " info gave a content hash of " + hex.length() / 2 + " bytes for " + file + ", not of 16");
-            }
-            return hex.toString();
+            return hex.length() == 32 ? hex.toString() : null;
         }
 
         private String run(String command, Path file) throws IOException {
