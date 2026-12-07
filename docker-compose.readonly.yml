@@ -28,7 +28,7 @@ services:
       - rete
 
   rete:
-    image: ghcr.io/caviri/rete-cli:0.5.0
+    image: ghcr.io/caviri/rete-cli:0.7.11
     restart: unless-stopped
     command: ["serve", "/data/registry.rete", "--bind", "0.0.0.0:7878"]
     ports:
