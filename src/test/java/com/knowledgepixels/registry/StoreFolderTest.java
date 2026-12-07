@@ -52,19 +52,29 @@ class StoreFolderTest {
 
         /**
          * A hash over the bytes of the file, of the length of rete's. A file that says it is
-         * broken does not verify.
+         * no registry file has none.
          */
         @Override
         public String contentHash(Path file) throws IOException {
-            verified.add(file.getFileName().toString());
             byte[] bytes = Files.readAllBytes(file);
-            if (new String(bytes).startsWith("broken")) {
-                throw new IOException("content hash mismatch");
+            if (new String(bytes).startsWith("no registry file")) {
+                throw new IOException("bad magic");
             }
             try {
                 return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("MD5").digest(bytes));
             } catch (java.security.NoSuchAlgorithmException ex) {
                 throw new IOException(ex);
+            }
+        }
+
+        /**
+         * A file that says it is broken does not verify.
+         */
+        @Override
+        public void verify(Path file) throws IOException {
+            verified.add(file.getFileName().toString());
+            if (Files.readString(file).startsWith("broken")) {
+                throw new IOException("content hash mismatch");
             }
         }
 
@@ -106,11 +116,17 @@ class StoreFolderTest {
     private final FakeLauncher launcher = new FakeLauncher();
     private StoreFolder folder;
 
+    /**
+     * The verifications that wait to be run, for the tests that look at a store before its
+     * file is verified. The other tests have them run at once.
+     */
+    private final List<Runnable> waiting = new ArrayList<>();
+
     @BeforeEach
     void setUp() {
         TestUtils.setupFakeEnv().build();
         StoreIndex.clear();
-        folder = new StoreFolder(dir, launcher, Map.of());
+        folder = new StoreFolder(dir, launcher, Map.of(), Runnable::run);
     }
 
     @AfterEach
@@ -201,25 +217,107 @@ class StoreFolderTest {
     }
 
     /**
-     * A file that does not verify against the hash it carries, as one that was cut short on
-     * the way, is not served under that hash.
+     * A file is served before it is verified against the hash it carries, as verifying means
+     * reading all of it. One that turns out not to be intact is taken off the list and
+     * stopped.
      */
     @Test
-    void aFileThatIsNotIntactIsNotServed() throws IOException {
+    void aFileIsVerifiedWhileItIsServedAndUnlistedIfItIsNotIntact() throws IOException {
+        folder.close();
+        folder = new StoreFolder(dir, launcher, Map.of(), waiting::add);
         Files.writeString(dir.resolve("a.rete"), "broken");
         put("b.rete");
 
         folder.scan();
+        assertEquals(List.of("a", "b"), listed(), "both are served right away");
+        assertEquals(List.of(), launcher.verified);
+        assertEquals(2, waiting.size());
+        String hashOfA = hashOf("a.rete");
+        assertTrue(StoreIndex.isBuilt(hashOfA));
 
-        assertEquals(List.of("b"), listed());
-        assertEquals(List.of("b.rete"), launcher.started);
-
-        // It is not verified over and over, but once it is another file, it is looked at again.
         folder.scan();
+        assertEquals(2, waiting.size(), "a verification that waits is not asked for again");
+
+        waiting.forEach(Runnable::run);
+        assertEquals(List.of("b"), listed());
+        assertEquals(List.of("a.rete"), launcher.stopped);
+        assertFalse(StoreIndex.isBuilt(hashOfA));
+        assertEquals(Map.of("b.rete", hashOf("b.rete")), folder.served());
+
+        // It is not started and verified over and over, but once it is another file, it is
+        // looked at again.
+        folder.scan();
+        folder.scan();
+        assertEquals(List.of("a.rete", "b.rete"), launcher.started);
         assertEquals(1, launcher.verified.stream().filter("a.rete"::equals).count());
         Files.writeString(dir.resolve("a.rete"), "now intact, and of another size");
         folder.scan();
+        waiting.get(2).run();
         assertEquals(List.of("a", "b"), listed());
+        assertEquals(3, waiting.size());
+    }
+
+    /**
+     * A file that is gone or replaced by the time its verification is through leaves the
+     * stores as they are: the result is about a file that is not served any more.
+     */
+    @Test
+    void aVerificationThatComesLateChangesNothing() throws IOException {
+        folder.close();
+        folder = new StoreFolder(dir, launcher, Map.of(), waiting::add);
+        Files.writeString(dir.resolve("a.rete"), "broken");
+        Files.writeString(dir.resolve("b.rete"), "broken too");
+        folder.scan();
+
+        Files.writeString(dir.resolve("a.rete"), "replaced by a file that is intact, and of another size");
+        Files.delete(dir.resolve("b.rete"));
+        folder.scan();
+        assertEquals(List.of("a"), listed());
+        String hashOfA = hashOf("a.rete");
+
+        // The two verifications of the files as they were, which fail (b.rete is gone, which
+        // fails as well), and then the one of the new a.rete.
+        assertEquals(3, waiting.size());
+        waiting.get(0).run();
+        assertEquals(List.of("a"), listed(), "the new file is not taken off the list for what the old one was");
+        assertEquals(java.util.Set.of(hashOfA), RegistryStores.named().keySet());
+        try {
+            waiting.get(1).run();
+        } catch (RuntimeException ex) {
+            fail("a file that is gone must not make the verification throw", ex);
+        }
+        waiting.get(2).run();
+        assertEquals(List.of("a"), listed());
+        assertEquals(List.of("a.rete", "b.rete"), launcher.stopped, "only what the scans stopped");
+    }
+
+    /**
+     * A file that verified is not verified again when its store is started again.
+     */
+    @Test
+    void aFileIsVerifiedOnce() throws IOException {
+        put("a.rete");
+        folder.scan();
+        launcher.alive.put("a.rete", false);
+        folder.scan();
+
+        assertEquals(2, launcher.started.size());
+        assertEquals(List.of("a.rete"), launcher.verified);
+    }
+
+    /**
+     * What is not a registry file at all is not served, and not looked at over and over.
+     */
+    @Test
+    void aFileThatIsNoRegistryFileIsNotServed() throws IOException {
+        Files.writeString(dir.resolve("a.rete"), "no registry file");
+        put("b.rete");
+
+        folder.scan();
+        folder.scan();
+
+        assertEquals(List.of("b"), listed());
+        assertEquals(List.of("b.rete"), launcher.started);
     }
 
     @Test
@@ -298,7 +396,7 @@ class StoreFolderTest {
     void configuredStoresAreServedAlongside() throws Exception {
         folder.close();
         RegistryStore fixed = new SparqlRegistryStore(repository(build(options(2), List.of(simple(KEY2, "fixed")))), 0);
-        folder = new StoreFolder(dir, launcher, Map.of("fixed", fixed));
+        folder = new StoreFolder(dir, launcher, Map.of("fixed", fixed), Runnable::run);
         put("fixed.rete");
         put("ok-1.rete");
 
@@ -346,6 +444,10 @@ class StoreFolderTest {
         assertNull(StoreFolder.ReteLauncher.parseContentHash("content hash 4c880474fc9241d3\n"));
         assertNull(StoreFolder.ReteLauncher.parseContentHash("Header06 {\n    flags: 9,\n    content_hash: [\n        76,\n        136,\n    ],\n"));
         assertNull(StoreFolder.ReteLauncher.parseContentHash(""));
+
+        // The length on that line is the one the header states, whatever the file has.
+        assertEquals(228542, StoreFolder.ReteLauncher.parseLength(summary));
+        assertEquals(-1, StoreFolder.ReteLauncher.parseLength("format version: 0x06\n  front        : root 378 B at 128\n"));
     }
 
     /**
@@ -368,10 +470,10 @@ class StoreFolderTest {
         Files.move(built, dir.resolve("real.rete"), StandardCopyOption.ATOMIC_MOVE);
 
         folder.close();
-        folder = new StoreFolder(dir, new StoreFolder.ReteLauncher(rete, 30_000), Map.of());
+        folder = new StoreFolder(dir, new StoreFolder.ReteLauncher(rete, 30_000), Map.of(), Runnable::run);
         folder.scan();
 
-        assertEquals(List.of("real"), listed());
+        assertEquals(List.of("real"), listed(), "served, and still served after it verified");
         // The store is named by the 16 bytes that follow the magic and the format version at
         // the start of the file, which is where rete keeps the content hash.
         byte[] header = java.util.Arrays.copyOf(Files.readAllBytes(dir.resolve("real.rete")), 24);
@@ -386,18 +488,34 @@ class StoreFolderTest {
         }
         assertEquals(hash, StoreIndex.find(ac));
 
-        // Cut short, the file does not verify against the hash it carries, and is not served.
         byte[] all = Files.readAllBytes(dir.resolve("real.rete"));
-        Path cut = dir.resolve("cut.tmp");
-        Files.write(cut, java.util.Arrays.copyOf(all, all.length - 100));
-        Files.move(cut, dir.resolve("cut.rete"), StandardCopyOption.ATOMIC_MOVE);
-        folder.scan();
-        assertEquals(List.of("real"), listed());
-
         Files.delete(dir.resolve("real.rete"));
         folder.scan();
         assertEquals(List.of(), listed());
         assertNull(StoreIndex.find(ac));
+
+        // Cut short, the file still carries its hash, but not the length its header states.
+        // rete would not open it, and it is not even started.
+        Path cut = dir.resolve("cut.tmp");
+        Files.write(cut, java.util.Arrays.copyOf(all, all.length - 100));
+        Files.move(cut, dir.resolve("cut.rete"), StandardCopyOption.ATOMIC_MOVE);
+        IOException refused = assertThrows(IOException.class, () -> new StoreFolder.ReteLauncher(rete, 30_000).contentHash(dir.resolve("cut.rete")));
+        assertTrue(refused.getMessage().contains("cut short"), refused.getMessage());
+        folder.scan();
+        assertEquals(List.of(), listed());
+        Files.delete(dir.resolve("cut.rete"));
+
+        // With bytes changed inside, rete serves it, and the verification finds it out.
+        byte[] changed = all.clone();
+        for (int i = all.length / 2; i < all.length / 2 + 8; i++) {
+            changed[i] ^= (byte) 0xff;
+        }
+        Path damaged = dir.resolve("damaged.tmp");
+        Files.write(damaged, changed);
+        Files.move(damaged, dir.resolve("damaged.rete"), StandardCopyOption.ATOMIC_MOVE);
+        folder.scan();
+        assertEquals(List.of(), listed());
+        assertEquals(Map.of(), folder.served());
     }
 
 }

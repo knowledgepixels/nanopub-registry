@@ -7,6 +7,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.net.HttpURLConnection;
 import java.net.ServerSocket;
 import java.net.URI;
@@ -18,6 +19,9 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
@@ -35,8 +39,8 @@ import java.util.stream.Stream;
  * {@code REGISTRY_READ_ONLY_STORE_SCAN_INTERVAL} seconds:
  *
  * <ul>
- *   <li>a file that is new is verified against its hash, a {@code rete serve} is started for
- *       it on a port of this host's loopback, and once it answers, the store is listed;</li>
+ *   <li>for a file that is new, a {@code rete serve} is started on a port of this host's
+ *       loopback, and once it answers, the store is listed;</li>
  *   <li>for a file that is gone, the store is unlisted and its process stopped;</li>
  *   <li>a file that has another size or modification time than when it was started is
  *       treated as gone and new, and so is one whose process has died.</li>
@@ -44,9 +48,12 @@ import java.util.stream.Stream;
  *
  * <p>
  * A file must be complete when it appears under its name: put it there by renaming it, not by
- * writing to it; one that is not intact is not served. The same file under two names is
- * served once. The stores given by {@code REGISTRY_READ_ONLY_STORES} are served alongside,
- * under the names they are given.
+ * writing to it. One that has not the length its header states is not served at all. Whether
+ * a file is what its hash says is checked while it is served already, one file at a time, as
+ * that means reading all of it and takes minutes for a large one: a file that turns out not to
+ * be intact is unlisted and stopped, and not looked at again until it is another file. The
+ * same file under two names is served once. The stores given by
+ * {@code REGISTRY_READ_ONLY_STORES} are served alongside, under the names they are given.
  */
 public final class StoreFolder implements AutoCloseable {
 
@@ -79,13 +86,23 @@ public final class StoreFolder implements AutoCloseable {
     public interface Launcher {
 
         /**
-         * Checks that a file is intact, and gives the content hash it carries: what the store
-         * is named by.
+         * Gives the content hash a file carries, which is what the store is named by. This
+         * reads the start of the file only, and does not tell whether the file is intact.
          *
          * @return the hash in lower-case hex
-         * @throws IOException if the file is not a registry file, or not intact
+         * @throws IOException if the file is not a registry file
          */
         String contentHash(Path file) throws IOException;
+
+        /**
+         * Checks that a file is what the content hash it carries says. This reads the whole
+         * file, and may take long.
+         *
+         * @throws IOException            if the file is not intact
+         * @throws InterruptedIOException if the check was interrupted, which says nothing
+         *                                about the file
+         */
+        void verify(Path file) throws IOException;
 
         /**
          * Starts serving a file, and returns once it can be read from.
@@ -135,14 +152,47 @@ public final class StoreFolder implements AutoCloseable {
     private final Map<String, long[]> notIntact = new TreeMap<>();
 
     /**
+     * The files that verified, in the same way: such a file is not verified again when it is
+     * started again.
+     */
+    private final Map<String, long[]> intact = new TreeMap<>();
+
+    /**
+     * The files whose verification is waiting or under way, in the same way.
+     */
+    private final Map<String, long[]> verifying = new TreeMap<>();
+
+    private final Executor verifier;
+    private final ExecutorService ownVerifier;
+
+    /**
+     * A folder that verifies its files one at a time, on a thread of its own.
+     *
      * @param dir      the folder whose {@code .rete} files are stores
      * @param launcher what serves a file
      * @param fixed    stores that are served whatever the folder holds
      */
     public StoreFolder(Path dir, Launcher launcher, Map<String, RegistryStore> fixed) {
+        this(dir, launcher, fixed, Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "store-verifier");
+            thread.setDaemon(true);
+            return thread;
+        }), true);
+    }
+
+    /**
+     * @param verifier what runs the verification of a file that is served
+     */
+    public StoreFolder(Path dir, Launcher launcher, Map<String, RegistryStore> fixed, Executor verifier) {
+        this(dir, launcher, fixed, verifier, false);
+    }
+
+    private StoreFolder(Path dir, Launcher launcher, Map<String, RegistryStore> fixed, Executor verifier, boolean own) {
         this.dir = dir;
         this.launcher = launcher;
         this.fixed = new LinkedHashMap<>(fixed);
+        this.verifier = verifier;
+        this.ownVerifier = own ? (ExecutorService) verifier : null;
     }
 
     /**
@@ -165,6 +215,7 @@ public final class StoreFolder implements AutoCloseable {
         }
         ignored.retainAll(files.keySet());
         notIntact.keySet().retainAll(files.keySet());
+        intact.keySet().retainAll(files.keySet());
 
         boolean changed = false;
         for (String name : new ArrayList<>(running.keySet())) {
@@ -210,6 +261,7 @@ public final class StoreFolder implements AutoCloseable {
                     hash = launcher.contentHash(file.getValue());
                     notIntact.remove(fileName);
                 } catch (IOException ex) {
+                    // Not a registry file. It is not looked at again until it is another file.
                     logger.warn("Not serving {}: {}", file.getValue(), ex.getMessage());
                     notIntact.put(fileName, new long[]{size, modified});
                     continue;
@@ -227,6 +279,7 @@ public final class StoreFolder implements AutoCloseable {
                 running.put(fileName, new Running(size, modified, hash, label, served));
                 logger.info("Store {}: serving {}", hash, file.getValue());
                 changed = true;
+                verifyLater(fileName, file.getValue(), size, modified, hash);
             } catch (IOException | RuntimeException ex) {
                 logger.warn("{} could not be served: {}", file.getValue(), ex.getMessage());
             }
@@ -235,6 +288,70 @@ public final class StoreFolder implements AutoCloseable {
             publish();
         }
         StoreIndex.buildMissing();
+    }
+
+    /**
+     * Has a file that is served checked against its hash, unless that was done or is under
+     * way for this very file.
+     */
+    private void verifyLater(String fileName, Path file, long size, long modified, String hash) {
+        if (same(intact.get(fileName), size, modified) || same(verifying.get(fileName), size, modified)) {
+            return;
+        }
+        long[] check = {size, modified};
+        verifying.put(fileName, check);
+        try {
+            verifier.execute(() -> verify(fileName, file, check, hash));
+        } catch (RuntimeException ex) {
+            // Being closed: the file goes on unverified, and is not served for much longer.
+            verifying.remove(fileName, check);
+        }
+    }
+
+    private static boolean same(long[] check, long size, long modified) {
+        return check != null && check[0] == size && check[1] == modified;
+    }
+
+    /**
+     * Checks a file against its hash, and takes its store off the list if it is not intact.
+     * The check runs without the lock on the folder, so that the folder is looked at as usual
+     * meanwhile.
+     */
+    private void verify(String fileName, Path file, long[] check, String hash) {
+        String failure = null;
+        boolean interrupted = false;
+        long start = System.currentTimeMillis();
+        try {
+            launcher.verify(file);
+        } catch (InterruptedIOException ex) {
+            interrupted = true;
+        } catch (IOException | RuntimeException ex) {
+            failure = ex.getMessage();
+        }
+        synchronized (this) {
+            verifying.remove(fileName, check);
+            if (interrupted) {
+                return;
+            }
+            Running r = running.get(fileName);
+            boolean served = r != null && r.size() == check[0] && r.modified() == check[1];
+            if (failure == null) {
+                intact.put(fileName, check);
+                logger.info("Store {}: {} is intact (checked in {} s)", hash, file, (System.currentTimeMillis() - start) / 1000);
+                return;
+            }
+            notIntact.put(fileName, check);
+            if (!served) {
+                // Gone or replaced meanwhile: there is nothing of this file to take off the list.
+                logger.warn("{} is not intact: {}", file, failure);
+                return;
+            }
+            logger.warn("Store {} ({}): its file is not intact: {}; unlisting it", hash, fileName, failure);
+            running.remove(fileName);
+            publish();
+            StoreIndex.forget(hash);
+            r.served().close();
+        }
     }
 
     private void publish() {
@@ -262,6 +379,9 @@ public final class StoreFolder implements AutoCloseable {
      */
     @Override
     public synchronized void close() {
+        if (ownVerifier != null) {
+            ownVerifier.shutdownNow();
+        }
         Map<String, Running> stopping = new LinkedHashMap<>(running);
         running.clear();
         publish();
@@ -293,16 +413,49 @@ public final class StoreFolder implements AutoCloseable {
         }
 
         /**
-         * Has rete verify the file against the content hash in its header, and reads the hash.
+         * Reads the content hash from the header of the file, with rete info. A file that has
+         * another length than its header states is refused here already: rete does not open
+         * such a file, and it would be started in vain at every look at the folder.
          */
         @Override
         public String contentHash(Path file) throws IOException {
-            run("verify", file);
-            String hash = parseContentHash(run("info", file));
+            String info = run("info", file);
+            String hash = parseContentHash(info);
             if (hash == null) {
                 throw new IOException(binary + " info did not give a content hash for " + file);
             }
+            long stated = parseLength(info);
+            long actual = Files.size(file);
+            if (stated >= 0 && stated != actual) {
+                throw new IOException("it has " + actual + " bytes where its header says " + stated + " (cut short, or still being written)");
+            }
             return hash;
+        }
+
+        /**
+         * Has rete verify the file against the content hash in its header. There is no limit
+         * on the time this takes: rete reads the whole file and checks its indexes against
+         * each other, which is 14 seconds for a file of 380 MB.
+         */
+        @Override
+        public void verify(Path file) throws IOException {
+            Path output = Files.createTempFile("rete-verify", ".log");
+            try {
+                Process process = new ProcessBuilder(binary, "verify", file.toAbsolutePath().toString())
+                        .redirectErrorStream(true).redirectOutput(output.toFile()).start();
+                try {
+                    process.waitFor();
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    process.destroyForcibly();
+                    throw new InterruptedIOException("interrupted while waiting for " + binary + " verify");
+                }
+                if (process.exitValue() != 0) {
+                    throw new IOException(binary + " verify failed: " + Files.readString(output).strip());
+                }
+            } finally {
+                Files.deleteIfExists(output);
+            }
         }
 
         // "format 0x08 — 380094134 bytes, content hash d9b7…fa60": the summary line of rete info, which
@@ -316,6 +469,17 @@ public final class StoreFolder implements AutoCloseable {
         static String parseContentHash(String infoOutput) {
             java.util.regex.Matcher m = CONTENT_HASH.matcher(infoOutput);
             return m.find() ? m.group(1) : null;
+        }
+
+        private static final java.util.regex.Pattern LENGTH = java.util.regex.Pattern.compile("\\b(\\d{1,18}) bytes, content hash\\b");
+
+        /**
+         * The length of the file that its header states, as {@code rete info} prints it on the
+         * same line as the content hash, or -1 if there is none in it.
+         */
+        static long parseLength(String infoOutput) {
+            java.util.regex.Matcher m = LENGTH.matcher(infoOutput);
+            return m.find() ? Long.parseLong(m.group(1)) : -1;
         }
 
         private String run(String command, Path file) throws IOException {
