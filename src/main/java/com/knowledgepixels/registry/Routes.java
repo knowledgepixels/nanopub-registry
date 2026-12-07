@@ -13,7 +13,8 @@ import org.slf4j.LoggerFactory;
 /**
  * The routes of the read API. A registry serves it at the root. A directory of stores (see
  * {@link ReadOnlyMode}) serves it once per store, under {@code /r/<name>/}, and at the root
- * only what {@link DirectoryPage} answers.
+ * only what {@link DirectoryPage} answers. The file of a store is served by
+ * {@link StoreFilePage}.
  */
 public final class Routes {
 
@@ -55,6 +56,11 @@ public final class Routes {
      * POST anywhere is answered as on any read-only registry, and anything else is not found.
      */
     static void registerDirectory(Router router) {
+        // The file of a store, before the routes of the stores: a name with a dot in it is
+        // no store's.
+        router.routeWithRegex(HttpMethod.GET, StoreFilePage.ROUTE).handler(StoreFilePage::show);
+        router.routeWithRegex(HttpMethod.HEAD, StoreFilePage.ROUTE).handler(StoreFilePage::show);
+        router.routeWithRegex(HttpMethod.OPTIONS, StoreFilePage.ROUTE).handler(StoreFilePage::preflight);
         registerRegistry(router, "/r/:store");
         // A store's URL ends in a slash, as a registry's does: its pages link to each other
         // relative to it. Registered after the routes above, and only for the path without

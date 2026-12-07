@@ -2,6 +2,7 @@ package com.knowledgepixels.registry.store;
 
 import io.vertx.ext.web.RoutingContext;
 
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -31,6 +32,14 @@ public final class RegistryStores {
     private static volatile RegistryStore store = new MongoRegistryStore();
     private static volatile Map<String, RegistryStore> named = Map.of();
     private static volatile Map<String, String> labels = Map.of();
+    private static volatile Map<String, StoreFile> files = Map.of();
+
+    /**
+     * The file a store of a directory is served from, with the size it had when it was taken
+     * up: a file of another size is another file.
+     */
+    public record StoreFile(Path path, long size) {
+    }
 
     private RegistryStores() {
     }
@@ -59,8 +68,25 @@ public final class RegistryStores {
      * labelled with the name of the file.
      */
     public static void setNamed(Map<String, RegistryStore> stores, Map<String, String> storeLabels) {
+        setNamed(stores, storeLabels, Map.of());
+    }
+
+    /**
+     * Sets the stores of a directory, with their labels and with the files of the ones that
+     * are served from a file this registry can read, which it then offers as they are.
+     */
+    public static void setNamed(Map<String, RegistryStore> stores, Map<String, String> storeLabels, Map<String, StoreFile> storeFiles) {
         labels = Map.copyOf(storeLabels);
+        files = Map.copyOf(storeFiles);
         named = Collections.unmodifiableMap(new LinkedHashMap<>(stores));
+    }
+
+    /**
+     * The file a store of a directory is served from, or null if this registry has none for
+     * it: a store behind an endpoint that is run elsewhere.
+     */
+    public static StoreFile file(String name) {
+        return files.get(name);
     }
 
     /**

@@ -113,9 +113,39 @@ looked at every 30 seconds (`REGISTRY_READ_ONLY_STORE_SCAN_INTERVAL`): a new fil
 gone is stopped, and a file replaced by another is another store, under its own hash. Put a file in place by renaming
 it (`mv` within the same filesystem), so that it is complete when it appears; one that is cut short is not served.
 Whether a file is what its hash says is checked while it is served already (`rete verify`, which reads all of it:
-14 seconds for 380 MB), and a file that is not intact is taken off the list again. This needs the `rete` binary in
-the image, which the standard image does not have: `readonly.Dockerfile` adds it
-(`docker build -f readonly.Dockerfile -t nanopub/registry:readonly .`), or name one with `REGISTRY_RETE_BINARY`.
+14 seconds for 380 MB), and a file that is not intact is taken off the list again.
+
+The file itself is offered too, at `/r/<hash>.rete`, and range requests on it are honoured. As a rete file can be
+queried by reading parts of it, anybody can run SPARQL over a store from their side, without a SPARQL endpoint being
+open on yours (for the full network: 1.6 MB fetched for a lookup, 25 MB of 380 MB for a count over everything):
+
+```
+rete sparql-url https://url.of.this.registry.com/r/<hash>.rete 'SELECT * WHERE { GRAPH ?g { ?s ?p ?o } } LIMIT 10'
+```
+
+The answers carry CORS headers, so that such a client can also run in a browser. `REGISTRY_READ_ONLY_STORE_FILES=false`
+switches the files off. The registry does not limit how much of them is fetched; that is for the reverse proxy,
+which sees the clients' addresses. With nginx, for example:
+
+```
+limit_conn_zone $binary_remote_addr zone=storefiles:10m;   # in the http block
+
+location ~ ^/r/[0-9a-f]+\.rete$ {
+    limit_conn storefiles 8;        # connections per client address
+    limit_conn_status 429;
+    limit_rate_after 20m;           # the first 20 MB of an answer at full speed,
+    limit_rate 5m;                  # the rest at 5 MB/s per connection
+    proxy_max_temp_file_size 0;     # do not copy the file to the proxy's disk
+    proxy_pass http://localhost:9292;
+}
+```
+
+Leave `proxy_buffering` on: nginx does not apply `limit_rate` without it. The queries tried read a few hundred KB per
+request and are not slowed by this; a download of a whole file is.
+
+Serving from a folder needs the `rete` binary in the image, which the standard image does not have:
+`readonly.Dockerfile` adds it (`docker build -f readonly.Dockerfile -t nanopub/registry:readonly .`), or name one
+with `REGISTRY_RETE_BINARY`.
 
 ## Development
 

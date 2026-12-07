@@ -63,6 +63,12 @@ public final class StoreFolder implements AutoCloseable {
     public static final String SCAN_ENV = "REGISTRY_READ_ONLY_STORE_SCAN_INTERVAL";
     public static final String BINARY_ENV = "REGISTRY_RETE_BINARY";
 
+    /**
+     * Whether the files are offered as they are, next to the stores served from them (see
+     * {@link StoreFilePage}): they are, unless this is {@code false}.
+     */
+    public static final String FILES_ENV = "REGISTRY_READ_ONLY_STORE_FILES";
+
     private static final String SUFFIX = ".rete";
 
     /**
@@ -357,11 +363,16 @@ public final class StoreFolder implements AutoCloseable {
     private void publish() {
         Map<String, RegistryStore> stores = new LinkedHashMap<>(fixed);
         Map<String, String> labels = new LinkedHashMap<>();
+        Map<String, RegistryStores.StoreFile> files = new LinkedHashMap<>();
+        boolean offered = !"false".equalsIgnoreCase(Utils.getEnv(FILES_ENV, "true").trim());
         running.forEach((fileName, r) -> {
             stores.put(r.hash(), r.served().store());
             labels.put(r.hash(), r.label());
+            if (offered) {
+                files.put(r.hash(), new RegistryStores.StoreFile(dir.resolve(fileName), r.size()));
+            }
         });
-        RegistryStores.setNamed(stores, labels);
+        RegistryStores.setNamed(stores, labels, files);
     }
 
     /**
