@@ -31,6 +31,8 @@ import java.nio.file.Files;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -79,6 +81,7 @@ class NanopubLoaderRetrievalTest {
         peerUrlsField = Utils.class.getDeclaredField("peerUrls");
         peerUrlsField.setAccessible(true);
         previousPeerUrls = peerUrlsField.get(null);
+        RegistryPeerConnector.forgetKinds();
     }
 
     @AfterEach
@@ -179,6 +182,40 @@ class NanopubLoaderRetrievalTest {
             assertEquals(PEER_A + "np/" + INTRO_AC, request.getValue().getURI().toString());
             // A nanopub fetched from a peer is cached locally so the next lookup is a hit.
             dbMock.verify(() -> RegistryDB.loadNanopub(eq(s), any(Nanopub.class)));
+        }
+    }
+
+    /**
+     * A nanopub that only a store holds, such as an introduction an endorsement names, is
+     * found through the store's directory: it serves single nanopubs like a registry. It is
+     * asked after the live registries, and without following redirects, as it has no reason to
+     * send this registry elsewhere.
+     */
+    @Test
+    void retrieveNanopubAsksADirectoryAfterTheLiveRegistries() throws Exception {
+        Nanopub expected = introNanopub();
+        setPeers(PEER_B, PEER_A);
+        RegistryPeerConnector.rememberKind(PEER_B, RegistryPeerConnector.PeerKind.DIRECTORY);
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            ClientSession s = mock(ClientSession.class);
+            stubLocalStore(dbMock, s, null);
+            CloseableHttpClient client = mock(CloseableHttpClient.class);
+            CloseableHttpResponse notFound = response(404, "");
+            CloseableHttpResponse ok = response(200, introTrig());
+            when(client.execute(any(HttpUriRequest.class))).thenReturn(notFound).thenReturn(ok);
+
+            try (MockedStatic<NanopubUtils> ignored = mockHttpClient(client)) {
+                assertEquals(expected.getUri(), NanopubLoader.retrieveNanopubOnce(s, expected.getUri().stringValue()).getUri());
+            }
+
+            org.mockito.ArgumentCaptor<HttpUriRequest> requests = org.mockito.ArgumentCaptor.forClass(HttpUriRequest.class);
+            verify(client, times(2)).execute(requests.capture());
+            assertTrue(requests.getAllValues().get(0).getURI().toString().startsWith(PEER_A), "the live registry first");
+            HttpUriRequest toDirectory = requests.getAllValues().get(1);
+            assertTrue(toDirectory.getURI().toString().startsWith(PEER_B + "np/"));
+            assertFalse(((org.apache.http.client.methods.HttpRequestBase) toDirectory).getConfig().isRedirectsEnabled());
+            assertNull(((org.apache.http.client.methods.HttpRequestBase) requests.getAllValues().get(0)).getConfig(),
+                    "a live registry is asked as before");
         }
     }
 
