@@ -311,6 +311,29 @@ public class SparqlRegistryReader implements RegistryReader {
         });
     }
 
+    /**
+     * The entries of a list in the order of their positions, each with the full id of its
+     * nanopub and the hash of the pubkey that signed it: {@code position}, {@code np},
+     * {@code checksum}, {@code fullId}, {@code nanopubPubkey}. One query fetches a batch of
+     * entries, so that the validator walks a list without a query per entry. An entry whose
+     * nanopub has no record is not among them.
+     */
+    public CloseableIterator<Document> listEntriesWithNanopubs(String pubkeyHash, String typeHash) {
+        return batches(LongStream.range(0, listBatchCount(pubkeyHash, typeHash)), k -> {
+            List<Document> docs = new ArrayList<>();
+            for (BindingSet r : select("SELECT ?pos ?np ?cs ?full ?pk WHERE { GRAPH " + REG + " { <" + listBatchNode(pubkeyHash, typeHash, k)
+                    + "> npa:member ?e . ?e npa:position ?pos ; npa:npId ?np ; npa:checksum ?cs ; npa:np ?n . ?n npa:nanopub ?full ; npa:pubkey ?pk } }")) {
+                docs.add(new Document("position", SparqlRows.toJava(r.getValue("pos")))
+                        .append("np", SparqlRows.toJava(r.getValue("np")))
+                        .append("checksum", SparqlRows.toJava(r.getValue("cs")))
+                        .append("fullId", SparqlRows.toJava(r.getValue("full")))
+                        .append("nanopubPubkey", SparqlRows.toJava(r.getValue("pk"))));
+            }
+            docs.sort(Comparator.comparingLong(d -> d.getLong("position")));
+            return docs;
+        });
+    }
+
     @Override
     public Long listEntryPosition(String pubkeyHash, String typeHash, String checksum) {
         Object v = first(select("SELECT ?pos WHERE { GRAPH " + REG + " { ?e npa:checksum " + literal(checksum)

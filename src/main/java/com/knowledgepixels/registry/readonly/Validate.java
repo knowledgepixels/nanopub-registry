@@ -5,6 +5,7 @@ import com.knowledgepixels.registry.Utils;
 import com.knowledgepixels.registry.store.CloseableIterator;
 import com.knowledgepixels.registry.store.RegistryMeta;
 import com.knowledgepixels.registry.store.RegistryReader;
+import com.knowledgepixels.registry.store.SparqlRegistryReader;
 import com.knowledgepixels.registry.store.SparqlRegistryStore;
 import net.trustyuri.TrustyUriUtils;
 import org.bson.Document;
@@ -38,8 +39,17 @@ import java.util.Set;
  * java -cp nanopub-registry-VERSION-fat.jar com.knowledgepixels.registry.readonly.Validate --sparql http://localhost:7878/sparql [--sample N]
  * </pre>
  *
- * <p>{@code --sample N} verifies only every N-th nanopub's content (lists and chains are
- * always walked in full). Exit code 1 on any failure.
+ * <p>{@code --sample N} verifies only every N-th nanopub's content, and looks up only every
+ * N-th entry of each list by its checksum. The chains and the lists are always walked in
+ * full, a batch of entries a query, so the checksum of every list and that of the store are
+ * recomputed over all nanopubs whatever the sample. Exit code 1 on any failure.
+ *
+ * <p>The ids of all nanopubs are held in memory for the counter chain (an estimated 150 bytes
+ * each), so a file of millions of nanopubs needs a heap to match ({@code java -Xmx...}).
+ *
+ * <p>Against {@code rete serve} a run is several times faster with
+ * {@code java -Dhttp.keepAlive=false}: on a connection that is used again, it sends the end
+ * of an answer that does not fit one packet 40 ms late (seen with rete 0.5.0 and 0.7.11).
  */
 public class Validate {
 
@@ -78,8 +88,9 @@ public class Validate {
         ValidationReport report = new ValidationReport();
         try (RegistryReader r = store.reader()) {
             checkCounterChain(store, r, report, sample);
+            checkBlobs(store, r, report);
             checkIdChain(r, report);
-            checkLists(r, report);
+            checkLists((SparqlRegistryReader) r, report, sample);
             checkTrustState(r, report);
         }
         return report;
@@ -189,27 +200,46 @@ public class Validate {
     }
 
     private static void checkIdChain(RegistryReader r, ValidationReport report) {
-        List<String> ids = new ArrayList<>();
+        long n = 0;
+        String previous = null;
+        boolean ascending = true;
         try (CloseableIterator<String> it = r.nanopubIdsByIdAsc("")) {
             while (it.hasNext()) {
-                ids.add(it.next());
+                String id = it.next();
+                if (ascending && previous != null && previous.compareTo(id) >= 0) {
+                    report.fail("id chain is not strictly ascending at " + id);
+                    ascending = false;
+                }
+                previous = id;
+                n++;
+                report.count("id chain entries");
             }
         }
-        for (int i = 1; i < ids.size(); i++) {
-            if (ids.get(i - 1).compareTo(ids.get(i)) >= 0) {
-                report.fail("id chain is not strictly ascending at " + ids.get(i));
-                break;
-            }
-        }
-        if (ids.size() != r.nanopubCount()) {
-            report.fail("id chain lists " + ids.size() + " nanopubs, nanopubCount says " + r.nanopubCount());
-        }
-        for (int i = 0; i < ids.size(); i++) {
-            report.count("id chain entries");
+        if (n != r.nanopubCount()) {
+            report.fail("id chain lists " + n + " nanopubs, nanopubCount says " + r.nanopubCount());
         }
     }
 
-    private static void checkLists(RegistryReader r, ValidationReport report) {
+    /**
+     * Every nanopub has its TriG and its Jelly. Their content is checked for the sampled
+     * nanopubs; that they are there is checked for all, by counting them.
+     */
+    private static void checkBlobs(SparqlRegistryStore store, RegistryReader r, ValidationReport report) {
+        long count = r.nanopubCount();
+        try (RepositoryConnection c = store.repository().getConnection()) {
+            for (var blob : List.of(RegistryMeta.TRIG, RegistryMeta.JELLY)) {
+                String q = "SELECT (COUNT(DISTINCT ?n) AS ?c) WHERE { GRAPH <" + RegistryMeta.GRAPH_BLOBS + "> { ?n <" + blob + "> ?b } }";
+                try (TupleQueryResult res = c.prepareTupleQuery(q).evaluate()) {
+                    long found = res.hasNext() ? Long.parseLong(res.next().getValue("c").stringValue()) : 0;
+                    if (found != count) {
+                        report.fail(found + " nanopubs have a " + blob.getLocalName() + " blob, nanopubCount says " + count);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void checkLists(SparqlRegistryReader r, ValidationReport report, int sample) {
         // Every nanopub is on the $ list of its pubkey and on no other $ list, so the entries
         // of all $ lists together are the nanopubs of the store, each once.
         String storeChecksum = NanopubUtils.INIT_CHECKSUM;
@@ -227,31 +257,36 @@ public class Validate {
                 long expectedPos = 0;
                 String checksum = NanopubUtils.INIT_CHECKSUM;
                 report.count("lists");
-                try (CloseableIterator<Document> entries = r.listEntries(pk, type)) {
+                // The entries come a batch a query, each with the id and the pubkey of its
+                // nanopub, so that walking a list of millions of entries is thousands of
+                // queries. Only the lookup of an entry by its checksum is a query of its own,
+                // and that is what the sample thins out.
+                try (CloseableIterator<Document> entries = r.listEntriesWithNanopubs(pk, type)) {
                     while (entries.hasNext()) {
                         Document e = entries.next();
                         report.count("list entries");
                         long pos = e.getLong("position");
                         if (pos != expectedPos) {
-                            report.fail("list " + pk + "/" + type + ": position " + pos + " where " + expectedPos + " was expected");
+                            report.fail("list " + pk + "/" + type + ": position " + pos + " where " + expectedPos
+                                    + " was expected (an entry is missing, or its nanopub has no record)");
                             expectedPos = pos;
                         }
                         expectedPos++;
-                        Document np = r.getNanopub(e.getString("np"));
-                        if (np == null) {
-                            report.fail("list " + pk + "/" + type + " position " + pos + ": nanopub " + e.getString("np") + " has no record");
-                            continue;
-                        }
-                        checksum = NanopubUtils.updateXorChecksum(org.eclipse.rdf4j.model.util.Values.iri(np.getString("fullId")), checksum);
+                        var fullId = org.eclipse.rdf4j.model.util.Values.iri(e.getString("fullId"));
+                        checksum = NanopubUtils.updateXorChecksum(fullId, checksum);
                         if (!checksum.equals(e.getString("checksum"))) {
                             report.fail("list " + pk + "/" + type + " position " + pos + ": checksum chain broken");
                         }
                         if (RegistryMeta.ALL_TYPES.equals(type)) {
-                            storeChecksum = NanopubUtils.updateXorChecksum(org.eclipse.rdf4j.model.util.Values.iri(np.getString("fullId")), storeChecksum);
+                            storeChecksum = NanopubUtils.updateXorChecksum(fullId, storeChecksum);
                         }
-                        if (RegistryMeta.ALL_TYPES.equals(type) && !pk.equals(np.getString("pubkey"))) {
+                        if (RegistryMeta.ALL_TYPES.equals(type) && !pk.equals(e.getString("nanopubPubkey"))) {
                             report.fail("list " + pk + "/$ position " + pos + ": nanopub " + e.getString("np") + " is signed with another pubkey");
                         }
+                        if (pos % sample != 0) {
+                            continue;
+                        }
+                        report.count("list entries looked up");
                         Long found = r.listEntryPosition(pk, type, e.getString("checksum"));
                         if (found == null || found != pos) {
                             report.fail("list " + pk + "/" + type + " position " + pos + ": checksum lookup answers " + found);
