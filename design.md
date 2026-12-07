@@ -484,13 +484,22 @@ is a store, and the directory runs the endpoints itself.
   two files built separately from the same nanopubs have the same store checksum and different content hashes, as
   the builder writes the time of the build and a setupId into the file. A rete version that writes another format
   makes another file of the same N-Quads too (0.5 writes `0x06`, 0.7 writes `0x08`). Two runs of rete 0.7.11 over the
-  same N-Quads gave the same content hash; two of 0.5.0 did not. `rete info` has no machine-readable output: the
+  same N-Quads gave the same content hash; two of 0.5.0 did not. A run with `--memory-budget-mb` gave another one
+  than a run without. `rete info` has no machine-readable output: the
   hash is read from its summary line (`format 0x08 — … bytes, content hash …`).
-- *Scanning.* Every `REGISTRY_READ_ONLY_STORE_SCAN_INTERVAL` seconds (default 30) the folder is looked at. A new
-  file is verified against its hash (`rete verify`, 14 seconds for the 380 MB file of the full network), and one that is
-  not intact is not served, and not looked at again until it is another file. Then
-  `rete serve <file> --bind 127.0.0.1:<free port>` is started as a child process, with updates locked behind a random
-  token; once it answers, the store is listed and its index built. For a file that is gone the store is unlisted, then
+- *Scanning.* Every `REGISTRY_READ_ONLY_STORE_SCAN_INTERVAL` seconds (default 30) the folder is looked at. For a new
+  file, `rete serve <file> --bind 127.0.0.1:<free port>` is started as a child process, with updates locked behind a
+  random token; once it answers, the store is listed and its index built. A file that is cut short is not served:
+  rete does not open it, so one whose length is not the one its header states (`rete info` prints that one) is not
+  started, and not looked at again until it is another file.
+- *Verifying.* Whether a file is what its hash says takes reading all of it (`rete verify`, 14 seconds for the 380 MB
+  file of the full network, so minutes for one of tens of GB). That is done while the file is served already, one file
+  at a time and without a time limit, so that a large file is not kept off the list for it, after every restart
+  again. A file that turns out not to be intact is unlisted and stopped, and not looked at again until it is another
+  file. Until then its store answers from a damaged file. What a live registry takes from it is checked there
+  nanopub by nanopub, as from any peer, so the damage shows as lists and checksums that do not hold, not as nanopubs
+  that are wrong.
+- *Changes.* For a file that is gone the store is unlisted, then
   the process stopped. A file with another size or modification time is looked at anew, and is another store if its
   content is another; so is one whose process has died. A file that cannot be served is tried again by the next scan.
   The same file under two names is served once.
@@ -597,7 +606,8 @@ These figures are of rete 0.5.0. With rete 0.7.11 on the same input (2026-12-07)
 0.5.0 took 1m55s that day, at the same peak memory (3.7 GB); `registry.rete` is 380 MB; `rete verify` takes 14
 seconds, as it checks more (0.7 seconds with 0.5.0); `rete serve` starts as fast and holds as much (0.9 seconds,
 0.4 GB before the first query). `Validate --sample 50` found no problems, in the file 0.7.11 built and in the one
-0.5.0 built, both served by 0.7.11.
+0.5.0 built, both served by 0.7.11. With `--memory-budget-mb 1024`, `rete build` takes 5m46s at a peak of 1.3 GB,
+and the file it gives passes `rete verify` and `Validate --sample 50` as well.
 
 ### Validation
 
@@ -606,6 +616,16 @@ signature, pubkey hash) and agrees with its Jelly and content graphs; the counte
 is a contiguous chain of positions with a correct checksum chain and checksum lookups; the store checksum is the one
 the nanopubs on the `$` lists give (each nanopub is on exactly one of them), and the pubkey count is right; the trust
 state is the empty one. A file built before the store checksum was written is reported as such, and has to be rebuilt.
+
+`--sample N` is for large files. It verifies the content of every N-th nanopub only, and looks up every N-th entry of
+each list by its checksum. Everything else is done in full whatever the sample: the chains and the lists are walked a
+batch of entries a query, so every checksum chain and the store checksum are recomputed over all nanopubs, and the
+TriG and Jelly blobs are counted. The ids of all nanopubs are held in memory meanwhile.
+
+On the full network (2026-12-07, rete 0.7.11) `--sample 50` takes 12 minutes, and 1m36s when Java is started with
+`-Dhttp.keepAlive=false`: `rete serve` sends the end of an answer that does not fit one packet 40 ms late on a
+connection that is used again. Before the lists were walked in batches the same check took 18 minutes without
+keep-alive. A run without a sample, with keep-alive, was stopped after an hour, before a figure was had.
 
 ## Data Structure
 

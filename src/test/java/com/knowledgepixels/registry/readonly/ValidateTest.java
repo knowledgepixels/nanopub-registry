@@ -108,4 +108,78 @@ class ValidateTest {
         }
     }
 
+    /**
+     * With a sample, every list is still walked in full, so that its checksum chain and the
+     * store checksum are recomputed over all nanopubs. Only the nanopubs whose content is
+     * verified and the entries that are looked up by their checksum get fewer.
+     */
+    @Test
+    void aSampleStillWalksEveryList() throws Exception {
+        try (SparqlRegistryStore store = new SparqlRegistryStore(repository(model()), 0)) {
+            ValidationReport all = Validate.run(store, 1);
+            ValidationReport sampled = Validate.run(store, 1000);
+            assertTrue(sampled.ok(), sampled.toString());
+            assertEquals(all.counts().get("list entries"), sampled.counts().get("list entries"));
+            assertEquals(all.counts().get("list entries"), all.counts().get("list entries looked up"));
+            assertEquals(all.counts().get("lists"), sampled.counts().get("list entries looked up"), "the first entry of each list");
+            assertEquals(1L, sampled.counts().get("nanopubs verified"));
+        }
+        // A chain that is broken at an entry the sample does not look up is found all the same.
+        Model m = model();
+        Model tampered = new LinkedHashModel();
+        Statement last = null;
+        for (Statement st : m) {
+            if (RegistryMeta.CHECKSUM.equals(st.getPredicate())) {
+                last = st;
+            }
+        }
+        assertNotNull(last);
+        for (Statement st : m) {
+            if (st.equals(last)) {
+                tampered.add(st.getSubject(), st.getPredicate(), SimpleValueFactory.getInstance().createLiteral("bogus"), st.getContext());
+            } else {
+                tampered.add(st);
+            }
+        }
+        try (SparqlRegistryStore store = new SparqlRegistryStore(repository(tampered), 0)) {
+            ValidationReport report = Validate.run(store, 1000);
+            assertTrue(report.failures().stream().anyMatch(f -> f.contains("checksum chain broken")), report.toString());
+        }
+    }
+
+    /**
+     * A nanopub without its record, or without one of its blobs, is reported whatever the
+     * sample: the first shows as a gap in the lists it is on, the second in the count of blobs.
+     */
+    @Test
+    void aMissingRecordOrBlobIsReportedWhateverTheSample() throws Exception {
+        Nanopub intro = intro(KEY1, ALICE, "Alice", new Date());
+        Nanopub a = simple(KEY1, "a", TYPE_A);
+        Nanopub b = simple(KEY1, "b", TYPE_A);
+        Model m = build(options(2), List.of(intro, a, b));
+        var nodeOfB = RegistryMeta.npNode(net.trustyuri.TrustyUriUtils.getArtifactCode(b.getUri().stringValue()));
+
+        Model withoutRecord = new LinkedHashModel();
+        Model withoutBlob = new LinkedHashModel();
+        for (Statement st : m) {
+            boolean ofB = st.getSubject().equals(nodeOfB);
+            if (!(ofB && RegistryMeta.NANOPUB.equals(st.getPredicate()))) {
+                withoutRecord.add(st);
+            }
+            if (!(ofB && RegistryMeta.JELLY.equals(st.getPredicate()))) {
+                withoutBlob.add(st);
+            }
+        }
+        assertEquals(m.size() - 1, withoutRecord.size());
+        assertEquals(m.size() - 1, withoutBlob.size());
+        try (SparqlRegistryStore store = new SparqlRegistryStore(repository(withoutRecord), 0)) {
+            ValidationReport report = Validate.run(store, 1000);
+            assertTrue(report.failures().stream().anyMatch(f -> f.contains("its nanopub has no record") || f.contains("but the last position is")), report.toString());
+        }
+        try (SparqlRegistryStore store = new SparqlRegistryStore(repository(withoutBlob), 0)) {
+            ValidationReport report = Validate.run(store, 1000);
+            assertTrue(report.failures().stream().anyMatch(f -> f.contains("have a jelly blob")), report.toString());
+        }
+    }
+
 }
