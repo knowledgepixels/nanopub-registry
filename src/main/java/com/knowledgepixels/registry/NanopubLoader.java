@@ -313,7 +313,7 @@ public class NanopubLoader {
     public static Stream<MaybeNanopub> retrieveNanopubsFromPeers(String typeHash, String pubkeyHash, String afterChecksums) {
         // TODO Move the code of this method to nanopub-java library.
 
-        List<String> peerUrlsToTry = new ArrayList<>(Utils.getPeerUrls());
+        List<String> peerUrlsToTry = new ArrayList<>(RegistryPeerConnector.livePeerUrls());
         Collections.shuffle(peerUrlsToTry);
         if (peerUrlsToTry.isEmpty()) {
             logger.warn("No peers configured; cannot retrieve nanopub list for pubkey {} / type {}", pubkeyHash, typeHash);
@@ -411,7 +411,7 @@ public class NanopubLoader {
      * @return the lists by peer, empty if no peer answered
      */
     public static Map<String, Map<String, PeerList>> retrieveListsFromPeers(String pubkeyHash) {
-        List<String> peerUrls = new ArrayList<>(Utils.getPeerUrls());
+        List<String> peerUrls = new ArrayList<>(RegistryPeerConnector.livePeerUrls());
         Collections.shuffle(peerUrls);
         Map<String, Map<String, PeerList>> listsByPeer = new LinkedHashMap<>();
         for (String peerUrl : peerUrls) {
@@ -551,8 +551,16 @@ public class NanopubLoader {
 
     // TODO Provide this method in nanopub-java (GetNanopub)
     private static Nanopub getNanopub(String uriOrArtifactCode) {
-        List<String> peerUrls = new ArrayList<>(Utils.getPeerUrls());
+        // The live registries first, in random order, then the read-only ones and the
+        // directories of stores. Those serve single nanopubs too, and are the only ones to
+        // have a nanopub that is in a store and nowhere else, such as an introduction that an
+        // endorsement names.
+        List<String> peerUrls = new ArrayList<>(RegistryPeerConnector.livePeerUrls());
         Collections.shuffle(peerUrls);
+        List<String> otherPeerUrls = new ArrayList<>(Utils.getPeerUrls());
+        otherPeerUrls.removeAll(peerUrls);
+        Collections.shuffle(otherPeerUrls);
+        peerUrls.addAll(otherPeerUrls);
         String ac = GetNanopub.getArtifactCode(uriOrArtifactCode).toString();
         if (!ac.startsWith(RdfModule.MODULE_ID)) {
             throw new IllegalArgumentException("Not a trusty URI of type RA");
@@ -582,10 +590,17 @@ public class NanopubLoader {
         HttpGet get = null;
         // TODO Get in Jelly format:
         String getUrl = registryUrl + "np/" + artifactCode;
-        try {
-            get = new HttpGet(getUrl);
-        } catch (IllegalArgumentException ex) {
-            throw new IOException("invalid URL: " + getUrl);
+        RegistryPeerConnector.PeerKind kind = RegistryPeerConnector.knownKind(registryUrl);
+        if (kind == RegistryPeerConnector.PeerKind.DIRECTORY || kind == RegistryPeerConnector.PeerKind.READ_ONLY) {
+            // Without following redirects: a directory serves a nanopub of one of its stores
+            // itself, and has no reason to send this registry elsewhere.
+            get = StoreDirectories.get(getUrl);
+        } else {
+            try {
+                get = new HttpGet(getUrl);
+            } catch (IllegalArgumentException ex) {
+                throw new IOException("invalid URL: " + getUrl);
+            }
         }
         get.setHeader("Accept", "application/trig");
         InputStream in = null;

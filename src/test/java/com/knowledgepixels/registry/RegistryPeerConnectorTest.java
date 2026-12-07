@@ -679,6 +679,7 @@ class RegistryPeerConnectorTest {
          * and headers, and asserts that no database work happened.
          */
         private void assertPeerSkipped(int statusCode, String... headers) throws IOException {
+            RegistryPeerConnector.forgetKinds();
             try (MockedStatic<NanopubUtils> httpMock = mockStatic(NanopubUtils.class); MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
 
                 CloseableHttpClient client = mock(CloseableHttpClient.class);
@@ -723,6 +724,63 @@ class RegistryPeerConnectorTest {
                     "Nanopub-Registry-Status", "ready",
                     "Nanopub-Registry-Setup-Id", "42",
                     "Nanopub-Registry-Load-Counter", "100");
+        }
+
+        /**
+         * What a read-only peer is, is remembered: on the passes of the loading loop that
+         * follow, about one a second, it is not asked again.
+         */
+        @Test
+        void readOnlyPeerIsNotAskedAgainForAWhile() throws IOException {
+            RegistryPeerConnector.forgetKinds();
+            try (MockedStatic<NanopubUtils> httpMock = mockStatic(NanopubUtils.class)) {
+                CloseableHttpClient client = mock(CloseableHttpClient.class);
+                httpMock.when(NanopubUtils::getHttpClient).thenReturn(client);
+                CloseableHttpResponse resp = mock(CloseableHttpResponse.class);
+                when(resp.getStatusLine()).thenReturn(new BasicStatusLine(HttpVersion.HTTP_1_1, 200, "OK"));
+                when(resp.getFirstHeader("Nanopub-Registry-Read-Only")).thenReturn(new BasicHeader("Nanopub-Registry-Read-Only", "true"));
+                when(client.execute(any(HttpUriRequest.class))).thenReturn(resp);
+
+                checkPeer(mock(ClientSession.class), PEER);
+                checkPeer(mock(ClientSession.class), PEER);
+                checkPeer(mock(ClientSession.class), PEER);
+
+                verify(client, times(1)).execute(any(HttpUriRequest.class));
+                assertEquals(RegistryPeerConnector.PeerKind.READ_ONLY, RegistryPeerConnector.knownKind(PEER));
+            } finally {
+                RegistryPeerConnector.forgetKinds();
+            }
+        }
+
+        /**
+         * A directory of stores is a read-only peer that says so: it is not synced with, but
+         * handed to {@link StoreDirectories}, also on the passes that follow, where it is that
+         * class that decides whether a check is due.
+         */
+        @Test
+        void directoryPeerIsHandedToStoreDirectories() throws IOException {
+            RegistryPeerConnector.forgetKinds();
+            try (MockedStatic<NanopubUtils> httpMock = mockStatic(NanopubUtils.class);
+                 MockedStatic<StoreDirectories> directories = mockStatic(StoreDirectories.class)) {
+                CloseableHttpClient client = mock(CloseableHttpClient.class);
+                httpMock.when(NanopubUtils::getHttpClient).thenReturn(client);
+                CloseableHttpResponse resp = mock(CloseableHttpResponse.class);
+                when(resp.getStatusLine()).thenReturn(new BasicStatusLine(HttpVersion.HTTP_1_1, 200, "OK"));
+                when(resp.getFirstHeader("Nanopub-Registry-Status")).thenReturn(new BasicHeader("Nanopub-Registry-Status", "ready"));
+                when(resp.getFirstHeader("Nanopub-Registry-Read-Only")).thenReturn(new BasicHeader("Nanopub-Registry-Read-Only", "true"));
+                when(resp.getFirstHeader("Nanopub-Registry-Directory")).thenReturn(new BasicHeader("Nanopub-Registry-Directory", "true"));
+                when(client.execute(any(HttpUriRequest.class))).thenReturn(resp);
+                ClientSession s = mock(ClientSession.class);
+
+                checkPeer(s, PEER);
+                checkPeer(s, PEER);
+
+                verify(client, times(1)).execute(any(HttpUriRequest.class));
+                directories.verify(() -> StoreDirectories.check(s, PEER), times(2));
+                assertEquals(RegistryPeerConnector.PeerKind.DIRECTORY, RegistryPeerConnector.knownKind(PEER));
+            } finally {
+                RegistryPeerConnector.forgetKinds();
+            }
         }
 
         @Test

@@ -70,6 +70,10 @@ services:
 #                                          # the same publication do not all recompute at once
 #     - REGISTRY_LIST_COMPARISON_INTERVAL=86400  # Seconds between two comparisons of a loaded account's lists with the
 #                                                # peers', to take what they lack; the accounts are spread over it. 0: off
+#     - REGISTRY_STORE_CHECK_INTERVAL=600  # Seconds between two requests for the list of stores of a directory among
+#                                          # the peers (a read-only registry hosting several others). 0: not followed
+#     - REGISTRY_STORE_LIMIT=1000  # How many stores a directory may list; a longer list is refused as a whole
+#     - REGISTRY_STORE_DAILY_LIMIT=200  # How many stores of one directory are taken up within a day; the rest waits
 #     - REGISTRY_TEST_INSTANCE=true  # Set as test instance; only has an effect on DB initialization
 #     - REGISTRY_LOCAL_INSTANCE=true  # Local/private instance: accept nanopubs of type npx:ProtectedNanopub
 #                                     # (public instances reject them; do NOT enable on a public instance)

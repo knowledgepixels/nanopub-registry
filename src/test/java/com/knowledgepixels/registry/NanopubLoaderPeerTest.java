@@ -49,6 +49,7 @@ class NanopubLoaderPeerTest {
         peerUrlsField = Utils.class.getDeclaredField("peerUrls");
         peerUrlsField.setAccessible(true);
         previousPeerUrls = peerUrlsField.get(null);
+        RegistryPeerConnector.forgetKinds();
     }
 
     @AfterEach
@@ -167,6 +168,32 @@ class NanopubLoaderPeerTest {
 
             assertNull(NanopubLoader.retrieveNanopubsFromPeer(PEER_A, TYPE_HASH, PUBKEY_HASH, null));
             assertEquals(Map.of(), NanopubLoader.retrieveListsFromPeers(PUBKEY_HASH));
+        }
+    }
+
+    /**
+     * A peer that is known to be read-only, or a directory of stores, is not even asked for a
+     * list: the answer is known, and asking would cost a request per peer for every list this
+     * registry loads.
+     */
+    @Test
+    void doesNotAskPeersKnownToServeNoLists() throws Exception {
+        setPeers(PEER_A, PEER_B, PEER_C);
+        RegistryPeerConnector.rememberKind(PEER_A, RegistryPeerConnector.PeerKind.READ_ONLY);
+        RegistryPeerConnector.rememberKind(PEER_B, RegistryPeerConnector.PeerKind.DIRECTORY);
+        assertEquals(List.of(PEER_C), RegistryPeerConnector.livePeerUrls());
+        try (MockedStatic<NanopubUtils> httpMock = mockStatic(NanopubUtils.class)) {
+            CloseableHttpClient client = mock(CloseableHttpClient.class);
+            httpMock.when(NanopubUtils::getHttpClient).thenReturn(client);
+            CloseableHttpResponse live = peerResponse(200, "ready",
+                    "[{\"pubkey\": \"" + PUBKEY_HASH + "\", \"type\": \"$\", \"maxPosition\": 3, \"checksum\": \"c\"}]");
+            when(client.execute(any(HttpUriRequest.class))).thenReturn(live);
+
+            assertEquals(Map.of(PEER_C, Map.of("$", new NanopubLoader.PeerList(4, "c"))), NanopubLoader.retrieveListsFromPeers(PUBKEY_HASH));
+
+            ArgumentCaptor<HttpUriRequest> request = ArgumentCaptor.forClass(HttpUriRequest.class);
+            verify(client).execute(request.capture());
+            assertEquals(PEER_C + "list/" + PUBKEY_HASH + ".json", request.getValue().getURI().toString());
         }
     }
 
