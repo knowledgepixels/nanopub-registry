@@ -96,6 +96,24 @@ serves. The root is a *directory*: its info (`/.json`) lists the stores with the
 own, as that serves one file; `docker-compose.readonly.yml` has a second one commented out. Names are made of
 lower-case letters, digits and hyphens.
 
+For files that come and go, point the instance at a folder instead, and it starts and stops a `rete serve` per file
+itself:
+
+```
+REGISTRY_READ_ONLY_STORE_DIR=/data/stores
+```
+
+Every `.rete` file in that folder is then a store. It is served under `/r/<hash>/`, where the hash is the content
+hash that rete keeps in the file (32 hex characters, the one `rete info` and `rete verify` show), and it is listed
+with the name of the file as its label. The path so names the file itself: the same file has the same path on every
+directory that serves it, a copy can be checked against it, and two files never clash over a name. The folder is
+looked at every 30 seconds (`REGISTRY_READ_ONLY_STORE_SCAN_INTERVAL`): a new file is verified and served, one that is
+gone is stopped, and a file replaced by another is another store, under its own hash. Put a file in place by renaming
+it (`mv` within the same filesystem), so that it is complete when it appears; a file that is not intact is not
+served. This needs the `rete` binary in the image, which the standard image does not have:
+`readonly.Dockerfile` adds it (`docker build -f readonly.Dockerfile -t nanopub/registry:readonly .`), or name one with
+`REGISTRY_RETE_BINARY`.
+
 ## Development
 
 The recommended development environment is Docker Compose too. Optional development features like remote JVM

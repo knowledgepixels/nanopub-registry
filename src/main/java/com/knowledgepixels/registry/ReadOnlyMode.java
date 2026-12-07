@@ -12,9 +12,10 @@ import java.util.regex.Pattern;
  * <ul>
  *   <li>With {@code REGISTRY_READ_ONLY_SPARQL_URL} set, it serves one file, at the root, as a
  *       registry like any other.</li>
- *   <li>With {@code REGISTRY_READ_ONLY_STORES} set, it is a <em>directory</em>: it serves
- *       several files, each as a registry of its own under {@code /r/<name>/}, and at the
- *       root lists them and answers for single nanopubs from whichever of them holds one.</li>
+ *   <li>With {@code REGISTRY_READ_ONLY_STORES} set, or {@code REGISTRY_READ_ONLY_STORE_DIR}
+ *       (see {@link StoreFolder}), it is a <em>directory</em>: it serves several files, each
+ *       as a registry of its own under {@code /r/<name>/}, and at the root lists them and
+ *       answers for single nanopubs from whichever of them holds one.</li>
  * </ul>
  */
 public final class ReadOnlyMode {
@@ -44,7 +45,7 @@ public final class ReadOnlyMode {
      */
     public static boolean isDirectory() {
         String stores = Utils.getEnv(STORES_ENV, null);
-        return stores != null && !stores.isBlank();
+        return (stores != null && !stores.isBlank()) || StoreFolder.configuredDir() != null;
     }
 
     /**

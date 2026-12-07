@@ -33,6 +33,11 @@ public class MainVerticle extends AbstractVerticle {
 
     private final Logger logger = LoggerFactory.getLogger(MainVerticle.class);
 
+    /**
+     * The folder of registry files this directory serves, if it serves one.
+     */
+    private volatile StoreFolder storeFolder;
+
     @Override
     public void start(Promise<Void> startPromise) {
         HttpServer server = vertx.createHttpServer();
@@ -85,9 +90,7 @@ public class MainVerticle extends AbstractVerticle {
         } else {
             logger.debug("PrometheusMeterRegistry retrieved for metrics exposure");
         }
-        // The stores of a directory are known by name from the configuration, before they are
-        // opened below, so that each gets its own set of gauges.
-        final var collector = new MetricsCollector(metricsRegistry, directory ? ReadOnlyMode.storeUrls().keySet() : java.util.Set.of());
+        final var collector = new MetricsCollector(metricsRegistry, directory);
         metricsRouter.route("/metrics").handler(PrometheusScrapingHandler.create(metricsRegistry));
 
         Handler<RoutingContext> postHandler = c -> {
@@ -198,7 +201,16 @@ public class MainVerticle extends AbstractVerticle {
                     stores.put(name, SparqlRegistryStore.forEndpoint(url));
                 });
                 RegistryStores.setNamed(stores);
-                StoreIndex.buildMissing();
+                String storeDir = StoreFolder.configuredDir();
+                if (storeDir == null) {
+                    StoreIndex.buildMissing();
+                } else {
+                    // The registry files in a folder, each served by a rete process of its own
+                    // that is started and stopped here as the files come and go.
+                    logger.info("Read-only mode: serving the registry files in {}", storeDir);
+                    storeFolder = new StoreFolder(java.nio.file.Path.of(storeDir), new StoreFolder.ReteLauncher(), stores);
+                    storeFolder.scan();
+                }
             } else if (ReadOnlyMode.isEnabled()) {
                 // A static registry file behind a SPARQL endpoint: nothing to initialize, no
                 // tasks to run. Task is never referenced on this path, so it is not even loaded.
@@ -221,8 +233,13 @@ public class MainVerticle extends AbstractVerticle {
         if (directory) {
             // A store whose endpoint was not up yet when its index was to be built gets it
             // once it is; until then it is asked for every nanopub.
-            vertx.setPeriodic(60_000, id -> vertx.executeBlocking(() -> {
-                StoreIndex.buildMissing();
+            vertx.setPeriodic(StoreFolder.configuredDir() == null ? 60_000 : StoreFolder.scanIntervalMs(), id -> vertx.executeBlocking(() -> {
+                StoreFolder folder = storeFolder;
+                if (folder == null) {
+                    StoreIndex.buildMissing();
+                } else {
+                    folder.scan();
+                }
                 return null;
             }));
         }
@@ -231,6 +248,9 @@ public class MainVerticle extends AbstractVerticle {
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             try {
                 logger.info("Gracefully shutting down...");
+                if (storeFolder != null) {
+                    storeFolder.close();
+                }
                 RegistryStores.closeAll();
                 vertx.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
                 logger.info("Graceful shutdown completed");

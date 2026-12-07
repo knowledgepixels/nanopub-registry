@@ -454,7 +454,8 @@ side by side. Each file is a *store*, and the instance a *directory* of them (`R
   single nanopubs, and nothing else. Lists and the stream of nanopubs only make sense for one store: counters and list
   positions are each store's own. So `/nanopubs.jelly`, `/list/…`, `/pubkeys` and the like answer `404` there.
   - `/` and `/.json` give `status` (`ready`), `isReadOnly`, `isDirectory` and `stores`: per store its `name`, `path`
-    (`r/<name>/`), `storeChecksum`, `setupId`, `nanopubCount`, `pubkeyCount`, coverage and `status`. A store that does
+    (`r/<name>/`), `storeChecksum`, `setupId`, `nanopubCount`, `pubkeyCount`, coverage and `status`, and for a store
+    served from a file in a folder also `contentHash` and `label` (see below). A store that does
     not answer is listed as `unavailable`, without a checksum. The headers are `Nanopub-Registry-Status: ready`,
     `Nanopub-Registry-Read-Only: true` and `Nanopub-Registry-Directory: true`, with no setup id or load counter, and
     an `ETag` over the list of stores: `If-None-Match` with it is answered `304`. One request so tells a follower
@@ -470,6 +471,32 @@ side by side. Each file is a *store*, and the instance a *directory* of them (`R
 
 Each store needs a SPARQL endpoint of its own, as `rete serve` serves one file. The directory shares the registry
 process, its port and its listing.
+
+**Stores from a folder** (`StoreFolder`): with `REGISTRY_READ_ONLY_STORE_DIR` set, every `.rete` file in that folder
+is a store, and the directory runs the endpoints itself.
+
+- *A store is named by its file's content hash.* Rete keeps a hash over the content of a file in its header (16
+  bytes, shown by `rete info`, checked by `rete verify`), which leaves the build record out, so that rewriting that
+  record does not change it. The store is served under `/r/<hash>/` with the hash in hex, and listed with `contentHash`
+  and, as its `label`, the name of the file. A path so names a file, not a place for one: the same file has the same
+  path on every directory that serves it, a directory that takes a copy from another can check it against its path,
+  two files never clash over a name, and a URL never comes to mean other nanopubs. The hash is not the store checksum:
+  two files built separately from the same nanopubs have the same store checksum and different content hashes, as
+  the builder writes the time of the build and a setupId into the file.
+- *Scanning.* Every `REGISTRY_READ_ONLY_STORE_SCAN_INTERVAL` seconds (default 30) the folder is looked at. A new
+  file is verified against its hash (`rete verify`, a second for the 421 MB file of the full network), and one that is
+  not intact is not served, and not looked at again until it is another file. Then
+  `rete serve <file> --bind 127.0.0.1:<free port>` is started as a child process, with updates locked behind a random
+  token; once it answers, the store is listed and its index built. For a file that is gone the store is unlisted, then
+  the process stopped. A file with another size or modification time is looked at anew, and is another store if its
+  content is another; so is one whose process has died. A file that cannot be served is tried again by the next scan.
+  The same file under two names is served once.
+- A file has to be complete when it appears, so it is put in place by renaming. The stores of
+  `REGISTRY_READ_ONLY_STORES` are served alongside, under the names they are given. The binary is `rete` from the
+  path, or the one `REGISTRY_RETE_BINARY` names; the standard image does not carry it, `readonly.Dockerfile` adds it.
+
+For the 8 MB file of 2,000 nanopubs such a process idles at 11 MiB, against 1.1 GB for the full network (421 MB), so
+memory follows the data, not the number of files. What grows with the number of files is the number of processes.
 
 ### The registry file
 

@@ -29,25 +29,30 @@ public final class MetricsCollector {
         private final AtomicInteger agentCount = new AtomicInteger(0);
         private final AtomicInteger accountCount = new AtomicInteger(0);
         private final Map<ServerStatus, AtomicInteger> statusStates = new ConcurrentHashMap<>();
+        private final java.util.List<io.micrometer.core.instrument.Meter> meters = new java.util.ArrayList<>();
 
         Gauges(MeterRegistry meterRegistry, String storeName) {
             Tags tags = storeName == null ? Tags.empty() : Tags.of("store", storeName);
             // Numeric metrics
-            Gauge.builder("registry.load.counter", loadCounter, AtomicInteger::get).tags(tags).register(meterRegistry);
-            Gauge.builder("registry.nanopub.count", nanopubCount, AtomicInteger::get).tags(tags).register(meterRegistry);
-            Gauge.builder("registry.trust.state.counter", trustStateCounter, AtomicInteger::get).tags(tags).register(meterRegistry);
-            Gauge.builder("registry.agent.count", agentCount, AtomicInteger::get).tags(tags).register(meterRegistry);
-            Gauge.builder("registry.account.count", accountCount, AtomicInteger::get).tags(tags).register(meterRegistry);
+            meters.add(Gauge.builder("registry.load.counter", loadCounter, AtomicInteger::get).tags(tags).register(meterRegistry));
+            meters.add(Gauge.builder("registry.nanopub.count", nanopubCount, AtomicInteger::get).tags(tags).register(meterRegistry));
+            meters.add(Gauge.builder("registry.trust.state.counter", trustStateCounter, AtomicInteger::get).tags(tags).register(meterRegistry));
+            meters.add(Gauge.builder("registry.agent.count", agentCount, AtomicInteger::get).tags(tags).register(meterRegistry));
+            meters.add(Gauge.builder("registry.account.count", accountCount, AtomicInteger::get).tags(tags).register(meterRegistry));
 
             // Status label metrics
             for (final var status : ServerStatus.values()) {
                 AtomicInteger stateGauge = new AtomicInteger(0);
                 statusStates.put(status, stateGauge);
-                Gauge.builder("registry.server.status", stateGauge, AtomicInteger::get)
+                meters.add(Gauge.builder("registry.server.status", stateGauge, AtomicInteger::get)
                         .description("Server status (1 if current)")
                         .tags(tags.and("status", status.name()))
-                        .register(meterRegistry);
+                        .register(meterRegistry));
             }
+        }
+
+        void remove(MeterRegistry meterRegistry) {
+            meters.forEach(meterRegistry::remove);
         }
 
         void update(RegistryStore store) {
@@ -76,38 +81,38 @@ public final class MetricsCollector {
 
     }
 
+    private final MeterRegistry meterRegistry;
     private final Gauges gauges;
     private final Map<String, Gauges> storeGauges = new java.util.LinkedHashMap<>();
 
     public MetricsCollector(MeterRegistry meterRegistry) {
-        this(meterRegistry, java.util.Set.of());
+        this(meterRegistry, false);
     }
 
     /**
-     * @param storeNames the names of the stores of a directory; empty for a registry that
-     *                   serves from one store
+     * @param directory whether this registry is a directory of stores, each of which gets a
+     *                  set of gauges of its own, tagged with its name, for as long as it is
+     *                  served
      */
-    public MetricsCollector(MeterRegistry meterRegistry, java.util.Set<String> storeNames) {
-        if (storeNames.isEmpty()) {
-            gauges = new Gauges(meterRegistry, null);
-        } else {
-            gauges = null;
-            for (String name : storeNames) {
-                storeGauges.put(name, new Gauges(meterRegistry, name));
-            }
-        }
+    public MetricsCollector(MeterRegistry meterRegistry, boolean directory) {
+        this.meterRegistry = meterRegistry;
+        gauges = directory ? null : new Gauges(meterRegistry, null);
     }
 
     public void updateMetrics() {
         if (gauges != null) {
             gauges.update(RegistryStores.get());
+            return;
         }
-        storeGauges.forEach((name, g) -> {
-            RegistryStore store = RegistryStores.named().get(name);
-            if (store != null) {
-                g.update(store);
+        Map<String, RegistryStore> stores = RegistryStores.named();
+        storeGauges.entrySet().removeIf(g -> {
+            if (stores.containsKey(g.getKey())) {
+                return false;
             }
+            g.getValue().remove(meterRegistry);
+            return true;
         });
+        stores.forEach((name, store) -> storeGauges.computeIfAbsent(name, n -> new Gauges(meterRegistry, n)).update(store));
     }
 
     private Optional<Integer> extractIntegerValueFromField(RegistryReader reader, String fieldName) {

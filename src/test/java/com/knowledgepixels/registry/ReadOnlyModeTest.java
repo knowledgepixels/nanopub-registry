@@ -57,6 +57,19 @@ class ReadOnlyModeTest {
         assertEquals("http://rete-b:7878/sparql?x=y", ReadOnlyMode.storeUrls().get("b-2"));
     }
 
+    /**
+     * A folder of registry files makes a directory as well, with no store configured by name.
+     */
+    @Test
+    void aDirectoryOfTheFilesInAFolder() {
+        fakeEnv.addVariable(StoreFolder.DIR_ENV, "/data/stores").build();
+        assertTrue(ReadOnlyMode.isDirectory());
+        assertTrue(ReadOnlyMode.isEnabled());
+        assertTrue(ReadOnlyMode.storeUrls().isEmpty());
+        assertEquals("/data/stores", StoreFolder.configuredDir());
+        assertEquals(30_000, StoreFolder.scanIntervalMs());
+    }
+
     @Test
     void notADirectoryWithoutStores() {
         fakeEnv.addVariable(ReadOnlyMode.ENV, "http://rete:7878/sparql").addVariable(ReadOnlyMode.STORES_ENV, " ").build();

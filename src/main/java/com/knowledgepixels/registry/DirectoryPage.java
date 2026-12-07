@@ -63,6 +63,13 @@ public final class DirectoryPage {
             Map<String, Object> entry = new LinkedHashMap<>();
             entry.put("name", store.getKey());
             entry.put("path", "r/" + store.getKey() + "/");
+            String label = RegistryStores.label(store.getKey());
+            if (label != null) {
+                // Served from a file in a folder: named by the content hash of the file, so
+                // that the same file has the same path on every directory that serves it.
+                entry.put("label", label);
+                entry.put("contentHash", store.getKey());
+            }
             try (RegistryReader reader = store.getValue().reader()) {
                 Map<String, Object> serverInfo = reader.serverInfo();
                 entry.put("status", serverInfo.get("status"));
@@ -74,7 +81,7 @@ public final class DirectoryPage {
                 entry.put("coverageAgents", RegistryInfo.coverageAgents(serverInfo));
             } catch (RuntimeException ex) {
                 logger.warn("Store {} does not answer: {}", store.getKey(), ex.getMessage());
-                entry.keySet().retainAll(List.of("name", "path"));
+                entry.keySet().retainAll(List.of("name", "path", "label", "contentHash"));
                 entry.put("status", "unavailable");
             }
             stores.add(entry);
@@ -132,8 +139,11 @@ public final class DirectoryPage {
         s.append("<h3>Formats</h3>\n<p><a href=\"/.json\">.json</a></p>\n");
         s.append("<h3>Stores</h3>\n<ul>\n");
         for (Map<String, Object> store : stores) {
-            String name = StringEscapeUtils.escapeHtml(String.valueOf(store.get("name")));
+            String name = StringEscapeUtils.escapeHtml(String.valueOf(store.get("label") == null ? store.get("name") : store.get("label")));
             s.append("<li><a href=\"/").append(store.get("path")).append("\">").append(name).append("</a>");
+            if (store.get("label") != null) {
+                s.append(" (<code>").append(StringEscapeUtils.escapeHtml(String.valueOf(store.get("name")))).append("</code>)");
+            }
             if (store.get("storeChecksum") == null) {
                 s.append(" (").append(StringEscapeUtils.escapeHtml(String.valueOf(store.get("status")))).append(")");
             } else {
