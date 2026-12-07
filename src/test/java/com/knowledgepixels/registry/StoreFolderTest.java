@@ -325,6 +325,30 @@ class StoreFolderTest {
     }
 
     /**
+     * rete info has no machine-readable output. These are the first lines it gives for a file
+     * in 0.7.11.
+     */
+    @Test
+    void readsTheContentHashFromWhatReteInfoPrints() {
+        String summary = """
+                format version: 0x06
+                format 0x06 — 228542 bytes, content hash 4c880474fc9241d38164f163d2afd590
+                  flags        : named graphs, quad tiles graph-major
+                  front        : root 378 B at 128, card region 1631 B (card 0 B, record 1631 B), data at 2791
+                  sections     :
+                    dict-leaves             2137 + 343          digest d3542aa8bd2d8553cad3b7e2c6848f44
+                """;
+        assertEquals("4c880474fc9241d38164f163d2afd590", StoreFolder.ReteLauncher.parseContentHash(summary));
+
+        // Nothing else passes for it: not a section digest, not a hash that is cut short, and
+        // not the dump of the header that rete printed above this line before 0.5.6.
+        assertNull(StoreFolder.ReteLauncher.parseContentHash("format version: 0x06\n    dict-leaves  2137 + 343  digest d3542aa8bd2d8553cad3b7e2c6848f44\n"));
+        assertNull(StoreFolder.ReteLauncher.parseContentHash("content hash 4c880474fc9241d3\n"));
+        assertNull(StoreFolder.ReteLauncher.parseContentHash("Header06 {\n    flags: 9,\n    content_hash: [\n        76,\n        136,\n    ],\n"));
+        assertNull(StoreFolder.ReteLauncher.parseContentHash(""));
+    }
+
+    /**
      * With the real thing: a registry file built and served by the rete binary, started and
      * stopped by the folder. Run with {@code -Drete.binary=/path/to/rete}.
      */

@@ -298,20 +298,24 @@ public final class StoreFolder implements AutoCloseable {
         @Override
         public String contentHash(Path file) throws IOException {
             run("verify", file);
-            java.util.regex.Matcher m = java.util.regex.Pattern.compile("content_hash:\\s*\\[([^\\]]*)\\]").matcher(run("info", file));
-            if (!m.find()) {
+            String hash = parseContentHash(run("info", file));
+            if (hash == null) {
                 throw new IOException(binary + " info did not give a content hash for " + file);
             }
-            StringBuilder hex = new StringBuilder();
-            for (String b : m.group(1).split(",")) {
-                if (!b.isBlank()) {
-                    hex.append(String.format("%02x", Integer.parseInt(b.trim())));
-                }
-            }
-            if (hex.length() != 32) {
-                throw new IOException(binary + " info gave a content hash of " + hex.length() / 2 + " bytes for " + file + ", not of 16");
-            }
-            return hex.toString();
+            return hash;
+        }
+
+        // "format 0x08 — 380094134 bytes, content hash d9b7…fa60": the summary line of rete info, which
+        // 0.5.0 printed already, below a dump of the header that later versions leave out.
+        private static final java.util.regex.Pattern CONTENT_HASH = java.util.regex.Pattern.compile("content hash\\s+([0-9a-f]{32})\\b");
+
+        /**
+         * The content hash in what {@code rete info} printed, as 32 hex characters, or null if
+         * there is none in it. rete has no machine-readable output for this.
+         */
+        static String parseContentHash(String infoOutput) {
+            java.util.regex.Matcher m = CONTENT_HASH.matcher(infoOutput);
+            return m.find() ? m.group(1) : null;
         }
 
         private String run(String command, Path file) throws IOException {

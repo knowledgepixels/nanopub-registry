@@ -33,8 +33,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 /**
  * The real thing: a file built with the rete CLI container and served by {@code rete serve},
  * read through RDF4J's SPARQL repository the way the read-only registry does. Needs Docker
- * and network access to pull the image; runs only with {@code -Drete.image=ghcr.io/caviri/rete-cli:0.5.0}
- * (or any other tag).
+ * and network access to pull the image; runs only with {@code -Drete.image=<image>}, as CI does
+ * with the image {@code readonly.Dockerfile} names.
  */
 class ReteContainerTest {
 
