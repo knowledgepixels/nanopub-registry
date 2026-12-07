@@ -295,7 +295,7 @@ The `CHECK_NEW` task invokes `RegistryPeerConnector.checkPeers()`, which iterate
 **Preparation:**
 - Track each peer's `setupId` and `seqNum` in the `peerState` collection
 - `seqNum` is the maximum sequence number from the peer's nanopubs collection (monotonic, may have gaps due to batch allocation)
-- Peer URLs come from the `REGISTRY_PEER_URLS` environment variable
+- Peer URLs come from the `REGISTRY_PEER_URLS` environment variable, or without it from the bootstrap services of the setting
 
 **Per-peer sync steps:**
 
@@ -304,6 +304,9 @@ The `CHECK_NEW` task invokes `RegistryPeerConnector.checkPeers()`, which iterate
    read-only (`Nanopub-Registry-Read-Only: true`): such a registry serves a fixed set of nanopubs built from what the
    network held at some point, so it has nothing a live registry lacks (issue #268). The list fetches of `LOAD_CORE`
    and `LOAD_FULL` leave such peers out as well. A single nanopub may still be fetched from one by its id.
+   What such a peer is, is remembered for ten minutes (in memory), so that it is not asked again on every pass of the
+   loading loop, which comes round about once a second. A read-only peer that declares itself a directory of stores
+   (`Nanopub-Registry-Directory: true`) is followed as described under [Store directories](#store-directories).
 3. If `setupId` changed since last check, delete stored peer state and treat as new.
    A new peer is read from the start, which downloads every nanopub it holds. Under quota enforcement that brings
    little that is taken, and what it does bring is on the peer's lists, which `LOAD_FULL` loads and compares with
@@ -335,6 +338,70 @@ requests about every 96 seconds. Only peers that report checksums are compared w
 for its lists every time. The time of the last comparison is kept per pubkey in the `listComparisons` collection
 (`_id`: pubkey hash, `comparedAt`, `added`: how many nanopubs the comparison brought), apart from the accounts, which
 are rebuilt in every trust cycle. A comparison that fails is logged and does not fail the task.
+
+### Store directories
+
+A *store* is a read-only registry: a fixed set of nanopubs served from a file. It announces what it holds as one
+checksum over all its nanopubs (`Nanopub-Registry-Store-Checksum`), which only depends on which nanopubs they are. A
+*directory* hosts stores, each under a path `r/<name>/`, where the name is one the directory gives the store or the
+content hash of its file, and is itself listed as a registry: at its root it serves its
+info and single nanopubs (`np/<artifact code>`, from whichever store holds it), and nothing else. Its info
+(`/.json`) lists the stores with their paths and checksums.
+
+A directory among the peers is recognised by its header and followed by `StoreDirectories`:
+
+- Every `REGISTRY_STORE_CHECK_INTERVAL` seconds (default 600; 0 switches this off, and a directory is then left alone
+  like any read-only peer) its list of stores is requested, with the ETag of the list read last. A directory whose
+  stores have not changed costs that one request, answered without a body, however many stores it lists.
+- A store that is new, or announces another checksum than the one on record, is taken up: its pubkeys are read
+  (`pubkeys.json`), and one row per pubkey is written to `storePubkeys` (`store`, `checksum`, `pubkey`), replacing the
+  rows of its earlier checksum. The store itself is recorded in `stores` (`_id`: its URL, `directory`, `checksum`,
+  `takenAt`, `pubkeyCount`). What is taken from a store for a pubkey is recorded on that row, so it is done once: a
+  store cannot change without its checksum changing.
+- The checksum is a claim, not a proof, and only decides whether to look again. Everything is therefore kept per store
+  URL and checksum, never per checksum alone, so that a store claiming another one's checksum only keeps itself from
+  being read. The store's own answers have to announce the checksum it is listed with, or it is not taken up.
+- Bounds, as a directory is not trusted to be careful: at most `REGISTRY_STORE_LIMIT` stores (default 1000; a longer
+  list is refused as a whole), at most 100,000 pubkeys per store, paths only of the form `r/<name>/` under the
+  directory's own URL, no redirects followed, a store with a new checksum taken up at most once a day, at most
+  `REGISTRY_STORE_DAILY_LIMIT` stores of a directory taken up within a day (default 200), and at most 20 per check, the
+  rest on the passes that follow. The daily limit is what bounds a directory that names its stores by the hash of
+  their files, where every other file is another store. A store that could not be taken up is tried again at
+  the next check.
+- A store that is not listed any more keeps its rows for 30 days, so that it costs nothing if it is listed again.
+  Nothing taken from it is undone: nanopubs stay, as published nanopubs do.
+
+A single nanopub that no live peer has is asked for at the directories too, which is how an introduction that only a
+store holds is found when an endorsement names it.
+
+**Taking from stores** (`StoreSync`): whenever `LOAD_FULL` has no account to load, one row of `storePubkeys` that is
+due is worked through, never inside the trust calculation, so that a slow store holds up neither.
+
+- *Core lists.* A row is due if the registry keeps the core lists of its pubkey (its intro list is `loaded`, as
+  `LOAD_CORE` leaves it for a reached account) and `coreDone` is not set. The store's intro and endorsement lists are
+  compared with the registry's own, and what these lack is loaded, whatever the quota, as core lists from a live peer
+  are. Only nanopubs of the list's type, and ones that invalidate another, are taken from such a list. What is new
+  sets the trust update trigger, and the next calculation counts it; a chain of endorsements that only a store holds is
+  so followed one calculation per step.
+- *Full lists.* A row is due if its pubkey is a `loaded` account and `fullDone` is not the coverage in effect. The
+  lists are loaded in the order `LOAD_FULL` uses, with coverage and quota applied as for a live peer. If the quota
+  keeps some of it out, the row records `blockedAtQuota` and is due again once the account's quota is larger. The
+  status of the account is never changed: it is part of the published trust state, and has to come out the same on a
+  registry that got the same nanopubs from a live peer.
+- *What a list lacks.* Lists with the same checksum hold the same nanopubs, and nothing more is asked. Otherwise the
+  store's entries (`list/<pubkey>/<type>.json`) are read and compared with the registry's list: a store that holds
+  nothing new, the usual case for one built from what the network held at some point, costs no nanopub download.
+  If something is missing, the list is read from the first missing entry on (`afterChecksums` with the store's own
+  checksum of the entry before it).
+- *Done means checked.* Every answer has to be that of a read-only registry announcing the checksum the row is for; a
+  list has to be as long as the store said and go on with the nanopub asked for. Full lists are recorded as done when
+  nothing on them is missing any more, or when a pass added nothing: what is left then cannot be taken (not covered,
+  or refused). A pass has 30 seconds, as it runs on the task thread; the next one goes on from where it stopped.
+- *When it goes wrong.* A store whose answer fails or is not as it should be is left alone for ten minutes, with
+  nothing recorded, and the other stores are gone on with. Stores that are not listed any more are not asked.
+
+`LOAD_CORE`, the loading of an account in `LOAD_FULL` and the comparisons of loaded accounts never ask a store.
+Without quota enforcement, the nanopubs of pubkeys that are not approved are not taken from stores.
 
 **Not yet implemented optimizations:**
 - Per-pubkey/type position tracking for incremental sync (currently downloads full lists)
@@ -605,6 +672,18 @@ Field type legend: primary# / unique* / combined-unique** / indexed^ (all with p
       { id#:a83, comparedAt:2026-12-05T08:00:00Z, added:0 }
       (one document per pubkey: when the lists of a loaded account were last compared with the peers', and how many
       nanopubs that brought)
+      ...
+    stores:
+      { id#:'https://stores.example.com/r/a/', directory^:'https://stores.example.com/', checksum:'XyZ…',
+        takenAt:2026-12-06T08:00:00Z, pubkeyCount:17, unlistedSince:2026-12-07T08:00:00Z }
+      (one document per store of a directory among the peers; unlistedSince only while its directory does not list it)
+      ...
+    storePubkeys:
+      { store^:'https://stores.example.com/r/a/', checksum:'XyZ…', pubkey^:a83, coreDone:2026-12-06T08:05:00Z,
+        fullDone:'types: all', fullDoneAt:2026-12-06T08:06:00Z, blockedAtQuota:1000 }
+      (one document per store and pubkey it holds nanopubs of, unique; coreDone once the pubkey's intro and
+      endorsement lists were taken from the store, fullDone with the coverage its other lists were taken under,
+      blockedAtQuota while the pubkey's quota keeps some of them out)
       ...
     tasks:
       { notBefore^:1710672000000, action^:CHECK_NEW }

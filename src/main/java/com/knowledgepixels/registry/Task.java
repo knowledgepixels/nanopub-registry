@@ -1342,6 +1342,9 @@ public enum Task implements Serializable {
                 // With nothing to load, see whether the lists of an account that is loaded
                 // already still hold what the peers' lists hold (issue #271).
                 compareNextLoadedAccount(s);
+                // And whether a store among the peers' directories holds nanopubs of a pubkey
+                // that this registry has not taken from it yet.
+                StoreSync.next(s);
                 long delay = 100;
                 logger.info("Scheduling optional loading checks (RUN_OPTIONAL_LOAD) in {}ms", delay);
                 schedule(s, RUN_OPTIONAL_LOAD.withDelay(delay));
@@ -1718,7 +1721,7 @@ public enum Task implements Serializable {
      *                   {@link NanopubLoader#retrieveListsFromPeers} gives them
      * @return the type hashes of the lists to load, "$" for the list of all nanopubs
      */
-    private static List<String> loadOrder(ClientSession s, String pubkeyHash, Map<String, Map<String, NanopubLoader.PeerList>> peerLists) {
+    static List<String> loadOrder(ClientSession s, String pubkeyHash, Map<String, Map<String, NanopubLoader.PeerList>> peerLists) {
         List<String> typeHashes = getLoadTypeHashes(s, pubkeyHash);
         if (!AgentFilter.isQuotaEnforced() || peerLists.isEmpty()) {
             return typeHashes;
@@ -2354,7 +2357,7 @@ public enum Task implements Serializable {
         }
         try {
             long interval = listComparisonIntervalMs();
-            if (interval <= 0 || Utils.getPeerUrls().isEmpty()) {
+            if (interval <= 0 || RegistryPeerConnector.livePeerUrls().isEmpty()) {
                 nextListComparisonAt = now + 60_000;
                 return;
             }
@@ -2502,7 +2505,7 @@ public enum Task implements Serializable {
      * downloaded, which {@code full} records; a list of maintenance nanopubs is read to the end,
      * as they have a margin beyond the quota.
      */
-    private static void loadPeerList(Stream<MaybeNanopub> stream, String ph, boolean maintenanceList, AtomicBoolean full, AtomicLong totalLoaded) {
+    static void loadPeerList(Stream<MaybeNanopub> stream, String ph, boolean maintenanceList, AtomicBoolean full, AtomicLong totalLoaded) {
         NanopubLoader.loadStreamInParallel(stream.takeWhile(m -> !full.get()), np -> {
             try (ClientSession ws = RegistryDB.getClient().startSession()) {
                 if (!CoverageFilter.isCovered(ws, np)) {
