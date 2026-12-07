@@ -150,6 +150,8 @@ All responses include the following headers:
 - `Nanopub-Registry-Nanopub-Count` — approximate number of nanopubs (via `estimatedDocumentCount`)
 - `Nanopub-Registry-Load-Counter` — same as SeqNum (transition compatibility for old peers)
 - `Nanopub-Registry-Test-Instance` — `true` if this is a test instance
+- `Nanopub-Registry-Read-Only` — `true` if this registry serves a fixed registry file (see Read-only Mode)
+- `Nanopub-Registry-Store-Checksum` — only from a read-only registry: the checksum over all nanopubs it holds
 - `Nanopub-Registry-Coverage-Types` — comma-separated type hashes this registry covers (absent if all types covered)
 
 Endpoints:
@@ -472,6 +474,15 @@ arrives first, and so do the nanopubs invalidating it in turn, down a chain of v
 flagged. Invalidations across pubkeys are ignored, as in MongoDB. `StoreParityTest` checks this against MongoDB, also
 for a chain of versions arriving newest first.
 
+**The store checksum.** The root carries `npa:storeChecksum`: the artifact codes of all nanopubs of the file XORed, the
+way the checksum of a list is. It depends on the set of nanopubs alone, not on their order, the setupId or any other
+build option, so two files holding the same nanopubs announce the same checksum, and a file that holds other nanopubs
+announces another. It is served as the `Nanopub-Registry-Store-Checksum` header and as `storeChecksum` in `/.json`.
+A file cannot change, so whoever has looked at one need not look again while the checksum is the same. It is a claim of
+the file, not a proof: a reader that relies on it keeps what it learnt per URL and checksum, and still verifies every
+nanopub it takes. A live registry announces none. A hash of the rete file would not do: two builds of the same input
+differ in bytes, as the file records when it was built. The root also carries `npa:pubkeyCount`.
+
 ### Trust state
 
 A read-only registry runs no trust computation, and so publishes none: `/list`, `/agents` and `/agent` are empty, the
@@ -523,7 +534,9 @@ measurements; in a container it took 1.2 GB when measured on 2026-11-03, with 10
 
 `readonly.Validate --sparql URL` checks a served file: every nanopub's TriG re-parses, verifies (artifact code,
 signature, pubkey hash) and agrees with its Jelly and content graphs; the counter and id chains are complete; every list
-is a contiguous chain of positions with a correct checksum chain and checksum lookups; the trust state is the empty one.
+is a contiguous chain of positions with a correct checksum chain and checksum lookups; the store checksum is the one
+the nanopubs on the `$` lists give (each nanopub is on exactly one of them), and the pubkey count is right; the trust
+state is the empty one. A file built before the store checksum was written is reported as such, and has to be rebuilt.
 
 ## Data Structure
 

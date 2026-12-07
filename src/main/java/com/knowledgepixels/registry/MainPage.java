@@ -100,6 +100,9 @@ public class MainPage extends Page {
             println("<li><em>trustCalculationEnabled:</em> " + !"false".equals(Utils.getEnv("REGISTRY_ENABLE_TRUST_CALCULATION", null)) + "</li>");
             println("<li><em>localInstance:</em> " + Utils.isLocalInstance() + "</li>");
             println("<li><em>readOnly:</em> " + ReadOnlyMode.isEnabled() + "</li>");
+            if (reader.storeChecksum() != null) {
+                println("<li><em>storeChecksum:</em> <code>" + reader.storeChecksum() + "</code></li>");
+            }
             println("<li><em>status:</em> " + status + "</li>");
             println("<li><em>loadCounter:</em> " + reader.maxCounter() + "</li>");
             println("<li><em>nanopubCount:</em> " + reader.nanopubCount() + "</li>");

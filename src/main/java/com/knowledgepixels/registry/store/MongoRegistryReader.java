@@ -99,6 +99,17 @@ public class MongoRegistryReader implements RegistryReader {
     }
 
     @Override
+    public String storeChecksum() {
+        // A live registry takes new nanopubs all the time; it announces nothing fixed.
+        return null;
+    }
+
+    @Override
+    public Long pubkeyCount() {
+        return null;
+    }
+
+    @Override
     public CloseableIterator<String> nanopubIdsByCounterDesc() {
         MongoCursor<Document> c = collection(Collection.NANOPUBS.toString()).find(session)
                 .filter(new Document()).sort(descending("counter")).projection(include("_id")).cursor();

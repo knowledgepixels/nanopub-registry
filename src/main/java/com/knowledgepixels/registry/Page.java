@@ -60,6 +60,12 @@ public abstract class Page {
         context.response().putHeader("Nanopub-Registry-Coverage-Types", RegistryInfo.coverageTypes(serverInfo));
         context.response().putHeader("Nanopub-Registry-Coverage-Agents", RegistryInfo.coverageAgents(serverInfo));
         context.response().putHeader("Nanopub-Registry-Read-Only", String.valueOf(ReadOnlyMode.isEnabled()));
+        // What a store that cannot change holds, in one value: whoever has looked at it once
+        // need not look again while this stays the same. A live registry sends none.
+        String storeChecksum = reader.storeChecksum();
+        if (storeChecksum != null) {
+            context.response().putHeader("Nanopub-Registry-Store-Checksum", storeChecksum);
+        }
 
         String r = context.request().path().substring(1);
         if (r.endsWith(".txt")) {

@@ -197,6 +197,40 @@ class BuildTest {
         assertEquals(1L, longOf(m, SERVER_INFO, TRUST_STATE_COUNTER));
     }
 
+    /**
+     * The store checksum is the artifact codes of all stored nanopubs XORed: the same for the
+     * same nanopubs in any order and with any other build options, another with one nanopub
+     * more, and untouched by a duplicate or a rejected nanopub.
+     */
+    @Test
+    void announcesAChecksumOverTheSetOfNanopubs() throws Exception {
+        Nanopub a = simple(KEY1, "a", TYPE_A);
+        Nanopub b = superseding(KEY1, a, TYPE_B);
+        Nanopub c = simple(KEY2, "c", TYPE_A);
+        Nanopub d = simple(KEY2, "d");
+
+        String expected = NanopubUtils.INIT_CHECKSUM;
+        for (Nanopub np : List.of(a, b, c)) {
+            expected = NanopubUtils.updateXorChecksum(np.getUri(), expected);
+        }
+
+        Model inOrder = build(options(2), List.of(a, b, c));
+        assertEquals(expected, one(inOrder, REGISTRY, STORE_CHECKSUM).stringValue());
+        assertEquals(2, longOf(inOrder, REGISTRY, PUBKEY_COUNT));
+
+        var otherOptions = options(1000);
+        otherOptions.setupId = 7L;
+        Model otherOrder = build(otherOptions, List.of(c, b, a, a, unsigned("u")));
+        assertEquals(expected, one(otherOrder, REGISTRY, STORE_CHECKSUM).stringValue());
+
+        Model oneMore = build(options(2), List.of(a, b, c, d));
+        assertNotEquals(expected, one(oneMore, REGISTRY, STORE_CHECKSUM).stringValue());
+
+        Model empty = build(options(2), List.of());
+        assertEquals(NanopubUtils.INIT_CHECKSUM, one(empty, REGISTRY, STORE_CHECKSUM).stringValue());
+        assertEquals(0, longOf(empty, REGISTRY, PUBKEY_COUNT));
+    }
+
     @Test
     void rejectsUnsignedAndSkipsDuplicates() throws Exception {
         Nanopub a = simple(KEY1, "a", TYPE_A);
