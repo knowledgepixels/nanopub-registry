@@ -1,3 +1,19 @@
+## [1.19.0](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.18.1...nanopub-registry-1.19.0) (2026-12-06)
+
+### Features
+
+* compare the lists of loaded accounts with the peers in the background ([#271](https://github.com/knowledgepixels/nanopub-registry/issues/271)) ([1127ae0](https://github.com/knowledgepixels/nanopub-registry/commit/1127ae0b2259b6c2fe8451fdcd344c491f70bbd6)), closes [#266](https://github.com/knowledgepixels/nanopub-registry/issues/266)
+* follow a new peer from its current load counter under quota enforcement ([#267](https://github.com/knowledgepixels/nanopub-registry/issues/267)) ([528e59e](https://github.com/knowledgepixels/nanopub-registry/commit/528e59ed1d59322caf605aa276b4bad3b614dda2)), closes [#266](https://github.com/knowledgepixels/nanopub-registry/issues/266) [#271](https://github.com/knowledgepixels/nanopub-registry/issues/271)
+* leave out peers that declare themselves read-only ([#268](https://github.com/knowledgepixels/nanopub-registry/issues/268)) ([a74bd62](https://github.com/knowledgepixels/nanopub-registry/commit/a74bd62a26174e3de6c204622b465553b4f9f69d))
+
+### Bug Fixes
+
+* pass over an endorsement whose nanopub nobody serves instead of failing the trust calculation ([a0e3302](https://github.com/knowledgepixels/nanopub-registry/commit/a0e3302bf3847ff2a4c268e2ecf6f6115a44c943))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([d3b4d4b](https://github.com/knowledgepixels/nanopub-registry/commit/d3b4d4b3e4ef26bf5d794a5f8da1a7462e194d25))
+
 ## [1.18.1](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.18.0...nanopub-registry-1.18.1) (2026-12-04)
 
 ### Bug Fixes

@@ -41,9 +41,11 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import static com.knowledgepixels.registry.RegistryDB.collection;
@@ -3256,6 +3258,53 @@ class TaskTest {
         assertEquals(2, listedOnTheFullList(pubkeyHash));
         assertEquals(EntryStatus.loaded.getValue(),
                 one(Collection.ACCOUNTS.toString(), new Document("agent", "A")).getString("status"));
+    }
+
+    /**
+     * A nanopub with one statement and so the type of its predicate, signed with the given key.
+     */
+    private static Nanopub signedStatement(KeyPair key, IRI subject, IRI predicate, IRI object) throws Exception {
+        SimpleValueFactory vf = SimpleValueFactory.getInstance();
+        NanopubCreator creator = new NanopubCreator("http://example.org/statement" + System.nanoTime() + "/");
+        creator.addAssertionStatement(subject, predicate, object);
+        creator.addProvenanceStatement(vf.createIRI("http://www.w3.org/ns/prov#wasAttributedTo"), ENDORSER);
+        creator.addPubinfoStatement(vf.createIRI("http://purl.org/dc/terms/creator"), ENDORSER);
+        creator.addTimestamp(new Date());
+        return SignNanopub.signAndTransform(creator.finalizeNanopub(),
+                new TransformContext(SignatureAlgorithm.RSA, key, ENDORSER, false, false, false));
+    }
+
+    /**
+     * A retraction that the registry holds gets onto the list of all nanopubs as soon as the
+     * nanopub it retracts is listed, as its invalidator. It has a type of its own, and has to
+     * be on that list as well: it is not looked at again once it is on the list of all nanopubs.
+     */
+    @Test
+    void loadFullListsARetractionItHoldsUnderItsOwnTypeToo() throws Exception {
+        prepareLoadingCollections();
+        setStatus(ServerStatus.ready);
+        SimpleValueFactory vf = SimpleValueFactory.getInstance();
+        IRI someRelation = vf.createIRI("http://example.org/relatedTo");
+        Nanopub retracted = signedStatement(otherKey(), vf.createIRI("http://example.org/a"), someRelation, vf.createIRI("http://example.org/b"));
+        Nanopub retraction = signedStatement(otherKey(), ENDORSER, NPX.RETRACTS, retracted.getUri());
+        String pubkeyHash = Utils.getHash(RegistryDB.getPubkey(retracted));
+        // Stored in the order they were made, without being listed
+        assertTrue(RegistryDB.loadNanopub(session, retracted));
+        assertTrue(RegistryDB.loadNanopub(session, retraction));
+        seed(Collection.ACCOUNTS.toString(), new Document("agent", "A").append("pubkey", pubkeyHash)
+                .append("status", EntryStatus.toLoad.getValue()));
+        seed("lists", new Document("pubkey", pubkeyHash).append("type", "$")
+                .append("status", EntryStatus.encountered.getValue()));
+
+        Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+
+        String retractionAc = TrustyUriUtils.getArtifactCode(retraction.getUri().stringValue());
+        Set<String> listedUnder = new HashSet<>();
+        for (Document entry : collection("listEntries").find(session, new Document("pubkey", pubkeyHash).append("np", retractionAc))) {
+            listedUnder.add(entry.getString("type"));
+        }
+        assertEquals(Set.of("$", Utils.getHash(someRelation.stringValue()), Utils.getHash(NPX.RETRACTS.stringValue())), listedUnder,
+                "the retraction is on the list of all nanopubs, on the list of what it retracts, and on the list of retractions");
     }
 
     @Test
