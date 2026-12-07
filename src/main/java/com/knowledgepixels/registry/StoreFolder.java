@@ -300,47 +300,22 @@ public final class StoreFolder implements AutoCloseable {
             run("verify", file);
             String hash = parseContentHash(run("info", file));
             if (hash == null) {
-                throw new IOException(binary + " info did not give a content hash of 16 bytes for " + file);
+                throw new IOException(binary + " info did not give a content hash for " + file);
             }
             return hash;
         }
 
-        // What rete info prints from 0.5.6 on: "format 0x06 — 228542 bytes, content hash 4c88…d590".
-        private static final java.util.regex.Pattern SUMMARY_HASH = java.util.regex.Pattern.compile("content hash\\s+([0-9a-f]{32})\\b");
-        // What it printed up to 0.5.5, and still prints with --raw: the header as Rust Debug
-        // output, with the hash as a list of 16 byte values.
-        private static final java.util.regex.Pattern DEBUG_HASH = java.util.regex.Pattern.compile("content_hash:\\s*\\[([^\\]]*)\\]");
+        // "format 0x08 — 380094134 bytes, content hash d9b7…fa60": the summary line of rete info, which
+        // 0.5.0 printed already, below a dump of the header that later versions leave out.
+        private static final java.util.regex.Pattern CONTENT_HASH = java.util.regex.Pattern.compile("content hash\\s+([0-9a-f]{32})\\b");
 
         /**
          * The content hash in what {@code rete info} printed, as 32 hex characters, or null if
-         * there is none of 16 bytes in it. rete has no machine-readable output for this, and
-         * changed what it prints in 0.5.6, so both forms are read.
+         * there is none in it. rete has no machine-readable output for this.
          */
         static String parseContentHash(String infoOutput) {
-            java.util.regex.Matcher summary = SUMMARY_HASH.matcher(infoOutput);
-            if (summary.find()) {
-                return summary.group(1);
-            }
-            java.util.regex.Matcher debug = DEBUG_HASH.matcher(infoOutput);
-            if (!debug.find()) {
-                return null;
-            }
-            StringBuilder hex = new StringBuilder();
-            for (String b : debug.group(1).split(",")) {
-                if (b.isBlank()) {
-                    continue;
-                }
-                try {
-                    int value = Integer.parseInt(b.trim());
-                    if (value < 0 || value > 255) {
-                        return null;
-                    }
-                    hex.append(String.format("%02x", value));
-                } catch (NumberFormatException ex) {
-                    return null;
-                }
-            }
-            return hex.length() == 32 ? hex.toString() : null;
+            java.util.regex.Matcher m = CONTENT_HASH.matcher(infoOutput);
+            return m.find() ? m.group(1) : null;
         }
 
         private String run(String command, Path file) throws IOException {

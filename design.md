@@ -484,8 +484,8 @@ is a store, and the directory runs the endpoints itself.
   two files built separately from the same nanopubs have the same store checksum and different content hashes, as
   the builder writes the time of the build and a setupId into the file. A rete version that writes another format
   makes another file of the same N-Quads too (0.5 writes `0x06`, 0.7 writes `0x08`). Two runs of rete 0.7.11 over the
-  same N-Quads gave the same content hash; two of 0.5.0 did not. `rete info` has no machine-readable output and
-  changed what it prints in 0.5.6; the hash is read from either form.
+  same N-Quads gave the same content hash; two of 0.5.0 did not. `rete info` has no machine-readable output: the
+  hash is read from its summary line (`format 0x08 — … bytes, content hash …`).
 - *Scanning.* Every `REGISTRY_READ_ONLY_STORE_SCAN_INTERVAL` seconds (default 30) the folder is looked at. A new
   file is verified against its hash (`rete verify`, 14 seconds for the 380 MB file of the full network), and one that is
   not intact is not served, and not looked at again until it is another file. Then
