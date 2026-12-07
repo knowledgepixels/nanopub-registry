@@ -9,7 +9,7 @@
 # rete is published under the Apache License 2.0 (https://github.com/caviri/rete). The binary
 # is built for x86-64.
 
-FROM ghcr.io/caviri/rete-cli:0.5.0 AS rete
+FROM ghcr.io/caviri/rete-cli:0.5.7 AS rete
 
 FROM nanopub/registry:latest
 
