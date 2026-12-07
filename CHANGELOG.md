@@ -1,3 +1,56 @@
+## [1.20.0](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.19.0...nanopub-registry-1.20.0) (2026-12-07)
+
+### Features
+
+* a directory serves the registry files in a folder, starting rete per file itself ([e925262](https://github.com/knowledgepixels/nanopub-registry/commit/e9252621097176f21365269e0e6b3826d412e117))
+* a read-only registry announces a checksum over all its nanopubs ([aba8361](https://github.com/knowledgepixels/nanopub-registry/commit/aba8361c3a391be53ea6cd4b30b6df5f4d84e93a))
+* follow directories of stores among the peers ([5285587](https://github.com/knowledgepixels/nanopub-registry/commit/5285587e19ee1af7450ad10b538eafb5ee010454))
+* limit how many stores of a directory are taken up within a day ([5842f10](https://github.com/knowledgepixels/nanopub-registry/commit/5842f107a7663ceb5558f39f09f3e796bfefc138))
+* name the stores of a folder by the content hash of their file ([7d306af](https://github.com/knowledgepixels/nanopub-registry/commit/7d306af80bab00ceb915b43907c40f32ce07c9dd))
+* offer the file of a store, with range requests, for SPARQL on the client's side ([a3c9d83](https://github.com/knowledgepixels/nanopub-registry/commit/a3c9d831788c1db8236251f48080f79f7601380d))
+* one read-only instance serves several registry files as a directory of stores ([93d7139](https://github.com/knowledgepixels/nanopub-registry/commit/93d71396207df1035e27085a38afdf94343ebda2))
+* pubkeys navigation on the HTML pages, measurements of the full network ([9d6e8c1](https://github.com/knowledgepixels/nanopub-registry/commit/9d6e8c10395e9b61e0e759803c31652e728560c8))
+* publish an empty trust state from a read-only registry ([7961b49](https://github.com/knowledgepixels/nanopub-registry/commit/7961b49348b27dc154ed0028f75df7957aee92d2))
+* read-only registry mode served from a static rete file ([#202](https://github.com/knowledgepixels/nanopub-registry/issues/202)) ([5168ef9](https://github.com/knowledgepixels/nanopub-registry/commit/5168ef932869f85a044ba55cfeca15648d268bd9))
+* take from the stores of a directory what this registry lacks ([9a7423f](https://github.com/knowledgepixels/nanopub-registry/commit/9a7423fb254e23d560b9f3b8c7432fbfc5ac4889))
+* validate lists a batch per query, and sample only the single lookups ([28a1d01](https://github.com/knowledgepixels/nanopub-registry/commit/28a1d01238b8099802ffd7454add0978a0e504e8))
+* verify a store file while it is served, not before ([8a09a25](https://github.com/knowledgepixels/nanopub-registry/commit/8a09a25d610e6c148c69b99654bceae1c823e052))
+
+### Dependency updates
+
+* **deps:** update ghcr.io/caviri/rete-cli docker tag to v0.7.11 ([ca567e9](https://github.com/knowledgepixels/nanopub-registry/commit/ca567e91ebc9f382b7cf3accddad4ae141975a1f))
+
+### Bug Fixes
+
+* put a nanopub that joins the list of all nanopubs as an invalidator on the lists of its own types ([b80c094](https://github.com/knowledgepixels/nanopub-registry/commit/b80c094818d849f351dc2b75211d2f1c8100d052))
+* put the versions that replace a nanopub on its lists down the whole chain ([14411ad](https://github.com/knowledgepixels/nanopub-registry/commit/14411ade805932489bbaff6ccba12934942e0a9d))
+* read the content hash of a store file from what rete info prints since 0.5.6 ([80aba95](https://github.com/knowledgepixels/nanopub-registry/commit/80aba95665a973ab4a5763b903338654af95e95d))
+* trust state hash and coverage of a read-only registry as on main ([eb6af7b](https://github.com/knowledgepixels/nanopub-registry/commit/eb6af7b2807d4ae1516a8d80cec6025421ce1b3f)), closes [#223](https://github.com/knowledgepixels/nanopub-registry/issues/223)
+
+### Documentation
+
+* live registries leave out read-only peers ([#268](https://github.com/knowledgepixels/nanopub-registry/issues/268) is merged) ([1a12044](https://github.com/knowledgepixels/nanopub-registry/commit/1a120440f96fd6ff8cfe007df360a582986f377a))
+* measurements on the full network repeated after the update to main ([82d5732](https://github.com/knowledgepixels/nanopub-registry/commit/82d5732711f022624af65b2004f71931de2f88dc))
+
+### Performance improvements
+
+* stop asking a store for more lists once the quota has settled a pass ([e81388b](https://github.com/knowledgepixels/nanopub-registry/commit/e81388b728ee9ce27a93884afcaf534fb044c2f4))
+
+### Build and continuous integration
+
+* **deps:** update dependency com.google.cloud.tools:jib-maven-plugin to v3.5.3 ([#263](https://github.com/knowledgepixels/nanopub-registry/issues/263)) ([23435c9](https://github.com/knowledgepixels/nanopub-registry/commit/23435c9996d1959fe4e9d9d757eed42d0d1201ad))
+* pass options to rete build, for inputs that do not fit in memory ([7705756](https://github.com/knowledgepixels/nanopub-registry/commit/7705756bc1d6cb075164c8da1e798f8881377ecd))
+* run the tests that need rete, against the version readonly.Dockerfile names ([0342dac](https://github.com/knowledgepixels/nanopub-registry/commit/0342dac2cb8ee440c8f9ccfaab638dce87e98eae))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([b872ffe](https://github.com/knowledgepixels/nanopub-registry/commit/b872ffe7f5c1b7bee4b40116cba9a009d0e28249))
+
+### Refactoring
+
+* drop the unused exact nanopub count and share the quota-bearing statuses ([f69071a](https://github.com/knowledgepixels/nanopub-registry/commit/f69071abd57474f79d05a04b1048e8eb25c074bd)), closes [#211](https://github.com/knowledgepixels/nanopub-registry/issues/211)
+* read the content hash only from the summary line of rete info ([c082625](https://github.com/knowledgepixels/nanopub-registry/commit/c082625ec106bc7f6a7646cfdcd8c492607a6afa))
+
 ## [1.19.0](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.18.1...nanopub-registry-1.19.0) (2026-12-06)
 
 ### Features
