@@ -803,11 +803,22 @@ public class RegistryDB {
             }
         }
 
+        if (listedOn.contains("$")) {
+            // On the list of all nanopubs of its pubkey, whether it was loaded for that list or
+            // got there as the invalidator of a nanopub that is on it: then it belongs on the
+            // lists of its own types too. Whoever loads what that list lacks does not come
+            // back to it.
+            for (String typeHash : coveredTypeHashes(mongoSession, nanopub)) {
+                if (!ownTypeHashes.contains(typeHash)) {
+                    ownTypeHashes.add(typeHash);
+                }
+            }
+        }
         for (String typeHash : ownTypeHashes) {
             // Skipping the lists this nanopub is known to be on, including the ones it was
             // put on just above. On the others, only a nanopub that was stored before can be
             // listed by now, so only that case asks the database again.
-            if (listedOn.add(typeHash) && addToList(mongoSession, nanopub.getUri(), ac, pubkeyHash, typeHash, !inserted)) {
+            if (listedOn.add(typeHash) && addToList(mongoSession, nanopub.getUri(), ac, ph, typeHash, !inserted)) {
                 appendedNow.add(typeHash);
             }
         }
@@ -881,8 +892,52 @@ public class RegistryDB {
                 }
                 toAdd.addAll(itsInvalidators);
             }
+            if ("$".equals(typeHash)) {
+                // It was stored without being on the list of all nanopubs, and is on it now
+                // without having been loaded for it. A nanopub on that list is on the lists
+                // of its own types too, and so are the ones that invalidate it.
+                for (String ownTypeHash : coveredTypeHashes(mongoSession, storedNanopub(mongoSession, ac))) {
+                    added += addInvalidatorToList(mongoSession, pubkeyHash, ownTypeHash, ac);
+                }
+            }
         }
         return added;
+    }
+
+    /**
+     * The hashes of the types of a nanopub that this registry covers, which are the lists of
+     * its own types. None for null.
+     */
+    private static List<String> coveredTypeHashes(ClientSession mongoSession, Nanopub nanopub) {
+        List<String> typeHashes = new ArrayList<>();
+        if (nanopub == null) {
+            return typeHashes;
+        }
+        for (IRI type : NanopubUtils.getTypes(nanopub)) {
+            String typeHash = Utils.getTypeHash(mongoSession, type);
+            if (CoverageFilter.isCoveredType(typeHash)) {
+                typeHashes.add(typeHash);
+            }
+        }
+        return typeHashes;
+    }
+
+    /**
+     * The nanopub with the given artifact code as this registry stores it, or null if it does
+     * not store it or cannot read what it stored.
+     */
+    private static Nanopub storedNanopub(ClientSession mongoSession, String ac) {
+        Document stored = collection(Collection.NANOPUBS.toString()).find(mongoSession, new Document("_id", ac))
+                .projection(new Document("jelly", 1)).first();
+        if (stored == null || !(stored.get("jelly") instanceof Binary jelly)) {
+            return null;
+        }
+        try {
+            return JellyUtils.readFromDB(jelly.getData());
+        } catch (Exception ex) {
+            logger.error("Failed to parse the stored content of nanopub {}; not putting it on the lists of its own types", ac, ex);
+            return null;
+        }
     }
 
     /**

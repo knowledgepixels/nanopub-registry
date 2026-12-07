@@ -227,6 +227,56 @@ class InvalidationOrderRandomizedTest {
         });
     }
 
+    /**
+     * Lists the nanopubs that are not on the list of all nanopubs of their pubkey, the way
+     * LOAD_FULL lists what the registry holds of an account, and a pass over a store takes what
+     * the registry's list lacks: one that is on that list already is not looked at again.
+     */
+    private void listWhatIsNotListed(List<Generated> order) {
+        for (Generated g : order) {
+            Document entry = new Document("pubkey", g.pubkeyHash()).append("type", "$").append("np", g.artifactCode());
+            if (!RegistryDB.has(session, "listEntries", entry)) {
+                RegistryDB.loadNanopubVerified(session, g.nanopub(), g.pubkey(), g.pubkeyHash(), "$");
+            }
+        }
+    }
+
+    /**
+     * A nanopub can get onto the list of all nanopubs without having been loaded for it: as the
+     * invalidator of one that is on it. It has to be on the lists of its own types then as
+     * well, since whoever takes the list of all nanopubs as the record of what is listed does
+     * not load it again.
+     */
+    @Test
+    void aNanopubThatJoinsTheListOfAllNanopubsIsOnTheListsOfItsOwnTypes() throws Exception {
+        for (long seed = 1; seed <= 2; seed++) {
+            List<Generated> all = generate(seed);
+            Random random = new Random(seed * 17);
+
+            // Stored without being listed, as the nanopubs of a pubkey that is not approved
+            // yet are, and listed afterwards
+            startOver();
+            for (Generated g : shuffled(all, random, false)) {
+                RegistryDB.loadNanopubOrReject(session, g.nanopub(), g.pubkey(), null);
+            }
+            listWhatIsNotListed(shuffled(all, random, false));
+            assertListsFollowTheRule(all, "seed " + seed + ", stored first and listed afterwards");
+
+            // Some loaded for one type only, as the introductions and endorsements of an
+            // account are, some for all their types, some only stored
+            startOver();
+            for (Generated g : shuffled(all, random, false)) {
+                switch (random.nextInt(3)) {
+                    case 0 -> RegistryDB.loadNanopubVerified(session, g.nanopub(), g.pubkey(), g.pubkeyHash(), "$");
+                    case 1 -> RegistryDB.loadNanopubVerified(session, g.nanopub(), g.pubkey(), g.pubkeyHash(), "http://example.org/Type0");
+                    default -> RegistryDB.loadNanopubOrReject(session, g.nanopub(), g.pubkey(), null);
+                }
+            }
+            listWhatIsNotListed(shuffled(all, random, false));
+            assertListsFollowTheRule(all, "seed " + seed + ", loaded for one type or only stored, and listed afterwards");
+        }
+    }
+
     @Test
     void theListsFollowFromTheNanopubsWhateverTheOrderAndWayOfLoading() throws Exception {
         for (long seed = 1; seed <= 2; seed++) {
