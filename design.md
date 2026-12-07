@@ -455,7 +455,7 @@ side by side. Each file is a *store*, and the instance a *directory* of them (`R
   positions are each store's own. So `/nanopubs.jelly`, `/list/…`, `/pubkeys` and the like answer `404` there.
   - `/` and `/.json` give `status` (`ready`), `isReadOnly`, `isDirectory` and `stores`: per store its `name`, `path`
     (`r/<name>/`), `storeChecksum`, `setupId`, `nanopubCount`, `pubkeyCount`, coverage and `status`, and for a store
-    served from a file in a folder also `contentHash` and `label` (see below). A store that does
+    served from a file in a folder also `contentHash`, `label`, `file` (`r/<hash>.rete`) and `fileSize` (see below). A store that does
     not answer is listed as `unavailable`, without a checksum. The headers are `Nanopub-Registry-Status: ready`,
     `Nanopub-Registry-Read-Only: true` and `Nanopub-Registry-Directory: true`, with no setup id or load counter, and
     an `ETag` over the list of stores: `If-None-Match` with it is answered `304`. One request so tells a follower
@@ -499,6 +499,26 @@ is a store, and the directory runs the endpoints itself.
   file. Until then its store answers from a damaged file. What a live registry takes from it is checked there
   nanopub by nanopub, as from any peer, so the damage shows as lists and checksums that do not hold, not as nanopubs
   that are wrong.
+- *The file itself* is served at `/r/<hash>.rete` (`StoreFilePage`), and listed as the store's `file` with its
+  `fileSize`: whole, or the part a `Range` header asks for (`206` with `Content-Range`; `416` for a range past the
+  end; `Accept-Ranges: bytes`; the content hash as `ETag`, honoured in `If-Range` and `If-None-Match`; `HEAD` too).
+  A header that asks for several ranges is answered with the whole file. A rete file is laid out to be queried by
+  reading parts of it, so a client that can do that runs SPARQL over a store with these requests alone
+  (`rete sparql-url <directory>r/<hash>.rete '<query>'`), and no query of others is evaluated on the directory: its
+  `rete serve` processes stay on the loopback, for the registry's own fixed queries. Measured on the full network
+  (380 MB) through the registry: 1.3 MB in 10 requests for three quads, 1.6 MB in 9 requests for the count of
+  what is attributed to one ORCID iD (14,071), 25 MB in 81 requests for the count of all 7.0 million quads; the
+  same bytes and requests as from a plain web server. `rete serve` itself offers the file at `/snapshot.rete`, but
+  ignores `Range` there. The file is sent as it is on disk, also while its verification is under way. A store
+  behind an endpoint that is run elsewhere (`REGISTRY_READ_ONLY_STORES`, `REGISTRY_READ_ONLY_SPARQL_URL`) has no
+  file here, as the registry does not have it. The answers allow a script of any origin to read them
+  (`Access-Control-Allow-Origin: *`, the range headers exposed, and an answer to the `OPTIONS` a browser sends before
+  a request with `Range`), so that a client can run in a browser; the files are public and served without
+  credentials. Nothing else the registry serves carries such headers. `REGISTRY_READ_ONLY_STORE_FILES=false`
+  switches the files off: none is listed, and the path answers `404`. The registry sets no limit on the requests:
+  behind a proxy it does not see whose they are, so that is the proxy's to do (the README has an nginx example,
+  tested in front of the registry: the limit on connections answers `429`, and `limit_rate` holds a download of the
+  whole file to its rate, while the queries tried, at 130 to 310 KB a request on average, are not slowed).
 - *Changes.* For a file that is gone the store is unlisted, then
   the process stopped. A file with another size or modification time is looked at anew, and is another store if its
   content is another; so is one whose process has died. A file that cannot be served is tried again by the next scan.

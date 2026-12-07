@@ -189,11 +189,33 @@ class StoreFolderTest {
         assertTrue(hash.matches("[0-9a-f]{32}"));
         assertTrue(ReadOnlyMode.STORE_NAME.matcher(hash).matches(), "a name a live registry accepts in a path");
         assertEquals("Workshop 2026", RegistryStores.label(hash), "any file name will do, as it is not part of a path");
+        // The file itself is what the directory offers for the store, to be read in parts.
+        assertEquals(dir.resolve("Workshop 2026.rete"), RegistryStores.file(hash).path());
+        assertEquals(Files.size(dir.resolve("Workshop 2026.rete")), RegistryStores.file(hash).size());
 
         Files.move(dir.resolve("Workshop 2026.rete"), dir.resolve("renamed.rete"));
         folder.scan();
         assertEquals(java.util.Set.of(hash), RegistryStores.named().keySet(), "renamed, it is the same store");
         assertEquals("renamed", RegistryStores.label(hash));
+        assertEquals(dir.resolve("renamed.rete"), RegistryStores.file(hash).path());
+
+        Files.delete(dir.resolve("renamed.rete"));
+        folder.scan();
+        assertNull(RegistryStores.file(hash), "gone with the store");
+    }
+
+    /**
+     * An operator who does not want to carry the downloads switches the files off: the
+     * stores are served as before, and none of them has a file to offer.
+     */
+    @Test
+    void theFilesAreNotOfferedIfSwitchedOff() throws IOException {
+        TestUtils.setupFakeEnv().addVariable(StoreFolder.FILES_ENV, "false").build();
+        put("one.rete");
+        String hash = hashOf("one.rete");
+        folder.scan();
+        assertEquals(java.util.Set.of(hash), RegistryStores.named().keySet());
+        assertNull(RegistryStores.file(hash));
     }
 
     /**

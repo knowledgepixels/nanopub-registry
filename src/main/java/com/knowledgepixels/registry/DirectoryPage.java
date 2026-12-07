@@ -70,6 +70,12 @@ public final class DirectoryPage {
                 entry.put("label", label);
                 entry.put("contentHash", store.getKey());
             }
+            RegistryStores.StoreFile file = RegistryStores.file(store.getKey());
+            if (file != null) {
+                // The file itself, which a client can query by reading ranges of it.
+                entry.put("file", StoreFilePage.path(store.getKey()));
+                entry.put("fileSize", file.size());
+            }
             try (RegistryReader reader = store.getValue().reader()) {
                 Map<String, Object> serverInfo = reader.serverInfo();
                 entry.put("status", serverInfo.get("status"));
@@ -81,7 +87,7 @@ public final class DirectoryPage {
                 entry.put("coverageAgents", RegistryInfo.coverageAgents(serverInfo));
             } catch (RuntimeException ex) {
                 logger.warn("Store {} does not answer: {}", store.getKey(), ex.getMessage());
-                entry.keySet().retainAll(List.of("name", "path", "label", "contentHash"));
+                entry.keySet().retainAll(List.of("name", "path", "label", "contentHash", "file", "fileSize"));
                 entry.put("status", "unavailable");
             }
             stores.add(entry);
@@ -149,6 +155,9 @@ public final class DirectoryPage {
             } else {
                 s.append(": ").append(store.get("nanopubCount")).append(" nanopublications, checksum <code>")
                         .append(StringEscapeUtils.escapeHtml(String.valueOf(store.get("storeChecksum")))).append("</code>");
+            }
+            if (store.get("file") != null) {
+                s.append(", <a href=\"/").append(store.get("file")).append("\">file</a> (").append(store.get("fileSize")).append(" bytes)");
             }
             s.append("</li>\n");
         }

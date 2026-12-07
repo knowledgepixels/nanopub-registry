@@ -194,6 +194,186 @@ class DirectoryRoutesTest {
         }
     }
 
+    // ------------------------------------------------------------------ the file of a store
+
+    private static final String FILE_HASH = "0123456789abcdef0123456789abcdef";
+
+    /**
+     * Has the directory serve store a from a file of 100 bytes, "0123456789" ten times over,
+     * for as long as the given check runs.
+     */
+    private static void withFile(java.nio.file.Path dir, ThrowingRunnable check) throws Exception {
+        java.nio.file.Path file = dir.resolve("workshop.rete");
+        java.nio.file.Files.writeString(file, "0123456789".repeat(10));
+        Map<String, RegistryStore> before = RegistryStores.named();
+        Map<String, RegistryStore> stores = new LinkedHashMap<>();
+        stores.put(FILE_HASH, storeA);
+        stores.put("b", storeB);
+        RegistryStores.setNamed(stores, Map.of(FILE_HASH, "workshop"), Map.of(FILE_HASH, new RegistryStores.StoreFile(file, 100)));
+        try {
+            check.run();
+        } finally {
+            RegistryStores.setNamed(before);
+        }
+    }
+
+    private interface ThrowingRunnable {
+        void run() throws Exception;
+    }
+
+    /**
+     * A store served from a file is listed with the path of that file, which is served as it
+     * is: to whoever wants a copy, and to a client that queries it by reading parts of it.
+     */
+    @Test
+    void theFileOfAStoreIsListedAndServed(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+        withFile(dir, () -> {
+            List<?> listed = (List<?>) new Gson().fromJson(get("/.json").body(), Map.class).get("stores");
+            Map<?, ?> withFile = (Map<?, ?>) listed.get(0);
+            assertEquals("r/" + FILE_HASH + ".rete", withFile.get("file"));
+            assertEquals(100.0, withFile.get("fileSize"));
+            assertNull(((Map<?, ?>) listed.get(1)).get("file"), "a store behind an endpoint run elsewhere has no file here");
+            String html = get("/", "Accept", "text/html").body();
+            assertTrue(html.contains("<a href=\"/r/" + FILE_HASH + ".rete\">file</a> (100 bytes)"), html);
+
+            HttpResponse<String> whole = get("/r/" + FILE_HASH + ".rete");
+            assertEquals(200, whole.statusCode());
+            assertEquals("0123456789".repeat(10), whole.body());
+            assertEquals("bytes", header(whole, "Accept-Ranges"));
+            assertEquals("100", header(whole, "Content-Length"));
+            assertEquals("\"" + FILE_HASH + "\"", header(whole, "ETag"), "the content hash tells what is at this path");
+            assertEquals("application/octet-stream", header(whole, "Content-Type"));
+
+            HttpResponse<String> head = send("HEAD", "/r/" + FILE_HASH + ".rete");
+            assertEquals(200, head.statusCode());
+            assertEquals("100", header(head, "Content-Length"));
+            assertEquals("bytes", header(head, "Accept-Ranges"));
+            assertEquals("", head.body());
+
+            assertEquals(304, get("/r/" + FILE_HASH + ".rete", "If-None-Match", "\"" + FILE_HASH + "\"").statusCode());
+
+            // The store itself is served as before, under its path.
+            assertEquals(200, get("/r/" + FILE_HASH + "/.json").statusCode());
+        });
+    }
+
+    @Test
+    void aPartOfTheFileIsServedOnARangeRequest(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+        withFile(dir, () -> {
+            String path = "/r/" + FILE_HASH + ".rete";
+            HttpResponse<String> part = get(path, "Range", "bytes=12-17");
+            assertEquals(206, part.statusCode());
+            assertEquals("234567", part.body());
+            assertEquals("bytes 12-17/100", header(part, "Content-Range"));
+            assertEquals("6", header(part, "Content-Length"));
+
+            HttpResponse<String> toTheEnd = get(path, "Range", "bytes=95-");
+            assertEquals(206, toTheEnd.statusCode());
+            assertEquals("56789", toTheEnd.body());
+            assertEquals("bytes 95-99/100", header(toTheEnd, "Content-Range"));
+
+            HttpResponse<String> theLast = get(path, "Range", "bytes=-3");
+            assertEquals("789", theLast.body());
+            assertEquals("bytes 97-99/100", header(theLast, "Content-Range"));
+
+            HttpResponse<String> pastTheEnd = get(path, "Range", "bytes=98-200");
+            assertEquals(206, pastTheEnd.statusCode());
+            assertEquals("89", pastTheEnd.body());
+            assertEquals("bytes 98-99/100", header(pastTheEnd, "Content-Range"));
+
+            HttpResponse<String> oneByte = get(path, "Range", "bytes=0-0");
+            assertEquals("0", oneByte.body());
+            assertEquals("bytes 0-0/100", header(oneByte, "Content-Range"));
+
+            HttpResponse<String> beyond = get(path, "Range", "bytes=100-");
+            assertEquals(416, beyond.statusCode());
+            assertEquals("bytes */100", header(beyond, "Content-Range"));
+
+            HttpResponse<String> head = send("HEAD", path, "Range", "bytes=12-17");
+            assertEquals(206, head.statusCode());
+            assertEquals("bytes 12-17/100", header(head, "Content-Range"));
+            assertEquals("", head.body());
+
+            // What is no single range of bytes is answered with the whole file, as a server
+            // that does not serve it in such parts may.
+            for (String other : List.of("bytes=0-4,10-14", "lines=1-2", "bytes=7-3", "bytes=-")) {
+                HttpResponse<String> all = get(path, "Range", other);
+                assertEquals(200, all.statusCode(), other);
+                assertEquals(100, all.body().length(), other);
+            }
+
+            // A part is only sent of the file the client has parts of already.
+            assertEquals(206, get(path, "Range", "bytes=0-4", "If-Range", "\"" + FILE_HASH + "\"").statusCode());
+            HttpResponse<String> another = get(path, "Range", "bytes=0-4", "If-Range", "\"ffffffffffffffffffffffffffffffff\"");
+            assertEquals(200, another.statusCode());
+            assertEquals(100, another.body().length());
+        });
+    }
+
+    /**
+     * A client that runs in a browser, on a page of another origin, may read the file and
+     * its parts: the answers say so, and so does the answer to what a browser asks first.
+     */
+    @Test
+    void aScriptOfAnyOriginMayReadTheFile(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+        withFile(dir, () -> {
+            String path = "/r/" + FILE_HASH + ".rete";
+            HttpResponse<String> part = get(path, "Range", "bytes=12-17", "Origin", "https://example.org");
+            assertEquals(206, part.statusCode());
+            assertEquals("*", header(part, "Access-Control-Allow-Origin"));
+            String exposed = header(part, "Access-Control-Expose-Headers");
+            assertTrue(exposed.contains("Content-Range") && exposed.contains("Accept-Ranges") && exposed.contains("ETag"), exposed);
+            assertEquals("*", header(get(path), "Access-Control-Allow-Origin"));
+            assertEquals("*", header(send("HEAD", path), "Access-Control-Allow-Origin"));
+
+            HttpResponse<String> asked = send("OPTIONS", path, "Origin", "https://example.org",
+                    "Access-Control-Request-Method", "GET", "Access-Control-Request-Headers", "range");
+            assertEquals(204, asked.statusCode());
+            assertEquals("*", header(asked, "Access-Control-Allow-Origin"));
+            assertTrue(header(asked, "Access-Control-Allow-Headers").contains("Range"));
+            assertTrue(header(asked, "Access-Control-Allow-Methods").contains("GET"));
+            assertEquals("", asked.body());
+
+            assertNull(header(get("/.json"), "Access-Control-Allow-Origin"), "only the files are opened up like this");
+        });
+    }
+
+    @Test
+    void aFileThatIsNotThereIsNotFound(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+        withFile(dir, () -> {
+            assertEquals(404, get("/r/b.rete").statusCode(), "a store without a file");
+            assertEquals(404, get("/r/nosuchstore.rete").statusCode());
+            assertEquals(404, send("HEAD", "/r/b.rete").statusCode());
+            assertEquals(405, send("POST", "/r/" + FILE_HASH + ".rete").statusCode());
+
+            // Replaced by a file of another size since the folder was looked at: not the
+            // file that the path names any more.
+            java.nio.file.Files.writeString(dir.resolve("workshop.rete"), "something else");
+            assertEquals(404, get("/r/" + FILE_HASH + ".rete").statusCode());
+            java.nio.file.Files.delete(dir.resolve("workshop.rete"));
+            assertEquals(404, get("/r/" + FILE_HASH + ".rete", "Range", "bytes=0-4").statusCode());
+        });
+    }
+
+    @Test
+    void readsARangeHeader() {
+        assertArrayEquals(new long[]{12, 17}, StoreFilePage.range("bytes=12-17", 100));
+        assertArrayEquals(new long[]{12, 17}, StoreFilePage.range(" bytes = 12 - 17 ", 100));
+        assertArrayEquals(new long[]{95, 99}, StoreFilePage.range("bytes=95-", 100));
+        assertArrayEquals(new long[]{97, 99}, StoreFilePage.range("bytes=-3", 100));
+        assertArrayEquals(new long[]{0, 99}, StoreFilePage.range("bytes=-300", 100));
+        assertArrayEquals(new long[]{0, 99}, StoreFilePage.range("bytes=0-999999999999999999", 100));
+        assertArrayEquals(new long[0], StoreFilePage.range("bytes=100-120", 100));
+        assertArrayEquals(new long[0], StoreFilePage.range("bytes=-0", 100));
+        assertArrayEquals(new long[0], StoreFilePage.range("bytes=0-", 0));
+        assertNull(StoreFilePage.range(null, 100));
+        assertNull(StoreFilePage.range("bytes=0-4,10-14", 100));
+        assertNull(StoreFilePage.range("bytes=7-3", 100));
+        assertNull(StoreFilePage.range("bytes=-", 100));
+        assertNull(StoreFilePage.range("bytes=99999999999999999999-", 100));
+        assertNull(StoreFilePage.range("items=0-4", 100));
+    }
+
     @Test
     void anUnchangedListIsAnsweredWithoutABody() throws Exception {
         String etag = header(get("/.json"), "ETag");
