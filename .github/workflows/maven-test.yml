@@ -25,8 +25,22 @@ jobs:
           java-version: ${{ matrix.java }}
           cache: 'maven'
 
+      # The tests that need the real rete (ReteContainerTest, one of StoreFolderTest) are skipped
+      # without it. They run here against the version readonly.Dockerfile names, so that an
+      # update of that version is tested.
+      - name: Get rete
+        run: |
+          image=$(sed -n 's/^FROM \(ghcr\.io\/caviri\/rete-cli:[^ ]*\) AS rete$/\1/p' readonly.Dockerfile)
+          test -n "$image"
+          docker pull -q "$image"
+          container=$(docker create "$image")
+          docker cp "$container":/usr/local/bin/rete "$RUNNER_TEMP/rete"
+          docker rm "$container"
+          "$RUNNER_TEMP/rete" --version
+          echo "RETE_IMAGE=$image" >> "$GITHUB_ENV"
+
       - name: Test with Maven
-        run: ./mvnw -B test
+        run: ./mvnw -B test -Drete.image="$RETE_IMAGE" -Drete.binary="$RUNNER_TEMP/rete"
 
       - name: Send coverage to Coveralls (parallel)
         uses: coverallsapp/github-action@8d6379e14d29928660c4ba802d8e85393440b329 # v2.3.8
