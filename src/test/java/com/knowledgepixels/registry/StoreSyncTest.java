@@ -240,6 +240,21 @@ class StoreSyncTest {
         }
     }
 
+    /**
+     * Has the store serve several lists of a pubkey, by type hash, each from its start.
+     */
+    private void storeServesLists(MockedStatic<StoreSync> sync, String store, String pubkeyHash, Map<String, List<Nanopub>> lists) {
+        Map<String, NanopubLoader.PeerList> peerLists = new java.util.HashMap<>();
+        lists.forEach((typeHash, nps) -> {
+            List<StoreSync.Entry> entries = entries(nps.toArray(new Nanopub[0]));
+            peerLists.put(typeHash, new NanopubLoader.PeerList(nps.size(), entries.getLast().checksum()));
+            sync.when(() -> StoreSync.retrieveEntriesFromStore(store, CHECKSUM, pubkeyHash, typeHash, nps.size())).thenReturn(entries);
+            sync.when(() -> StoreSync.retrieveNanopubsFromStore(store, CHECKSUM, pubkeyHash, typeHash, null))
+                    .thenAnswer(invocation -> nps.stream().map(MaybeNanopub::new));
+        });
+        sync.when(() -> StoreSync.retrieveListsFromStore(store, CHECKSUM, pubkeyHash)).thenReturn(peerLists);
+    }
+
     private static MockedStatic<StoreSync> store() {
         return mockStatic(StoreSync.class, CALLS_REAL_METHODS);
     }
@@ -339,6 +354,70 @@ class StoreSyncTest {
             assertEquals(afterBoth, RegistryDB.getListChecksum(session, pubkey, "$"));
             assertNotNull(row(STORE, pubkey).getString("fullDone"));
             assertNull(row(STORE, pubkey).get("blockedAtQuota"));
+        }
+    }
+
+    /**
+     * A list that does not fit into the room the quota has left is left out as a whole: the
+     * quota is not filled up with a part of it (issue #287). Three nanopubs of a pubkey whose
+     * quota takes two, in a store that has a list of one of them and a list of the two others.
+     * The first list is taken. The second, and the list of all three, are not, and not even
+     * their entries are asked for, as their sizes tell. Once the quota has room for all the
+     * store holds, the rest is taken from the list of all.
+     */
+    @Test
+    void aListThatDoesNotFitIsLeftOutAsAWhole() throws Exception {
+        Nanopub np2 = new NanopubImpl(NanopubTestSuite.getLatest().getByArtifactCode("RAl53C75tDbAoDF0RZzKu1DUVtJbWnV2w9UdHXw-oBmOw").getFirst().toFile());
+        assertEquals(pubkey, Utils.getHash(RegistryDB.getPubkey(np2)));
+        seedLoadedAccount(2);
+        try (MockedStatic<StoreSync> sync = store()) {
+            storeServesLists(sync, STORE, pubkey, Map.of("typeA", List.of(np0), "typeB", List.of(np1, np2), "$", List.of(np0, np1, np2)));
+
+            StoreSync.next(session);
+
+            assertEquals(afterFirst, RegistryDB.getListChecksum(session, pubkey, "$"), "the short list is in, and nothing of the long one");
+            assertEquals(1, AgentFilter.getRoom(session, pubkey), "the room that is left stays free");
+            assertEquals(2, row(STORE, pubkey).getInteger("blockedAtQuota"));
+            assertNull(row(STORE, pubkey).get("fullDone"));
+            assertEquals(EntryStatus.loaded.getValue(), accountStatus());
+            sync.verify(() -> StoreSync.retrieveNanopubsFromStore(anyString(), anyString(), anyString(), eq("typeB"), any()), never());
+            sync.verify(() -> StoreSync.retrieveNanopubsFromStore(anyString(), anyString(), anyString(), eq("$"), any()), never());
+            sync.verify(() -> StoreSync.retrieveEntriesFromStore(anyString(), anyString(), anyString(), eq("typeB"), anyLong()), never());
+            sync.verify(() -> StoreSync.retrieveEntriesFromStore(anyString(), anyString(), anyString(), eq("$"), anyLong()), never());
+
+            fakeEnv.addVariable("REGISTRY_COVERAGE_AGENTS", "viaSetting " + pubkey + ":4").build();
+            AgentFilter.init();
+            TestUtils.clearStaticFields(AgentFilter.class, Map.of("enforceQuota", true));
+            collection(Collection.ACCOUNTS.toString()).updateOne(session, new Document("pubkey", pubkey), new Document("$set", new Document("quota", 4)));
+            sync.when(() -> StoreSync.retrieveNanopubsFromStore(STORE, CHECKSUM, pubkey, "$", afterFirst))
+                    .thenAnswer(invocation -> java.util.stream.Stream.of(new MaybeNanopub(np1), new MaybeNanopub(np2)));
+            StoreSync.forgetAll();
+            StoreSync.next(session);
+
+            assertEquals(checksumOf(np0, np1, np2), RegistryDB.getListChecksum(session, pubkey, "$"));
+            assertNotNull(row(STORE, pubkey).getString("fullDone"));
+            assertNull(row(STORE, pubkey).get("blockedAtQuota"));
+        }
+    }
+
+    /**
+     * The sizes do not tell if this registry's list has a nanopub that the store's has not:
+     * the store's list is then no longer than what fits, and still holds more new nanopubs
+     * than there is room for. Its entries tell, and the list is left out as a whole.
+     */
+    @Test
+    void aListThatLacksMoreThanItsSizeTellsIsLeftOutToo() throws Exception {
+        Nanopub np2 = new NanopubImpl(NanopubTestSuite.getLatest().getByArtifactCode("RAl53C75tDbAoDF0RZzKu1DUVtJbWnV2w9UdHXw-oBmOw").getFirst().toFile());
+        seedLoadedAccount(2, np0);
+        try (MockedStatic<StoreSync> sync = store()) {
+            storeServesLists(sync, STORE, pubkey, Map.of("$", List.of(np1, np2)));
+
+            StoreSync.next(session);
+
+            assertEquals(afterFirst, RegistryDB.getListChecksum(session, pubkey, "$"));
+            assertEquals(2, row(STORE, pubkey).getInteger("blockedAtQuota"));
+            sync.verify(() -> StoreSync.retrieveEntriesFromStore(STORE, CHECKSUM, pubkey, "$", 2), times(1));
+            verifyNoNanopubsAsked(sync);
         }
     }
 

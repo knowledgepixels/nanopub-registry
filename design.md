@@ -90,13 +90,25 @@ Quotas:
   longer grant would leave the accounts depending on it at their computed quotas. Retractions and new versions are not
   among them: they count against the quota like any other nanopublication. The margin holds wherever the quota does:
   for POSTs, for nanopublications from peers, and in `LOAD_FULL`
-- An account whose lists do not fit into what its quota has left is loaded list by list, so that it is short of its
+- An account whose lists do not fit into its quota is loaded list by list, so that it is short of its
   longest lists rather than of whatever a peer happens to list last (issue #260). `LOAD_FULL` asks the peers for the sizes
   of the account's lists (`/list/{pubkey}.json`), counts each list with its largest size among them, and loads the lists of maintenance nanopublications first, then the
-  others from the shortest to the longest, and the list of all nanopublications last, for the ones without a type. It
-  starts no further list once the quota is reached, other than one of maintenance nanopublications, and stops reading
-  the list it is in. An account that fits is loaded from the list of all its nanopublications as before, which keeps
+  others from the shortest to the longest, and the list of all nanopublications last, for the ones without a type. An
+  account that fits is loaded from the list of all its nanopublications as before, which keeps
   the peer's order and with it the checksums for skipping ahead
+- A list is loaded as a whole or not at all (issue #287): a peer's copy of a list is taken only if the entries it has
+  more than this registry's list of that type fit into the room the quota has left. A part of a list has the checksum
+  of no list anywhere, so nobody can tell what it holds, and it uses up the room for what the account publishes next.
+  So a peer with a larger quota for the account, or one that enforces none, or a store, does not fill the quota up: of
+  an account with lists of 1, 99, 10, 345 and 97,730 nanopublications and a quota of 5,200, the first four are loaded
+  and 4,745 of the quota stay free. Lists of maintenance nanopublications are exempt, as they are from the quota. The
+  test goes by the sizes and is an estimate where the lists hold different nanopublications, so the quota is still
+  checked for every nanopublication, and reading a list stops there. It holds for what is loaded by list: in
+  `LOAD_FULL`, in the comparisons of loaded accounts, and from stores. Nanopublications that come one by one, POSTed
+  or in a peer's stream of what it newly stored, are taken until the quota is reached, so a list that grows that way
+  can still end in the middle. An account that is under its quota with a list left out stays `loaded`, not `capped`:
+  capped with room left, it would be handed back to `LOAD_FULL` in every trust cycle, and as a loaded account it is
+  looked at by the comparisons, which take the list once it fits
 - Under enforcement, an approved account that `REGISTRY_COVERAGE_AGENTS` does not cover (no `viaSetting`, and its pubkey
   not listed) is not loaded. The trust cycle stages it as `skipped` rather than `toLoad`, and it is published as such
 - Under enforcement, the quotas hold for what comes from peers as much as for POSTs (issue #221): peer sync and the
@@ -384,7 +396,9 @@ due is worked through, never inside the trust calculation, so that a slow store 
   sets the trust update trigger, and the next calculation counts it; a chain of endorsements that only a store holds is
   so followed one calculation per step.
 - *Full lists.* A row is due if its pubkey is a `loaded` account and `fullDone` is not the coverage in effect. The
-  lists are loaded in the order `LOAD_FULL` uses, with coverage and quota applied as for a live peer. If the quota
+  lists are loaded in the order `LOAD_FULL` uses, with coverage and quota applied as for a live peer. A list that
+  does not fit into the room the quota has left is left out as a whole (issue #287): going by its size first, without
+  asking for its entries, and then by the entries this registry's list lacks. If the quota
   keeps some of it out, the row records `blockedAtQuota` and is due again once the account's quota is larger. The
   status of the account is never changed: it is part of the published trust state, and has to come out the same on a
   registry that got the same nanopubs from a live peer.

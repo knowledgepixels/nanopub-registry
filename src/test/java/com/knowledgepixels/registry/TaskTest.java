@@ -3415,6 +3415,61 @@ class TaskTest {
     }
 
     /**
+     * A list that does not fit into the room the quota has left is left out as a whole, and the
+     * quota is not filled up with a part of it (issue #287). Three nanopubs of one pubkey, whose
+     * quota takes two: the peer has a list of one of them and a list of the two others. The
+     * first is loaded; the second, and the list of all three, are not asked for. The account
+     * ends under its quota and so is loaded, not capped: capped with room left, it would be
+     * handed back to LOAD_FULL in every trust cycle.
+     */
+    @Test
+    void loadFullLeavesOutAListThatDoesNotFitAsAWhole() throws Exception {
+        prepareLoadingCollections();
+        setStatus(ServerStatus.ready);
+        List<Nanopub> nps = new ArrayList<>();
+        for (String ac : List.of("RArZHDDWzq3MYkBQ5FyWrhJJnfVYuE6Y9BmipJQVLLjNY",
+                "RAjPRftIBK8ZbR2LausQpdsMbI39_eRe07AZwfHTsm2dY", "RAl53C75tDbAoDF0RZzKu1DUVtJbWnV2w9UdHXw-oBmOw")) {
+            nps.add(new NanopubImpl(NanopubTestSuite.getLatest().getByArtifactCode(ac).getFirst().toFile()));
+        }
+        String pubkeyHash = Utils.getHash(RegistryDB.getPubkey(nps.getFirst()));
+        fakeEnv.addVariable("REGISTRY_COVERAGE_AGENTS", "viaSetting " + pubkeyHash + ":2").build();
+        AgentFilter.init();
+        TestUtils.clearStaticFields(AgentFilter.class, Map.of("enforceQuota", true));
+        seed(Collection.ACCOUNTS.toString(), new Document("agent", "A").append("pubkey", pubkeyHash)
+                .append("status", EntryStatus.toLoad.getValue()));
+        seed("lists", new Document("pubkey", pubkeyHash).append("type", "$")
+                .append("status", EntryStatus.encountered.getValue()));
+
+        Map<String, Map<String, NanopubLoader.PeerList>> peerLists = Map.of(PEER_A, Map.of("$", new NanopubLoader.PeerList(3, "all"),
+                "typeA", new NanopubLoader.PeerList(1, "a"), "typeC", new NanopubLoader.PeerList(2, "c")));
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            loader.when(() -> NanopubLoader.retrieveListsFromPeers(pubkeyHash)).thenReturn(peerLists);
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeer(Mockito.eq(PEER_A), Mockito.eq("typeA"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> Stream.of(new MaybeNanopub(nps.get(0))));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeer(any(), Mockito.eq("typeC"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> Stream.of(new MaybeNanopub(nps.get(1)), new MaybeNanopub(nps.get(2))));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeer(any(), Mockito.eq("$"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> Stream.of(new MaybeNanopub(nps.get(1)), new MaybeNanopub(nps.get(2)), new MaybeNanopub(nps.get(0))));
+
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+
+            loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeer(any(), Mockito.eq("typeA"), any(), any()), Mockito.times(1));
+            loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeer(any(), Mockito.eq("typeC"), any(), any()), Mockito.never());
+            loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeer(any(), Mockito.eq("$"), any(), any()), Mockito.never());
+        }
+
+        List<String> listed = new ArrayList<>();
+        for (Document e : collection("listEntries").find(session, new Document("pubkey", pubkeyHash).append("type", "$"))) {
+            listed.add(e.getString("np"));
+        }
+        assertEquals(List.of(TrustyUriUtils.getArtifactCode(nps.get(0).getUri().stringValue())), listed, "the nanopub of the short list only");
+        assertEquals(1, AgentFilter.getRoom(session, pubkeyHash), "the room that is left stays free");
+        assertEquals(EntryStatus.loaded.getValue(),
+                one(Collection.ACCOUNTS.toString(), new Document("agent", "A")).getString("status"));
+    }
+
+    /**
      * A list is loaded from every peer whose copy holds other nanopubs than this registry's, so
      * that a peer that lacks some, being behind or stale, leaves no gap that nothing fills later
      * (issue #266). Each peer is asked for what comes after the list as it stands by then, and a
@@ -3596,6 +3651,44 @@ class TaskTest {
             Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
 
             loader.verify(() -> NanopubLoader.retrieveListsFromPeers(any()), Mockito.times(1));
+        }
+    }
+
+    /**
+     * The comparison leaves out a list that does not fit as a whole too (issue #287): a peer
+     * with a larger quota for the pubkey, or none, holds a list of two more nanopubs where
+     * the quota has room for one. Neither that list nor the list of all nanopubs is asked for;
+     * the lists that fit still are, so that the long one does not keep them from being compared.
+     */
+    @Test
+    void theComparisonLeavesOutAListThatDoesNotFitAsAWhole() throws Exception {
+        List<Nanopub> nps = seedLoadedAccountHoldingOneOfTwoNanopubs();
+        String pubkeyHash = Utils.getHash(RegistryDB.getPubkey(nps.getFirst()));
+        fakeEnv.addVariable("REGISTRY_COVERAGE_AGENTS", "viaSetting " + pubkeyHash + ":2").build();
+        AgentFilter.init();
+        TestUtils.clearStaticFields(AgentFilter.class, Map.of("enforceQuota", true));
+        String afterFirst = NanopubUtils.updateXorChecksum(nps.get(0).getUri(), NanopubUtils.INIT_CHECKSUM);
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            loader.when(() -> NanopubLoader.retrieveListsFromPeers(pubkeyHash))
+                    .thenReturn(Map.of(PEER_A, Map.of("$", new NanopubLoader.PeerList(3, "all"),
+                            "typeA", new NanopubLoader.PeerList(1, "a"), "typeC", new NanopubLoader.PeerList(2, "c"))));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeer(Mockito.eq(PEER_A), Mockito.eq("typeA"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> Stream.of(new MaybeNanopub(nps.get(0))));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeer(any(), Mockito.eq("typeC"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> Stream.of(new MaybeNanopub(nps.get(1))));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeer(any(), Mockito.eq("$"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> Stream.of(new MaybeNanopub(nps.get(1))));
+
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+
+            loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeer(any(), Mockito.eq("typeA"), any(), any()), Mockito.times(1));
+            loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeer(any(), Mockito.eq("typeC"), any(), any()), Mockito.never());
+            loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeer(any(), Mockito.eq("$"), any(), any()), Mockito.never());
+            assertEquals(afterFirst, RegistryDB.getListChecksum(session, pubkeyHash, "$"), "nothing of the long list is taken");
+            Document comparison = one(Task.LIST_COMPARISONS, new Document("_id", pubkeyHash));
+            assertNotNull(comparison, "the comparison is recorded");
+            assertEquals(0L, comparison.getLong("added"));
         }
     }
 
