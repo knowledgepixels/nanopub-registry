@@ -400,9 +400,64 @@ public final class AgentFilter {
     }
 
     public static long getPublishedCount(RegistryReader reader, String pubkeyHash) {
-        Document listDoc = reader.getList(pubkeyHash, "$");
+        return getListSize(reader, pubkeyHash, "$");
+    }
+
+    /**
+     * How many nanopubs a list of a pubkey holds here.
+     *
+     * @param reader     the registry reader
+     * @param pubkeyHash the pubkey hash
+     * @param typeHash   the type hash of the list, "$" for the list of all its nanopubs
+     * @return the number of entries, 0 if this registry has no such list
+     */
+    public static long getListSize(RegistryReader reader, String pubkeyHash, String typeHash) {
+        Document listDoc = reader.getList(pubkeyHash, typeHash);
         return (listDoc != null && listDoc.get("maxPosition") != null)
                 ? listDoc.getLong("maxPosition") + 1 : 0;
+    }
+
+    /**
+     * How many more nanopubs the quota of a pubkey takes: its quota less what it holds.
+     *
+     * @param session    the MongoDB client session
+     * @param pubkeyHash the pubkey hash
+     * @return the room left, 0 if there is none or the pubkey is not allowed at all, and
+     * {@link Long#MAX_VALUE} without quota enforcement
+     */
+    public static long getRoom(ClientSession session, String pubkeyHash) {
+        if (!enforceQuota) {
+            return Long.MAX_VALUE;
+        }
+        RegistryReader reader = MongoRegistryReader.of(session);
+        return Math.max(0, getQuota(reader, pubkeyHash) - getPublishedCount(reader, pubkeyHash));
+    }
+
+    /**
+     * Whether a list of a pubkey, as a peer or a store holds it, seems to fit into the room
+     * the pubkey's quota has left, going by the sizes: the entries the source has more than
+     * this registry's list of the same type. A list that does not fit is left out as a whole,
+     * so that the quota is not filled up with a part of it, which has the checksum of no
+     * list anywhere and leaves no room for what the pubkey publishes next (issue #287).
+     *
+     * <p>
+     * It is an estimate: the source's list may lack entries that this registry's has, and so
+     * hold more new ones than the difference in size. The quota itself is still checked for
+     * every nanopub. Always true without quota enforcement, and for a list of maintenance
+     * nanopubs (see {@link #isMaintenanceList}), which have a margin beyond the quota.
+     *
+     * @param session    the MongoDB client session
+     * @param pubkeyHash the pubkey hash
+     * @param typeHash   the type hash of the list, "$" for the list of all its nanopubs
+     * @param sourceSize the number of entries the source's list has
+     * @return true if the list is to be loaded
+     */
+    public static boolean seemsToFit(ClientSession session, String pubkeyHash, String typeHash, long sourceSize) {
+        if (!enforceQuota || isMaintenanceList(typeHash, pubkeyHash)) {
+            return true;
+        }
+        long lacking = Math.max(0, sourceSize - getListSize(MongoRegistryReader.of(session), pubkeyHash, typeHash));
+        return lacking <= getRoom(session, pubkeyHash);
     }
 
 }

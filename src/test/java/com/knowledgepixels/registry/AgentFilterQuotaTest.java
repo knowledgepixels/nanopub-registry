@@ -449,6 +449,57 @@ class AgentFilterQuotaTest {
         }
     }
 
+    // --- seemsToFit (issue #287) ----------------------------------------------
+
+    /**
+     * A list fits if what the source has more of it than this registry fits into the room
+     * the quota has left: here 40 of 100, with a list of 30 held already.
+     */
+    @Test
+    void aListFitsIfWhatItHasMoreFitsIntoTheRoomLeft() {
+        fakeEnv.addVariable("REGISTRY_COVERAGE_AGENTS", "viaSetting").build();
+        AgentFilter.init();
+        setEnforceQuota(true);
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            PageMocks.Db db = PageMocks.mockDb(dbMock);
+            stubAccountHolding(db, 100, 60);
+            db.stubGetOne("lists", new Document("pubkey", PUBKEY).append("type", "typeA"), new Document("maxPosition", 29L));
+            db.stubGetOne("lists", new Document("pubkey", PUBKEY).append("type", "typeB"), null);
+
+            assertEquals(40, AgentFilter.getRoom(db.session, PUBKEY));
+            assertTrue(AgentFilter.seemsToFit(db.session, PUBKEY, "typeA", 70), "30 held, 40 more, room for 40");
+            assertFalse(AgentFilter.seemsToFit(db.session, PUBKEY, "typeA", 71), "one more than fits");
+            assertTrue(AgentFilter.seemsToFit(db.session, PUBKEY, "typeB", 40), "a list this registry has nothing of");
+            assertFalse(AgentFilter.seemsToFit(db.session, PUBKEY, "typeB", 41));
+            assertTrue(AgentFilter.seemsToFit(db.session, PUBKEY, "typeA", 10), "a shorter list than the one held");
+        }
+    }
+
+    /**
+     * Lists of maintenance nanopubs are taken whatever their size, as they have a margin
+     * beyond the quota, and so is any list where no quota is enforced.
+     */
+    @Test
+    void maintenanceListsAndUnenforcedQuotasAlwaysFit() {
+        fakeEnv.addVariable("REGISTRY_COVERAGE_AGENTS", "viaSetting").build();
+        AgentFilter.init();
+        setEnforceQuota(true);
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            PageMocks.Db db = PageMocks.mockDb(dbMock);
+            stubAccountHolding(db, 100, 100);
+
+            assertEquals(0, AgentFilter.getRoom(db.session, PUBKEY));
+            assertTrue(AgentFilter.seemsToFit(db.session, PUBKEY, NanopubLoader.INTRO_TYPE_HASH, 1000));
+            assertTrue(AgentFilter.seemsToFit(db.session, PUBKEY, NanopubLoader.ENDORSE_TYPE_HASH, 1000));
+            db.stubGetOne("lists", new Document("pubkey", PUBKEY).append("type", "typeA"), null);
+            assertFalse(AgentFilter.seemsToFit(db.session, PUBKEY, "typeA", 1));
+
+            setEnforceQuota(false);
+            assertEquals(Long.MAX_VALUE, AgentFilter.getRoom(db.session, PUBKEY));
+            assertTrue(AgentFilter.seemsToFit(db.session, PUBKEY, "typeA", 1000));
+        }
+    }
+
     @Test
     void underItsQuotaAPubkeyTakesAnything() throws Exception {
         setEnforceQuota(true);

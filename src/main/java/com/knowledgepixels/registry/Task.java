@@ -1711,9 +1711,10 @@ public enum Task implements Serializable {
      * has left, these are the ones of {@link #getLoadTypeHashes}: the list of all its
      * nanopubs, in the order the peers have them. A pubkey that will reach its quota is loaded
      * list by list instead, so that it is the longest lists it is short of, rather than
-     * whatever a peer happens to list last (issue #260). See {@link #orderLists}. A list counts
-     * with its largest size among the peers, so that a peer that is behind does not make the
-     * lists look as if they fit.
+     * whatever a peer happens to list last (issue #260), and each list only if it fits as a
+     * whole (issue #287, see {@link #loadListFromPeers}). See {@link #orderLists}. A list
+     * counts with its largest size among the peers, so that a peer that is behind does not
+     * make the lists look as if they fit.
      *
      * @param s          the MongoDB client session
      * @param pubkeyHash the pubkey
@@ -1722,6 +1723,24 @@ public enum Task implements Serializable {
      * @return the type hashes of the lists to load, "$" for the list of all nanopubs
      */
     static List<String> loadOrder(ClientSession s, String pubkeyHash, Map<String, Map<String, NanopubLoader.PeerList>> peerLists) {
+        return loadOrder(s, pubkeyHash, peerLists, AgentFilter.getQuota(s, pubkeyHash) - AgentFilter.getPublishedCount(s, pubkeyHash));
+    }
+
+    /**
+     * As {@link #loadOrder(ClientSession, String, Map)}, for a given number of nanopubs that
+     * the peers' list of all nanopubs of the pubkey may have and still count as fitting. That
+     * is the room the quota has left where the list holds other nanopubs than this registry
+     * has, as for an account that is loaded for the first time or from a store, and the quota
+     * as a whole where it holds the same ones and some more, as in a comparison of the lists
+     * of a loaded account with the peers'.
+     *
+     * @param s          the MongoDB client session
+     * @param pubkeyHash the pubkey
+     * @param peerLists  the lists of the pubkey on the peers
+     * @param fits       how long the peers' list of all nanopubs may be
+     * @return the type hashes of the lists to load, "$" for the list of all nanopubs
+     */
+    static List<String> loadOrder(ClientSession s, String pubkeyHash, Map<String, Map<String, NanopubLoader.PeerList>> peerLists, long fits) {
         List<String> typeHashes = getLoadTypeHashes(s, pubkeyHash);
         if (!AgentFilter.isQuotaEnforced() || peerLists.isEmpty()) {
             return typeHashes;
@@ -1730,8 +1749,7 @@ public enum Task implements Serializable {
         for (Map<String, NanopubLoader.PeerList> lists : peerLists.values()) {
             lists.forEach((typeHash, list) -> peerSizes.merge(typeHash, list.size(), Math::max));
         }
-        long room = AgentFilter.getQuota(s, pubkeyHash) - AgentFilter.getPublishedCount(s, pubkeyHash);
-        return orderLists(typeHashes, peerSizes, room, typeHash -> AgentFilter.isMaintenanceList(typeHash, pubkeyHash));
+        return orderLists(typeHashes, peerSizes, fits, typeHash -> AgentFilter.isMaintenanceList(typeHash, pubkeyHash));
     }
 
     /**
@@ -2421,7 +2439,11 @@ public enum Task implements Serializable {
         }
         long before = AgentFilter.getPublishedCount(s, ph);
         try {
-            for (String typeHash : getLoadTypeHashes(s, ph)) {
+            // The list of all its nanopubs if that fits, and otherwise list by list, so that
+            // a list that does not fit as a whole does not keep the others from being
+            // compared (issue #287). The peers' lists hold what this registry has, as a rule,
+            // so it is the quota as a whole that their list of all nanopubs has to fit into.
+            for (String typeHash : loadOrder(s, ph, peerLists, AgentFilter.getQuota(s, ph))) {
                 loadListFromPeers(s, ph, typeHash, peerLists, new AtomicLong());
             }
         } catch (RuntimeException ex) {
@@ -2441,6 +2463,12 @@ public enum Task implements Serializable {
     /**
      * Loads a list of a pubkey for {@link #LOAD_FULL}, from every peer whose copy holds other
      * nanopubs than this registry's, as far as the pubkey's quota allows.
+     *
+     * <p>
+     * A copy that has more new entries than the quota has room for is left out as a whole
+     * (see {@link AgentFilter#seemsToFit}, issue #287): a peer with a larger quota for the
+     * pubkey, or one that enforces none, would otherwise fill this registry's quota up with
+     * a part of its list. The copy of another peer that fits is still taken.
      *
      * <p>
      * The peers are asked one after the other, each for what comes after this registry's list
@@ -2480,6 +2508,11 @@ public enum Task implements Serializable {
             if (peerList.checksum() != null && peerList.checksum().equals(getListChecksum(s, ph, typeHash))) {
                 logger.debug("Pubkey {}, typeHash={}: peer {} holds the same nanopubs", ph, typeHash, peer.getKey());
                 listIsIn = true;
+                continue;
+            }
+            if (!AgentFilter.seemsToFit(s, ph, typeHash, peerList.size())) {
+                logger.info("Pubkey {}, typeHash={}: the {} entries of peer {} do not fit into the room its quota has left ({}); leaving the list out",
+                        ph, typeHash, peerList.size(), peer.getKey(), AgentFilter.getRoom(s, ph));
                 continue;
             }
             String checksums = buildChecksumFallbacks(s, ph, typeHash);

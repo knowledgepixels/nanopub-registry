@@ -335,17 +335,28 @@ public final class StoreSync {
         // The order LOAD_FULL loads the lists of an account in: the maintenance lists first
         // and then from the shortest, if the quota cannot take them all (issue #260).
         for (String typeHash : Task.loadOrder(s, pubkey, Map.of(store, lists))) {
-            Missing missing = missing(s, store, checksum, pubkey, typeHash, lists.get(typeHash));
+            NanopubLoader.PeerList list = lists.get(typeHash);
+            boolean maintenanceList = AgentFilter.isMaintenanceList(typeHash, pubkey);
+            // A list is taken as a whole or not at all (issue #287). Going by the sizes
+            // first, which costs nothing: the entries of a long list that does not fit are
+            // not even asked for.
+            if (list != null && !sameAsHere(s, pubkey, typeHash, list) && !AgentFilter.seemsToFit(s, pubkey, typeHash, list.size())) {
+                logger.info("Store {}: the {} entries of list {} of pubkey {} do not fit into the room its quota has left ({}); leaving the list out",
+                        store, list.size(), typeHash, pubkey, AgentFilter.getRoom(s, pubkey));
+                stoppedAtQuota = true;
+                continue;
+            }
+            Missing missing = missing(s, store, checksum, pubkey, typeHash, list);
             if (missing == null) {
                 continue;
             }
-            boolean maintenanceList = AgentFilter.isMaintenanceList(typeHash, pubkey);
-            if (!maintenanceList && AgentFilter.isOverQuota(s, pubkey)) {
-                // One list that lacks something the quota has no room for settles it. The
-                // maintenance lists, which have a margin of their own, come first in the
-                // order, so none of the lists after this one is asked for.
+            // And then by what the list lacks here, which the sizes do not tell if this
+            // registry's list has entries that the store's has not.
+            if (!maintenanceList && missing.lacking() > AgentFilter.getRoom(s, pubkey)) {
+                logger.info("Store {}: list {} of pubkey {} has {} nanopub(s) more than this registry's, which do not fit into the room its quota has left ({}); leaving the list out",
+                        store, typeHash, pubkey, missing.lacking(), AgentFilter.getRoom(s, pubkey));
                 stoppedAtQuota = true;
-                break;
+                continue;
             }
             AtomicBoolean full = new AtomicBoolean(false);
             Reading reading = new Reading();
@@ -354,7 +365,11 @@ public final class StoreSync {
             }
             loadedFrom.add(typeHash);
             if (full.get()) {
+                // The quota was reached all the same, by what came in from elsewhere in
+                // the meantime. Nothing but maintenance nanopubs fits any more, and their
+                // lists come first in the order.
                 stoppedAtQuota = true;
+                break;
             } else if (!readToTheEnd(reading, missing, deadline, typeHash, pubkey)) {
                 complete = false;
                 break;
@@ -364,16 +379,18 @@ public final class StoreSync {
         if (added > 0) {
             logger.info("Store {}: took {} nanopub(s) of pubkey {}", store, added, pubkey);
         }
-        if (stoppedAtQuota) {
+        if (!complete) {
+            // The row stays due, and the next pass goes on, also if a list was left out for
+            // the quota before the time ran out in another one.
+            if (added == 0) {
+                throw new IOException("a pass over the lists of pubkey " + pubkey + " took longer than " + PASS_BUDGET_MS / 1000 + "s and brought nothing");
+            }
+        } else if (stoppedAtQuota) {
             // Due again once the quota has grown. The account stays as it is: a registry that
             // got the same nanopubs from a live peer would not have marked it capped either.
             int quota = AgentFilter.getQuota(s, pubkey);
             logger.info("Store {}: holds more nanopubs of pubkey {} than its quota of {} takes", store, pubkey, quota);
             record(s, row, new Document("$set", new Document("blockedAtQuota", quota)));
-        } else if (!complete) {
-            if (added == 0) {
-                throw new IOException("a pass over the lists of pubkey " + pubkey + " took longer than " + PASS_BUDGET_MS / 1000 + "s and brought nothing");
-            }
         } else if (added == 0 || nothingLeft(s, store, checksum, pubkey, lists, loadedFrom)) {
             // All of it is on this registry's lists, or what is not cannot be taken: not
             // covered, or refused for good. Something that was only refused for now, such as
@@ -401,9 +418,19 @@ public final class StoreSync {
 
     /**
      * Where to go on reading a list of a store: after the entry with this checksum (null for
-     * the start), with this nanopub, which leaves this many entries.
+     * the start), with this nanopub, which leaves this many entries, of which this registry's
+     * list lacks this many.
      */
-    record Missing(String afterChecksum, String firstNp, long expected) {
+    record Missing(String afterChecksum, String firstNp, long expected, long lacking) {
+    }
+
+    /**
+     * Whether a list of a store holds the nanopubs that this registry's list of the same
+     * pubkey and type holds, going by the checksums, or nothing at all.
+     */
+    private static boolean sameAsHere(ClientSession s, String pubkey, String typeHash, NanopubLoader.PeerList storeList) {
+        return storeList.size() == 0
+                || (storeList.checksum() != null && storeList.checksum().equals(RegistryDB.getListChecksum(s, pubkey, typeHash)));
     }
 
     /**
@@ -414,13 +441,12 @@ public final class StoreSync {
      * or every entry of the store's is on this registry's
      */
     private static Missing missing(ClientSession s, String store, String checksum, String pubkey, String typeHash, NanopubLoader.PeerList storeList) throws IOException {
-        if (storeList == null || storeList.size() == 0) {
-            return null;
-        }
-        if (storeList.checksum() != null && storeList.checksum().equals(RegistryDB.getListChecksum(s, pubkey, typeHash))) {
+        if (storeList == null || sameAsHere(s, pubkey, typeHash, storeList)) {
             return null;
         }
         List<Entry> entries = retrieveEntriesFromStore(store, checksum, pubkey, typeHash, storeList.size());
+        int first = -1;
+        long lacking = 0;
         for (int from = 0; from < entries.size(); from += 1000) {
             List<Entry> batch = entries.subList(from, Math.min(from + 1000, entries.size()));
             Set<String> held = new HashSet<>();
@@ -430,12 +456,17 @@ public final class StoreSync {
             }
             for (int i = 0; i < batch.size(); i++) {
                 if (!held.contains(batch.get(i).np())) {
-                    int first = from + i;
-                    return new Missing(first == 0 ? null : entries.get(first - 1).checksum(), entries.get(first).np(), entries.size() - first);
+                    if (first < 0) {
+                        first = from + i;
+                    }
+                    lacking++;
                 }
             }
         }
-        return null;
+        if (first < 0) {
+            return null;
+        }
+        return new Missing(first == 0 ? null : entries.get(first - 1).checksum(), entries.get(first).np(), entries.size() - first, lacking);
     }
 
     // ------------------------------------------------------------------ requests to a store
