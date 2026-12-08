@@ -1,3 +1,17 @@
+## [1.20.1](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.20.0...nanopub-registry-1.20.1) (2026-12-08)
+
+### Dependency updates
+
+* **core-deps:** update dependency org.nanopub:nanopub to v1.103.0 ([d42a8ec](https://github.com/knowledgepixels/nanopub-registry/commit/d42a8ecea0469e2d69fc33432a5ce94a538bc980))
+
+### Bug Fixes
+
+* under a quota, load only lists that fit as a whole ([41381bf](https://github.com/knowledgepixels/nanopub-registry/commit/41381bf4ddd80de0fe0d7f27a2c774dd20ea577b)), closes [#287](https://github.com/knowledgepixels/nanopub-registry/issues/287)
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([4cbd9d8](https://github.com/knowledgepixels/nanopub-registry/commit/4cbd9d8653dcf2ad50b4dd1eebf48ae84185d502))
+
 ## [1.20.0](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.19.0...nanopub-registry-1.20.0) (2026-12-07)
 
 ### Features
