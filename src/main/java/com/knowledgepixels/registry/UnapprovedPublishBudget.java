@@ -54,6 +54,13 @@ public final class UnapprovedPublishBudget {
     }
 
     /**
+     * Whether this instance has an allowance for unapproved publishing at all, spent or not.
+     */
+    static boolean isOffered() {
+        return quota() > 0;
+    }
+
+    /**
      * How many nanopublications all unapproved pubkeys together may publish per window.
      */
     private static int quota() {
