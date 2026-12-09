@@ -1,3 +1,13 @@
+## [1.20.2](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.20.1...nanopub-registry-1.20.2) (2026-12-09)
+
+### Bug Fixes
+
+* refuse a POST from an unapproved pubkey that the peers would not take ([b7e0413](https://github.com/knowledgepixels/nanopub-registry/commit/b7e041324023b6a85142993499f028cbb91e7b98)), closes [#291](https://github.com/knowledgepixels/nanopub-registry/issues/291)
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([f4dc65e](https://github.com/knowledgepixels/nanopub-registry/commit/f4dc65effd881e1ac78e03660e91c50cb69dad48))
+
 ## [1.20.1](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.20.0...nanopub-registry-1.20.1) (2026-12-08)
 
 ### Dependency updates
