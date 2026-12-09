@@ -111,6 +111,8 @@ services:
 #     - REGISTRY_UNAPPROVED_PUBLISH_QUOTA=100  # Nanopubs all unapproved pubkeys together may publish per window
 #                                              # (0 disables unapproved publishing, answering 403 instead of 429)
 #     - REGISTRY_UNAPPROVED_PUBLISH_WINDOW=3600  # Length of that window, in seconds
+#     - REGISTRY_UNAPPROVED_SYNC_MAX_AGE=86400  # How old a nanopub of an unapproved pubkey may be, by its creation time,
+#                                               # to be taken, in a POST or from a peer; one without a creation time is not taken
 #     - REGISTRY_QUOTA_AUTHORITIES=<pubkeyHash> <pubkeyHash>  # Pubkeys whose quota grants (nanopubs of type npx:QuotaGrant)
 #                                             # set the quota of an approved account without touching this file: 64 lowercase
 #                                             # hex characters each, whitespace-separated. An explicit quota (Section 1) wins

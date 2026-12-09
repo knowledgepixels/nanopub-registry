@@ -296,6 +296,7 @@ class PublishPolicyTest {
     @Test
     void anUnapprovedPubkeyPublishesOutOfTheSharedAllowance() throws Exception {
         configureAllowance(2);
+        acceptAnyAge();
         Nanopub np = nanopub(PLAIN_AC);
         String pubkeyHash = pubkeyHashOf(np);
 
@@ -312,12 +313,79 @@ class PublishPolicyTest {
     }
 
     /**
+     * What the other registries would not take from this one is not accepted here either: a
+     * nanopub of an unapproved pubkey that was not created lately (issue #291). It would stay
+     * on this registry alone. The refusal says so, and spends nothing of the allowance.
+     */
+    @Test
+    void anOldNanopubOfAnUnapprovedPubkeyIsRefusedInAPostToo() throws Exception {
+        configureAllowance(10);
+        Nanopub np = nanopub(DATED_AC);
+        String pubkeyHash = pubkeyHashOf(np);
+
+        NanopubRejectedException e = assertThrows(NanopubRejectedException.class,
+                () -> PublishPolicy.check(session, np, pubkeyHash));
+        assertEquals(NanopubRejectedException.FORBIDDEN, e.getStatusCode(),
+                "a registry that does not enforce quotas takes it, so the client may try another");
+        assertTrue(e.getMessage().contains("was created at"), "the refusal should say what is wrong: " + e.getMessage());
+        assertTrue(e.getMessage().contains("endorse an introduction"), "and name the other way in: " + e.getMessage());
+        assertEquals(0, UnapprovedPublishBudget.used(session), "what is refused spends nothing");
+        assertEquals(PublishPolicy.PeerAdmission.SKIP, PublishPolicy.admitFromPeer(session, np, pubkeyHash),
+                "the peers' answer for the same nanopub");
+    }
+
+    /**
+     * One without a creation time cannot be told to be new, whatever the age that is accepted.
+     */
+    @Test
+    void aNanopubWithoutACreationTimeOfAnUnapprovedPubkeyIsRefusedInAPost() throws Exception {
+        configureAllowance(10);
+        acceptAnyAge();
+        Nanopub np = nanopub("RA58YcJyv1h-UmS8jI6UfFP6_LTAh59GTgpU_4lvBv7a4");
+
+        NanopubRejectedException e = assertThrows(NanopubRejectedException.class,
+                () -> PublishPolicy.check(session, np, pubkeyHashOf(np)));
+        assertEquals(NanopubRejectedException.FORBIDDEN, e.getStatusCode());
+        assertTrue(e.getMessage().contains("this one has none"), e.getMessage());
+        assertEquals(0, UnapprovedPublishBudget.used(session));
+    }
+
+    /**
+     * A nanopub that is held already is in the network as far as it gets: offering it again
+     * is not refused for its age.
+     */
+    @Test
+    void anOldNanopubThatIsHeldAlreadyIsNotRefusedForItsAge() throws Exception {
+        configureAllowance(10);
+        Nanopub np = nanopub(DATED_AC);
+        RegistryDB.loadNanopub(session, np);
+
+        assertDoesNotThrow(() -> PublishPolicy.check(session, np, pubkeyHashOf(np)));
+    }
+
+    /**
+     * An instance that offers no allowance says that, not that the nanopub is too old: a
+     * newer one would be refused all the same.
+     */
+    @Test
+    void withoutAnAllowanceTheRefusalIsNotAboutTheAge() throws Exception {
+        configureAllowance(0);
+        Nanopub np = nanopub(DATED_AC);
+
+        NanopubRejectedException e = assertThrows(NanopubRejectedException.class,
+                () -> PublishPolicy.check(session, np, pubkeyHashOf(np)));
+        assertEquals(NanopubRejectedException.FORBIDDEN, e.getStatusCode());
+        assertTrue(e.getMessage().contains("takes nothing from unapproved pubkeys"), e.getMessage());
+    }
+
+    /**
      * The allowance is one budget for the registry, not one per pubkey: pubkeys are free to
      * make, so a per-pubkey allowance would bound nothing.
      */
     @Test
     void theAllowanceIsSharedBetweenPubkeys() throws Exception {
         configureAllowance(1);
+        acceptAnyAge();
         Nanopub np = nanopub(PLAIN_AC);
 
         assertDoesNotThrow(() -> PublishPolicy.check(session, np, "firstunapprovedpubkey"));
@@ -334,6 +402,7 @@ class PublishPolicyTest {
     @Test
     void theEndorsedWayInSurvivesASpentAllowance() throws Exception {
         configureAllowance(1);
+        acceptAnyAge();
         Nanopub plain = nanopub(PLAIN_AC);
         assertDoesNotThrow(() -> PublishPolicy.check(session, plain, "someunapprovedpubkey"));
         assertThrows(NanopubRejectedException.class,
@@ -349,6 +418,7 @@ class PublishPolicyTest {
     @Test
     void anEndorsedIntroductionDoesNotSpendTheAllowance() throws Exception {
         configureAllowance(1);
+        acceptAnyAge();
         Nanopub intro = nanopub(INTRO_AC);
         seedAccount(APPROVED_ENDORSER, EntryStatus.loaded.getValue(), 1000);
         seedEndorsement(INTRO_AC, APPROVED_ENDORSER, EntryStatus.retrieved.getValue());

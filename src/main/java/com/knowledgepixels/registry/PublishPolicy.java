@@ -32,7 +32,11 @@ import static com.knowledgepixels.registry.RegistryDB.collection;
  *   <li><em>Anything else from an unapproved pubkey</em> is accepted while the registry's
  *       shared {@link UnapprovedPublishBudget} has room in the current window. This is the
  *       ordinary path: a new agent publishes a few nanopublications before anyone has
- *       approved them, and the trust network catches up.</li>
+ *       approved them, and the trust network catches up. It is open to what is new only: a
+ *       nanopublication that this registry does not hold yet needs a creation time within
+ *       {@code REGISTRY_UNAPPROVED_SYNC_MAX_AGE} seconds, as the other registries take
+ *       nothing else of an unapproved pubkey from this one (see {@link #admitFromPeer},
+ *       issue #291).</li>
  * </ol>
  *
  * <p>
@@ -71,10 +75,24 @@ public final class PublishPolicy {
                         np.getUri(), pubkeyHash);
                 return;
             }
+            String notApproved = "pubkey " + pubkeyHash + " is not approved on this registry";
+            String theWayIn = "have an approved agent endorse an introduction for this pubkey";
+            // What the peers would not take from here is not accepted here either: it would
+            // stay on this registry alone, and its publisher would not be told (issue #291).
+            // Before the allowance, which a refusal must not spend. One that is held already
+            // is in the network as far as it gets, and stores nothing new. An instance without
+            // an allowance refuses below, whatever the age.
+            if (UnapprovedPublishBudget.isOffered() && !isRecent(np) && !isHeld(mongoSession, np)) {
+                Calendar created = creationTime(np);
+                String itsAge = created == null ? "this one has none"
+                        : "this one was created at " + created.toInstant();
+                throw new NanopubRejectedException(NanopubRejectedException.FORBIDDEN,
+                        notApproved + ", where a nanopublication is only accepted with a creation time"
+                                + " (dct:created) within the last " + unapprovedMaxAgeSeconds() + " seconds, and "
+                                + itsAge + "; either publish it with a current creation time or " + theWayIn);
+            }
             UnapprovedPublishBudget.Decision decision = UnapprovedPublishBudget.tryConsume(mongoSession);
             if (!decision.granted()) {
-                String notApproved = "pubkey " + pubkeyHash + " is not approved on this registry";
-                String theWayIn = "have an approved agent endorse an introduction for this pubkey";
                 if (decision.retryAfterSeconds() > 0) {
                     // The allowance is spent for this window only, so the same nanopublication
                     // offered later gets in: ask for patience rather than send the client away.
@@ -123,9 +141,10 @@ public final class PublishPolicy {
 
     /**
      * How old a nanopublication of an unapproved pubkey may be, by its {@code dct:created},
-     * for this registry to take it from a peer, in seconds.
+     * for this registry to take it, from a peer or in a POST, in seconds. The setting is named
+     * after the peer sync, where it was introduced (issue #221).
      */
-    static long unapprovedFromPeerMaxAgeSeconds() {
+    static long unapprovedMaxAgeSeconds() {
         return Long.parseLong(Utils.getEnv("REGISTRY_UNAPPROVED_SYNC_MAX_AGE", "86400"));
     }
 
@@ -166,9 +185,7 @@ public final class PublishPolicy {
         if (!AgentFilter.isQuotaEnforced()) {
             return PeerAdmission.TAKE;
         }
-        String artifactCode = TrustyUriUtils.getArtifactCode(np.getUri().stringValue());
-        boolean held = artifactCode != null
-                && RegistryDB.has(mongoSession, Collection.NANOPUBS.toString(), artifactCode);
+        boolean held = isHeld(mongoSession, np);
         if (AgentFilter.isAllowed(mongoSession, pubkeyHash)) {
             if (!AgentFilter.isOverQuotaFor(mongoSession, pubkeyHash, np)) {
                 return PeerAdmission.TAKE;
@@ -187,7 +204,7 @@ public final class PublishPolicy {
         }
         if (!isRecent(np)) {
             logger.debug("Not taking {} of unapproved pubkey {} from a peer: not created within the last {}s",
-                    np.getUri(), pubkeyHash, unapprovedFromPeerMaxAgeSeconds());
+                    np.getUri(), pubkeyHash, unapprovedMaxAgeSeconds());
             return PeerAdmission.SKIP;
         }
         if (!UnapprovedPublishBudget.tryConsume(mongoSession).granted()) {
@@ -200,21 +217,35 @@ public final class PublishPolicy {
     }
 
     /**
-     * Whether a nanopublication was created within {@link #unapprovedFromPeerMaxAgeSeconds}.
+     * Whether a nanopublication was created within {@link #unapprovedMaxAgeSeconds}.
      * One without a creation time, or with one that cannot be read, is not recent. One from
      * the future is, as far as this goes; loading refuses it if it is more than a minute ahead.
      */
     static boolean isRecent(Nanopub np) {
-        Calendar created;
-        try {
-            created = np.getCreationTime();
-        } catch (Exception ex) {
-            return false;
-        }
+        Calendar created = creationTime(np);
         if (created == null) {
             return false;
         }
-        return created.getTimeInMillis() >= System.currentTimeMillis() - unapprovedFromPeerMaxAgeSeconds() * 1000;
+        return created.getTimeInMillis() >= System.currentTimeMillis() - unapprovedMaxAgeSeconds() * 1000;
+    }
+
+    /**
+     * The creation time of a nanopublication, or null if it has none or one that cannot be read.
+     */
+    private static Calendar creationTime(Nanopub np) {
+        try {
+            return np.getCreationTime();
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    /**
+     * Whether this registry holds a nanopublication already.
+     */
+    private static boolean isHeld(ClientSession mongoSession, Nanopub np) {
+        String artifactCode = TrustyUriUtils.getArtifactCode(np.getUri().stringValue());
+        return artifactCode != null && RegistryDB.has(mongoSession, Collection.NANOPUBS.toString(), artifactCode);
     }
 
     /**

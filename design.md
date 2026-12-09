@@ -196,7 +196,7 @@ backoff, and moves on to the next registry on `401`, `403`, `404` and `405`:
 | Status | Meaning | Causes |
 |---|---|---|
 | `400` | The body is not a nanopublication | malformed nanopub, unparseable RDF |
-| `403` | This registry will not take it, another one may | types not covered, pubkey not authorized, quota exhausted, unapproved publishing switched off entirely, `npx:ProtectedNanopub` on a public instance |
+| `403` | This registry will not take it, another one may | types not covered, pubkey not authorized, quota exhausted, unapproved publishing switched off entirely, a nanopublication of an unapproved pubkey without a recent creation time, `npx:ProtectedNanopub` on a public instance |
 | `413` | Over a limit every registry enforces | more than 1200 triples, over 1,000,000 bytes |
 | `422` | Breaks a content rule every registry enforces | `dct:created` more than 60 s in the future, graph URI outside the nanopub URI, artifact code that does not verify, no valid signature |
 | `429` | This registry will not take it *yet*, with `Retry-After` | the shared allowance for unapproved publishing is spent for this window |
@@ -218,7 +218,9 @@ decided in this order (see [PublishPolicy.java](src/main/java/com/knowledgepixel
    introduction has to declare the pubkey it is signed with, so this grants exactly one specific nanopublication.
 3. **Anything else from an unapproved pubkey** is accepted while the registry's shared allowance
    (`REGISTRY_UNAPPROVED_PUBLISH_QUOTA` per `REGISTRY_UNAPPROVED_PUBLISH_WINDOW`) has room, and answered with `429`
-   once it is spent.
+   once it is spent. It has to be new: a nanopublication that the registry does not hold yet is refused with `403`
+   unless it was created (`dct:created`) within `REGISTRY_UNAPPROVED_SYNC_MAX_AGE` seconds (default 86400, one day).
+   One without a creation time is not new. Such a refusal spends nothing of the allowance.
 
 Rule 2 is what keeps the network enterable: an agent becomes approved by having an introduction endorsed, and an
 introduction no registry accepts can never be endorsed. Rule 3 is the ordinary path — a new agent publishes a few
@@ -232,13 +234,17 @@ registry does not hold yet cannot be resolved and is recorded as `discarded` —
 endorsement published ahead of the introduction it is for, the case rule 2 exists to serve.
 
 The same rules decide what this registry takes from its peers, in peer sync and from the legacy servers (issue #221;
-see `PublishPolicy.admitFromPeer`), with two differences:
+see `PublishPolicy.admitFromPeer`), drawing on the same allowance as POSTs:
 
-- Rule 3 only takes what was created (`dct:created`) within `REGISTRY_UNAPPROVED_SYNC_MAX_AGE` seconds (default
-  86400, one day), and draws on the same allowance as POSTs. The allowance is for what newcomers publish before they
-  are approved, which is new. What a peer passes on in bulk, when it is first synced from or after a while without
-  contact, is mostly older, and would otherwise spend the allowance that newcomers publishing here need. A creation
-  time is the publisher's say, so this does not stop a flood; the allowance does.
+- The allowance is for what newcomers publish before they are approved, which is new. What a peer passes on in
+  bulk, when it is first synced from or after a while without contact, is mostly older, and would otherwise spend
+  the allowance that newcomers publishing here need. That is what the condition on the creation time in rule 3 is
+  for. A creation time is the publisher's say, so it does not stop a flood; the allowance does.
+- The condition holds for POSTs too so that the registries agree (issue #291). Applied to peers only, it had a
+  registry accept in a POST what no other enforcing registry then took from it: a nanopublication without a
+  creation time stayed on the one registry it was posted to, and its publisher was not told. Some difference
+  remains: a peer whose own allowance is spent, or that reads the nanopublication only after it has reached the
+  maximum age, still leaves it out.
 - A nanopublication the registry holds already is not judged again: taking it stores nothing new, so it spends
   neither a quota nor the allowance, which would otherwise happen once for every peer that passes it on.
 
