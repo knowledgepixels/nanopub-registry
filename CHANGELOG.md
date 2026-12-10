@@ -1,3 +1,13 @@
+## [1.21.0](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.20.2...nanopub-registry-1.21.0) (2026-12-10)
+
+### Features
+
+* carry the rete binary in the registry image ([ae308d9](https://github.com/knowledgepixels/nanopub-registry/commit/ae308d907bbbc9b6e8b438759f9ca789748fe55c))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([2441d1e](https://github.com/knowledgepixels/nanopub-registry/commit/2441d1e1dde31dd09a1fbe210834743274d6596e))
+
 ## [1.20.2](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.20.1...nanopub-registry-1.20.2) (2026-12-09)
 
 ### Bug Fixes
