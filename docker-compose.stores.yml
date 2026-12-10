@@ -1,0 +1,38 @@
+# A read-only registry that serves a folder of registry files: a directory of stores. Every
+# .rete file in ./data/stores (STORES_DIR in the environment overrides it) is served as a
+# registry of its own under /r/<content hash>/, and listed at the root. It takes no
+# nanopublications (POST answers 405), computes no trust state, needs no database and syncs
+# with nobody. Live registries that have its URL among their peers (REGISTRY_PEER_URLS) load
+# from it what their coverage and quota allow.
+#
+#   docker compose -f docker-compose.stores.yml up -d
+#
+# The image carries the rete binary, and the instance starts one `rete serve` per file itself.
+# Put a file in place by renaming it within the same filesystem (mv incoming/x.rete
+# data/stores/), so that it is complete when it appears, and take one out by moving it away.
+# The folder is looked at every 30 seconds; no restart is needed. Files are built with
+# scripts/build-readonly.sh.
+services:
+
+  registry:
+    image: nanopub/registry:latest
+    restart: unless-stopped
+    ports:
+      - "9292:9292"
+      # :9293 is only accessible from localhost as it is used for the /metrics endpoint
+      - "127.0.0.1:9293:9293"
+    environment:
+      - REGISTRY_READ_ONLY_STORE_DIR=/data/stores
+      # The public URL of this instance:
+      - REGISTRY_SERVICE_URL=https://url.of.this.registry.com/
+    volumes:
+      - ${STORES_DIR:-./data/stores}:/data/stores:ro
+    # One limit for the registry and all its rete processes. rete takes no memory limit of its
+    # own (caviri/rete#601), so without this a large store can take the memory of the other
+    # services on the host. At the limit the kernel stops a process inside this container only:
+    # a rete process is started again by the registry, and the registry by the restart policy.
+    mem_limit: ${STORES_MEMORY_LIMIT:-8g}
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -328,6 +328,21 @@
               </arguments>
             </configuration>
           </execution>
+          <execution>
+            <!-- The rete binary for the image (see rete.Dockerfile); jib adds it below. -->
+            <id>rete-binary</id>
+            <phase>prepare-package</phase>
+            <goals>
+              <goal>exec</goal>
+            </goals>
+            <configuration>
+              <executable>bash</executable>
+              <arguments>
+                <argument>${project.basedir}/scripts/rete-binary.sh</argument>
+                <argument>${project.build.directory}/rete/rete</argument>
+              </arguments>
+            </configuration>
+          </execution>
         </executions>
       </plugin>
       <plugin>
@@ -361,7 +376,18 @@
                 <into>/data</into>
                 <includes>setting.trig</includes>
               </path>
+              <path>
+                <!-- For a read-only instance that serves a folder of files (REGISTRY_READ_ONLY_STORE_DIR) -->
+                <from>${project.build.directory}/rete</from>
+                <into>/usr/local/bin</into>
+              </path>
             </paths>
+            <permissions>
+              <permission>
+                <file>/usr/local/bin/rete</file>
+                <mode>755</mode>
+              </permission>
+            </permissions>
           </extraDirectories>
         </configuration>
       </plugin>

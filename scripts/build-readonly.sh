@@ -20,9 +20,9 @@
 #                    (measured with 1024: 1.3 GB at the peak, and 5m46s where it took 4m24s).
 set -euo pipefail
 
-# The rete version is the one readonly.Dockerfile names, so that a file is built by the version that serves it.
-RETE_IMAGE="${RETE_IMAGE:-$(sed -n 's/^FROM \(ghcr\.io\/caviri\/rete-cli:[^ ]*\) AS rete$/\1/p' "$(dirname "$0")/../readonly.Dockerfile")}"
-[ -n "$RETE_IMAGE" ] || { echo "No rete image named in readonly.Dockerfile; set RETE_IMAGE" >&2; exit 2; }
+# The rete version is the one rete.Dockerfile names, so that a file is built by the version that serves it.
+RETE_IMAGE="${RETE_IMAGE:-$(sed -n 's/^FROM \(ghcr\.io\/caviri\/rete-cli:[^ ]*\) AS rete$/\1/p' "$(dirname "$0")/../rete.Dockerfile")}"
+[ -n "$RETE_IMAGE" ] || { echo "No rete image named in rete.Dockerfile; set RETE_IMAGE" >&2; exit 2; }
 JAR="${REGISTRY_JAR:-$(ls -t "$(dirname "$0")"/../target/nanopub-registry-*-fat.jar 2>/dev/null | head -1)}"
 [ -n "$JAR" ] || { echo "No fat jar in target/; run ./mvnw package -DskipTests first" >&2; exit 2; }
 
