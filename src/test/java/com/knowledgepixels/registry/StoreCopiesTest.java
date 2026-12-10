@@ -205,11 +205,10 @@ class StoreCopiesTest {
 
         copier().run();
 
-        Path copy = copies.resolve("liddi.rete");
-        assertEquals("the registry file of LIDDI", Files.readString(copy));
+        Path copy = copies.resolve(hash + ".rete");
+        assertEquals("the registry file of LIDDI", Files.readString(copy), "named by its hash");
         assertEquals(Map.of(copy, hash), folder.served(), "served like any other file, under its hash");
-        assertEquals("liddi", RegistryStores.label(hash), "labelled as the source labels it");
-        assertTrue(ledger().contains(hash + " liddi "), "and recorded as held");
+        assertTrue(ledger().contains(hash + " liddi "), "and recorded as held, with the label the source gives it");
         assertEquals(List.of(hash + ".rete.part"), launcher.verified, "checked once, before it was put in place, and not again once served");
         try (var partials = Files.list(copies.resolve(StoreCopies.PARTIAL_DIR))) {
             assertEquals(0, partials.count());
@@ -225,20 +224,20 @@ class StoreCopiesTest {
         copier().run();
 
         assertEquals(0, fileRequests());
-        assertFalse(Files.exists(copies.resolve("theirs.rete")));
+        assertFalse(Files.exists(copies.resolve(hash + ".rete")));
         assertTrue(ledger().contains(hash + " mine "), "a file of its own that is served and intact is recorded as held too");
     }
 
     @Test
     void aFileThatWasTakenOutIsNotCopiedAgain() throws IOException {
-        offer("liddi", "the registry file of LIDDI");
+        String hash = offer("liddi", "the registry file of LIDDI");
         Files.writeString(own.resolve("mine.rete"), "the registry file of mine");
         folder.scan();
         StoreCopies copier = copier();
         copier.run();
         assertEquals(1, fileRequests());
 
-        Files.delete(copies.resolve("liddi.rete"));
+        Files.delete(copies.resolve(hash + ".rete"));
         Files.delete(own.resolve("mine.rete"));
         folder.scan();
         offer("mine", "the registry file of mine");
@@ -253,7 +252,7 @@ class StoreCopiesTest {
         String hash = offer("liddi", "the registry file of LIDDI");
         StoreCopies copier = copier();
         copier.run();
-        Files.delete(copies.resolve("liddi.rete"));
+        Files.delete(copies.resolve(hash + ".rete"));
         folder.scan();
 
         Path ledger = copies.resolve(StoreCopies.LEDGER);
@@ -261,7 +260,7 @@ class StoreCopiesTest {
         copier.run();
 
         assertEquals(2, fileRequests());
-        assertEquals(Map.of(copies.resolve("liddi.rete"), hash), folder.served());
+        assertEquals(Map.of(copies.resolve(hash + ".rete"), hash), folder.served());
     }
 
     @Test
@@ -297,7 +296,7 @@ class StoreCopiesTest {
         assertEquals(Map.of(), folder.served());
 
         copier.run();
-        assertEquals(content, Files.readString(copies.resolve("liddi.rete")));
+        assertEquals(content, Files.readString(copies.resolve(hash + ".rete")));
         assertFalse(Files.exists(part));
         assertTrue(requests.contains("GET /r/" + hash + ".rete range=bytes=10- if-range=\"" + hash + "\" if-none-match=null"),
                 "the rest is asked for, as long as the file is the same: " + requests);
@@ -312,7 +311,7 @@ class StoreCopiesTest {
 
         copier.run();
         assertEquals(Map.of(), folder.served());
-        assertFalse(Files.exists(copies.resolve("liddi.rete")));
+        assertFalse(Files.exists(copies.resolve(listed + ".rete")));
         assertFalse(Files.exists(copies.resolve(StoreCopies.PARTIAL_DIR).resolve(listed + ".rete.part")));
         assertFalse(Files.exists(copies.resolve(StoreCopies.LEDGER)) && ledger().contains(listed));
 
@@ -328,7 +327,7 @@ class StoreCopiesTest {
 
         assertEquals(List.of(hash + ".rete.part"), launcher.verified);
         assertEquals(Map.of(), folder.served());
-        assertFalse(Files.exists(copies.resolve("liddi.rete")));
+        assertFalse(Files.exists(copies.resolve(hash + ".rete")));
     }
 
     @Test
@@ -341,7 +340,7 @@ class StoreCopiesTest {
 
         filesAnswer503 = false;
         copier.run();
-        assertEquals(Map.of(copies.resolve("liddi.rete"), hash), folder.served());
+        assertEquals(Map.of(copies.resolve(hash + ".rete"), hash), folder.served());
         assertTrue(requests.stream().anyMatch(r -> r.startsWith("GET /.json") && !r.endsWith("if-none-match=null")),
                 "the list is asked for with its ETag: " + requests);
     }
@@ -363,20 +362,26 @@ class StoreCopiesTest {
 
         copier(40).run();
 
-        assertEquals(Map.of(copies.resolve("small.rete"), small), folder.served());
+        assertEquals(Map.of(copies.resolve(small + ".rete"), small), folder.served());
         assertEquals(1, fileRequests(), "the other does not fit into the 40 bytes along with it");
     }
 
+    /**
+     * A copy is called by its hash, and what it is about, its card says. A file of another
+     * name in the copies folder stays as it is.
+     */
     @Test
-    void aCopyDoesNotReplaceAFileOfTheSameName() throws IOException {
+    void aCopyIsNamedByItsHashAndCalledAsItsCardSays() throws IOException {
         Files.writeString(copies.resolve("liddi.rete"), "a registry file that happens to be called so");
         folder.scan();
-        String hash = offer("liddi", "the registry file of LIDDI");
+        String hash = offer("liddi", "the registry file of LIDDI\ntitle: LIDDI\n");
 
         copier().run();
 
         assertEquals("a registry file that happens to be called so", Files.readString(copies.resolve("liddi.rete")));
-        assertEquals("the registry file of LIDDI", Files.readString(copies.resolve("liddi-" + hash + ".rete")));
+        assertEquals("the registry file of LIDDI\ntitle: LIDDI\n", Files.readString(copies.resolve(hash + ".rete")));
+        assertEquals(hash, RegistryStores.label(hash));
+        assertEquals("LIDDI", RegistryStores.card(hash).title());
     }
 
     @Test
@@ -408,7 +413,7 @@ class StoreCopiesTest {
     }
 
     @Test
-    void labelsAreMadeSafeForAFileName() {
+    void labelsAreMadeSafeForTheLedger() {
         String hash = "0123456789abcdef0123456789abcdef";
         assertEquals("liddi-2026.v1", StoreCopies.safeLabel("liddi-2026.v1", hash));
         assertEquals("_etc_passwd", StoreCopies.safeLabel("/etc/passwd", hash));

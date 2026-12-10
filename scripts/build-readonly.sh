@@ -2,13 +2,18 @@
 # Builds a read-only registry file: nanopub files -> registry.nq.gz (the N-Quads source, via
 # the registry's Build command) -> registry.rete (via the rete CLI container).
 #
-#   scripts/build-readonly.sh OUTDIR INPUT... [-- BUILD-OPTIONS...]
+#   scripts/build-readonly.sh --title TITLE [--description TEXT] [--license LICENSE] [--source URL]
+#                             OUTDIR INPUT... [-- BUILD-OPTIONS...]
 #
 # Example:
-#   scripts/build-readonly.sh data/readonly dumps/*.trig.gz -- --setting setting.trig --test-instance
+#   scripts/build-readonly.sh --title "LIDDI" --description "$(cat liddi.md)" \
+#     data/readonly dumps/*.trig.gz -- --setting setting.trig --test-instance
 #
-# Needs the fat jar in target/ (./mvnw package -DskipTests) and Docker. Keep the .nq.gz:
-# the rete format is pre-1.0, and a format change means re-running only the second step.
+# The title, and the description (Markdown, up to 8 KiB), licence and source if given, go into
+# the file's Dataset Card. A directory that serves the file shows them for it, and so does every
+# copy: they are part of the file and of its content hash, so changing them later makes it
+# another file. Needs the fat jar in target/ (./mvnw package -DskipTests) and Docker. Keep the
+# .nq.gz: the rete format is pre-1.0, and a format change means re-running only the second step.
 #
 # For a large input, both steps need to be given memory or told to do with less:
 #   JAVA_OPTS        for the first step, which keeps about 1 KB per nanopub on the heap (109,000
@@ -26,10 +31,27 @@ RETE_IMAGE="${RETE_IMAGE:-$(sed -n 's/^FROM \(ghcr\.io\/caviri\/rete-cli:[^ ]*\)
 JAR="${REGISTRY_JAR:-$(ls -t "$(dirname "$0")"/../target/nanopub-registry-*-fat.jar 2>/dev/null | head -1)}"
 [ -n "$JAR" ] || { echo "No fat jar in target/; run ./mvnw package -DskipTests first" >&2; exit 2; }
 
-if [ $# -lt 2 ]; then
-  sed -n '2,12p' "$0"
+usage() {
+  sed -n '2,17p' "$0" >&2
   exit 2
-fi
+}
+
+title=""
+card_args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --title|--description|--license|--source)
+      [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; }
+      [ "$1" = "--title" ] && title="$2"
+      card_args+=("$1" "$2")
+      shift 2
+      ;;
+    --*) echo "Unknown option $1" >&2; usage ;;
+    *) break ;;
+  esac
+done
+[ -n "$title" ] || { echo "Give the file a title with --title: directories show it for the file." >&2; usage; }
+[ $# -ge 2 ] || usage
 
 outdir="$1"; shift
 inputs=()
@@ -49,7 +71,7 @@ java ${JAVA_OPTS:-} -cp "$JAR" com.knowledgepixels.registry.readonly.Build \
 
 echo "== 2/2 building $outdir/registry.rete with $RETE_IMAGE"
 docker run --rm -v "$(cd "$outdir" && pwd):/data" "$RETE_IMAGE" \
-  build /data/registry.nq.gz -o /data/registry.rete --card --title "Nanopub Registry snapshot" ${RETE_BUILD_OPTS:-}
+  build /data/registry.nq.gz -o /data/registry.rete --card "${card_args[@]}" ${RETE_BUILD_OPTS:-}
 
 echo "== done: $(ls -la "$outdir/registry.rete" | awk '{print $5}') bytes"
 echo "   serve with: READONLY_DATA_DIR=$outdir docker compose -f docker-compose.readonly.yml up -d"

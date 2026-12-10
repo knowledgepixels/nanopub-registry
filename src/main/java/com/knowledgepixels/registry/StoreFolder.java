@@ -139,6 +139,17 @@ public final class StoreFolder implements AutoCloseable {
          */
         Served start(Path file) throws IOException;
 
+        /**
+         * Reads what a file says about itself in its Dataset Card. This reads the start of the
+         * file only.
+         *
+         * @return the card, or null if the file has none
+         * @throws IOException if it cannot be read
+         */
+        default RegistryStores.StoreCard card(Path file) throws IOException {
+            return null;
+        }
+
     }
 
     /**
@@ -161,7 +172,7 @@ public final class StoreFolder implements AutoCloseable {
 
     }
 
-    private record Running(long size, long modified, String hash, String label, Served served) {
+    private record Running(long size, long modified, String hash, String label, RegistryStores.StoreCard card, Served served) {
     }
 
     private final List<Path> dirs;
@@ -326,10 +337,17 @@ public final class StoreFolder implements AutoCloseable {
                     }
                     continue;
                 }
+                RegistryStores.StoreCard card = null;
+                try {
+                    card = launcher.card(file);
+                } catch (IOException | RuntimeException ex) {
+                    // Served all the same, under the name of its file.
+                    logger.warn("Could not read the card of {}: {}", file, ex.getMessage());
+                }
                 Served served = launcher.start(file);
                 String fileName = file.getFileName().toString();
                 String label = fileName.substring(0, fileName.length() - SUFFIX.length());
-                running.put(file, new Running(size, modified, hash, label, served));
+                running.put(file, new Running(size, modified, hash, label, card == null || card.isEmpty() ? null : card, served));
                 logger.info("Store {}: serving {}", hash, file);
                 changed = true;
                 verifyLater(file, size, modified, hash);
@@ -411,6 +429,7 @@ public final class StoreFolder implements AutoCloseable {
         Map<String, RegistryStore> stores = new LinkedHashMap<>(fixed);
         Map<String, String> labels = new LinkedHashMap<>();
         Map<String, RegistryStores.StoreFile> files = new LinkedHashMap<>();
+        Map<String, RegistryStores.StoreCard> cards = new LinkedHashMap<>();
         boolean offered = !"false".equalsIgnoreCase(Utils.getEnv(FILES_ENV, "true").trim());
         running.forEach((file, r) -> {
             stores.put(r.hash(), r.served().store());
@@ -418,8 +437,11 @@ public final class StoreFolder implements AutoCloseable {
             if (offered) {
                 files.put(r.hash(), new RegistryStores.StoreFile(file, r.size()));
             }
+            if (r.card() != null) {
+                cards.put(r.hash(), r.card());
+            }
         });
-        RegistryStores.setNamed(stores, labels, files);
+        RegistryStores.setNamed(stores, labels, files, cards);
     }
 
     /**
@@ -562,8 +584,50 @@ public final class StoreFolder implements AutoCloseable {
             return m.find() ? Long.parseLong(m.group(1)) : -1;
         }
 
-        private String run(String command, Path file) throws IOException {
-            Process process = new ProcessBuilder(binary, command, file.toAbsolutePath().toString()).redirectErrorStream(true).start();
+        /**
+         * Reads the card with {@code rete card --json}.
+         */
+        @Override
+        public RegistryStores.StoreCard card(Path file) throws IOException {
+            return parseCard(run("card", file, "--json"));
+        }
+
+        /**
+         * The title, description, licence and source of a card, as {@code rete card --json}
+         * prints it, or null if it has none of them. rete caps the description at 8 KiB; what
+         * is taken here is capped in the same way, and a title at 500 characters.
+         */
+        static RegistryStores.StoreCard parseCard(String json) throws IOException {
+            com.google.gson.JsonObject card;
+            try {
+                card = new com.google.gson.Gson().fromJson(json, com.google.gson.JsonObject.class);
+            } catch (com.google.gson.JsonParseException ex) {
+                throw new IOException("its card is not valid JSON: " + ex.getMessage());
+            }
+            if (card == null) {
+                return null;
+            }
+            RegistryStores.StoreCard result = new RegistryStores.StoreCard(cardField(card, "title", 500), cardField(card, "description", 8192),
+                    cardField(card, "license", 500), cardField(card, "source", 2000));
+            return result.isEmpty() ? null : result;
+        }
+
+        private static String cardField(com.google.gson.JsonObject card, String field, int max) {
+            com.google.gson.JsonElement v = card.get(field);
+            if (v == null || !v.isJsonPrimitive() || !v.getAsJsonPrimitive().isString()) {
+                return null;
+            }
+            String s = v.getAsString().strip();
+            if (s.isEmpty()) {
+                return null;
+            }
+            return s.length() > max ? s.substring(0, max) : s;
+        }
+
+        private String run(String command, Path file, String... options) throws IOException {
+            List<String> commandLine = new ArrayList<>(List.of(binary, command, file.toAbsolutePath().toString()));
+            commandLine.addAll(List.of(options));
+            Process process = new ProcessBuilder(commandLine).redirectErrorStream(true).start();
             String output = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
             try {
                 if (!process.waitFor(5, TimeUnit.MINUTES)) {

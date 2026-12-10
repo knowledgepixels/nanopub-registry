@@ -56,8 +56,9 @@ import java.util.stream.Stream;
  * A file is downloaded into a subfolder of the copies folder, where a download that breaks
  * off is resumed later, from any source that offers the file. It is put in place only once it
  * has the content hash it is listed under and is intact, and then served by {@link StoreFolder}
- * like any other file, labelled as the source labels it. Where a file comes from does not
- * matter: it is checked against its hash, which names it on every directory.
+ * like any other file. It is called {@code <content hash>.rete}: what it is about, it says itself
+ * in its Dataset Card, which the directory shows. Where a file comes from does not matter: it is
+ * checked against its hash, which names it on every directory.
  *
  * <p>
  * Nothing that a source does is followed beyond that: a file it stops listing stays here. What
@@ -158,7 +159,7 @@ public final class StoreCopies implements AutoCloseable {
      * A file a source offers.
      *
      * @param hash   its content hash, which names it
-     * @param label  what the source labels it, made safe for a file name
+     * @param label  what the source labels it, made safe for a line of the ledger
      * @param size   its length as the source states it
      * @param url    where it is downloaded from
      * @param source the source
@@ -394,7 +395,7 @@ public final class StoreCopies implements AutoCloseable {
     }
 
     /**
-     * A label that can be the name of a file in the copies folder: letters, digits, dots,
+     * A label that can go into a line of the ledger and the log: letters, digits, dots,
      * hyphens and underscores, not starting with a dot, and not too long; the hash if nothing
      * of the label is left.
      */
@@ -539,13 +540,12 @@ public final class StoreCopies implements AutoCloseable {
     }
 
     /**
-     * Puts a copy that has been checked in place, records it, and has it served.
+     * Puts a copy that has been checked in place, records it, and has it served. It is named
+     * by its hash: a file of that name there is not served (else the file would not have been
+     * copied), and is replaced.
      */
     private void place(Offer offer, Path part) {
-        Path target = copyDir.resolve(offer.label() + ".rete");
-        if (Files.exists(target)) {
-            target = copyDir.resolve(offer.label() + "-" + offer.hash() + ".rete");
-        }
+        Path target = copyDir.resolve(offer.hash() + ".rete");
         try {
             Files.move(part, target, StandardCopyOption.ATOMIC_MOVE);
         } catch (IOException ex) {

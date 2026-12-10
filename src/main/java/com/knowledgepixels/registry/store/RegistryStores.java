@@ -33,12 +33,29 @@ public final class RegistryStores {
     private static volatile Map<String, RegistryStore> named = Map.of();
     private static volatile Map<String, String> labels = Map.of();
     private static volatile Map<String, StoreFile> files = Map.of();
+    private static volatile Map<String, StoreCard> cards = Map.of();
 
     /**
      * The file a store of a directory is served from, with the size it had when it was taken
      * up: a file of another size is another file.
      */
     public record StoreFile(Path path, long size) {
+    }
+
+    /**
+     * What the file of a store says about itself in its Dataset Card: the fields a person
+     * reads, each null if the card has none. The card is part of the file, and of its content
+     * hash, so it is the same wherever the file is served.
+     */
+    public record StoreCard(String title, String description, String license, String source) {
+
+        /**
+         * Whether it says anything.
+         */
+        public boolean isEmpty() {
+            return title == null && description == null && license == null && source == null;
+        }
+
     }
 
     private RegistryStores() {
@@ -76,9 +93,27 @@ public final class RegistryStores {
      * are served from a file this registry can read, which it then offers as they are.
      */
     public static void setNamed(Map<String, RegistryStore> stores, Map<String, String> storeLabels, Map<String, StoreFile> storeFiles) {
+        setNamed(stores, storeLabels, storeFiles, Map.of());
+    }
+
+    /**
+     * Sets the stores of a directory, with their labels, files, and what the cards of their
+     * files say.
+     */
+    public static void setNamed(Map<String, RegistryStore> stores, Map<String, String> storeLabels, Map<String, StoreFile> storeFiles,
+                                Map<String, StoreCard> storeCards) {
         labels = Map.copyOf(storeLabels);
         files = Map.copyOf(storeFiles);
+        cards = Map.copyOf(storeCards);
         named = Collections.unmodifiableMap(new LinkedHashMap<>(stores));
+    }
+
+    /**
+     * What the card of the file a store of a directory is served from says, or null if it
+     * says nothing or this registry has not read it.
+     */
+    public static StoreCard card(String name) {
+        return cards.get(name);
     }
 
     /**

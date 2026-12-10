@@ -52,6 +52,27 @@ final class FakeStoreLauncher implements StoreFolder.Launcher {
         }
     }
 
+    /**
+     * The card is in the lines of the file that start with "title: " and "description: ". A
+     * file that says its card cannot be read has none that can be.
+     */
+    @Override
+    public com.knowledgepixels.registry.store.RegistryStores.StoreCard card(Path file) throws IOException {
+        String title = null;
+        String description = null;
+        for (String line : Files.readAllLines(file)) {
+            if (line.equals("card cannot be read")) {
+                throw new IOException("no card");
+            }
+            if (line.startsWith("title: ")) {
+                title = line.substring(7);
+            } else if (line.startsWith("description: ")) {
+                description = line.substring(13);
+            }
+        }
+        return title == null && description == null ? null : new com.knowledgepixels.registry.store.RegistryStores.StoreCard(title, description, null, null);
+    }
+
     @Override
     public StoreFolder.Served start(Path file) throws IOException {
         if (failing) {

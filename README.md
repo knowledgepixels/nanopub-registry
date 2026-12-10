@@ -61,8 +61,13 @@ Build the file from nanopub files (TriG, N-Quads or Jelly, optionally gzipped; t
 
 ```bash
 ./mvnw package -DskipTests
-scripts/build-readonly.sh data/readonly dumps/*.trig.gz -- --setting setting.trig
+scripts/build-readonly.sh --title "Workshop 2026" --description "$(cat about.md)" \
+  data/readonly dumps/*.trig.gz -- --setting setting.trig
 ```
+
+The title is required. It goes into the file's Dataset Card, together with the description (Markdown, up to 8 KiB) and,
+if given, `--license` and `--source`. A directory that serves the file shows them for it, and so does every copy of
+it: they are part of the file and of its content hash, so changing them later makes it another file.
 
 The script runs the registry's `Build` command, which verifies every nanopub (trusty artifact code, signature, size
 limits) and writes `data/readonly/registry.nq.gz`, and then `rete build` in the `ghcr.io/caviri/rete-cli` container,
@@ -113,8 +118,9 @@ docker compose -f docker-compose.stores.yml up -d
 ```
 
 Every `.rete` file in that folder is then a store. It is served under `/r/<hash>/`, where the hash is the content
-hash that rete keeps in the file (32 hex characters, the one `rete info` and `rete verify` show), and it is listed
-with the name of the file as its label. The path so names the file itself: the same file has the same path on every
+hash that rete keeps in the file (32 hex characters, the one `rete info` and `rete verify` show). It is listed with
+the name of the file as its `label`, and with the `title`, `description`, `license` and `source` of the file's Dataset
+Card, those it has; the page shows the title, or the name of the file if there is none. The path so names the file itself: the same file has the same path on every
 directory that serves it, a copy can be checked against it, and two files never clash over a name. The folder is
 looked at every 30 seconds (`REGISTRY_READ_ONLY_STORE_SCAN_INTERVAL`): a new file is served, one that is
 gone is stopped, and a file replaced by another is another store, under its own hash. Put a file in place by renaming
@@ -165,7 +171,7 @@ REGISTRY_READ_ONLY_STORE_COPY_DIR=/data/copies
 
 The sources are looked at every 10 minutes (`REGISTRY_READ_ONLY_STORE_COPY_INTERVAL`, in seconds). A file a source
 offers is downloaded into the copies folder, which the instance has to be able to write to, and served like the files
-of the folder above: under the same `/r/<hash>/` path as on the source, and with the source's label. Smaller files
+of the folder above: under the same `/r/<hash>/` path as on the source, as `<hash>.rete`, and with what its card says. Smaller files
 are copied first, one at a time. A download that breaks off is resumed, from any source that offers the file. A copy
 is put in place only once it has the hash it is listed under and `rete verify` finds it intact, so it does not matter
 which source it came from. The copies take at most 50,000 MB (`REGISTRY_READ_ONLY_STORE_COPY_BUDGET`, in MB) and
