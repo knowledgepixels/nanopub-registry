@@ -16,6 +16,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -54,6 +55,11 @@ import java.util.stream.Stream;
  * be intact is unlisted and stopped, and not looked at again until it is another file. The
  * same file under two names is served once. The stores given by
  * {@code REGISTRY_READ_ONLY_STORES} are served alongside, under the names they are given.
+ *
+ * <p>
+ * The files of a second folder, the one {@link StoreCopies} copies the files of other
+ * directories into ({@code REGISTRY_READ_ONLY_STORE_COPY_DIR}), are served in the same way. A
+ * file that is in both is served from the first.
  */
 public final class StoreFolder implements AutoCloseable {
 
@@ -77,6 +83,22 @@ public final class StoreFolder implements AutoCloseable {
     public static String configuredDir() {
         String dir = Utils.getEnv(DIR_ENV, null);
         return dir == null || dir.isBlank() ? null : dir;
+    }
+
+    /**
+     * The folders whose files are stores: the one of {@link #DIR_ENV}, and the one copies of
+     * the files of other directories are kept in ({@link StoreCopies#COPY_DIR_ENV}), those
+     * that are set.
+     */
+    public static List<Path> configuredDirs() {
+        List<Path> dirs = new ArrayList<>();
+        if (configuredDir() != null) {
+            dirs.add(Path.of(configuredDir()));
+        }
+        if (StoreCopies.configuredCopyDir() != null) {
+            dirs.add(StoreCopies.configuredCopyDir());
+        }
+        return dirs;
     }
 
     /**
@@ -142,31 +164,31 @@ public final class StoreFolder implements AutoCloseable {
     private record Running(long size, long modified, String hash, String label, Served served) {
     }
 
-    private final Path dir;
+    private final List<Path> dirs;
     private final Launcher launcher;
     private final Map<String, RegistryStore> fixed;
     /**
-     * What is served, by file name.
+     * What is served, by file.
      */
-    private final Map<String, Running> running = new TreeMap<>();
-    private final Set<String> ignored = new HashSet<>();
+    private final Map<Path, Running> running = new TreeMap<>();
+    private final Set<Path> ignored = new HashSet<>();
 
     /**
-     * The files that did not verify, by file name, with the size and modification time they
-     * had then: such a file is not looked at again until it is another one.
+     * The files that did not verify, with the size and modification time they had then: such
+     * a file is not looked at again until it is another one.
      */
-    private final Map<String, long[]> notIntact = new TreeMap<>();
+    private final Map<Path, long[]> notIntact = new TreeMap<>();
 
     /**
      * The files that verified, in the same way: such a file is not verified again when it is
      * started again.
      */
-    private final Map<String, long[]> intact = new TreeMap<>();
+    private final Map<Path, long[]> intact = new TreeMap<>();
 
     /**
      * The files whose verification is waiting or under way, in the same way.
      */
-    private final Map<String, long[]> verifying = new TreeMap<>();
+    private final Map<Path, long[]> verifying = new TreeMap<>();
 
     private final Executor verifier;
     private final ExecutorService ownVerifier;
@@ -179,7 +201,19 @@ public final class StoreFolder implements AutoCloseable {
      * @param fixed    stores that are served whatever the folder holds
      */
     public StoreFolder(Path dir, Launcher launcher, Map<String, RegistryStore> fixed) {
-        this(dir, launcher, fixed, Executors.newSingleThreadExecutor(runnable -> {
+        this(List.of(dir), launcher, fixed);
+    }
+
+    /**
+     * Folders that verify their files one at a time, on a thread of their own.
+     *
+     * @param dirs     the folders whose {@code .rete} files are stores; a file in two of them
+     *                 is served from the first
+     * @param launcher what serves a file
+     * @param fixed    stores that are served whatever the folders hold
+     */
+    public StoreFolder(List<Path> dirs, Launcher launcher, Map<String, RegistryStore> fixed) {
+        this(dirs, launcher, fixed, Executors.newSingleThreadExecutor(runnable -> {
             Thread thread = new Thread(runnable, "store-verifier");
             thread.setDaemon(true);
             return thread;
@@ -190,11 +224,18 @@ public final class StoreFolder implements AutoCloseable {
      * @param verifier what runs the verification of a file that is served
      */
     public StoreFolder(Path dir, Launcher launcher, Map<String, RegistryStore> fixed, Executor verifier) {
-        this(dir, launcher, fixed, verifier, false);
+        this(List.of(dir), launcher, fixed, verifier, false);
     }
 
-    private StoreFolder(Path dir, Launcher launcher, Map<String, RegistryStore> fixed, Executor verifier, boolean own) {
-        this.dir = dir;
+    /**
+     * @param verifier what runs the verification of a file that is served
+     */
+    public StoreFolder(List<Path> dirs, Launcher launcher, Map<String, RegistryStore> fixed, Executor verifier) {
+        this(dirs, launcher, fixed, verifier, false);
+    }
+
+    private StoreFolder(List<Path> dirs, Launcher launcher, Map<String, RegistryStore> fixed, Executor verifier, boolean own) {
+        this.dirs = List.copyOf(dirs);
         this.launcher = launcher;
         this.fixed = new LinkedHashMap<>(fixed);
         this.verifier = verifier;
@@ -207,26 +248,32 @@ public final class StoreFolder implements AutoCloseable {
      * a folder that cannot be read changes nothing.
      */
     public synchronized void scan() {
-        Map<String, Path> files = new TreeMap<>();
-        try (Stream<Path> entries = Files.list(dir)) {
-            for (Path file : (Iterable<Path>) entries::iterator) {
-                String fileName = file.getFileName().toString();
-                if (fileName.endsWith(SUFFIX) && fileName.length() > SUFFIX.length() && Files.isRegularFile(file)) {
-                    files.put(fileName, file);
+        // The files of the first folder first, each folder's in the order of their names: of
+        // two copies of a file, the first is served.
+        Set<Path> files = new java.util.LinkedHashSet<>();
+        for (Path dir : dirs) {
+            Set<Path> inDir = new java.util.TreeSet<>();
+            try (Stream<Path> entries = Files.list(dir)) {
+                for (Path file : (Iterable<Path>) entries::iterator) {
+                    String fileName = file.getFileName().toString();
+                    if (fileName.endsWith(SUFFIX) && fileName.length() > SUFFIX.length() && Files.isRegularFile(file)) {
+                        inDir.add(file);
+                    }
                 }
+            } catch (IOException | RuntimeException ex) {
+                logger.warn("Could not read the folder of stores {}: {}", dir, ex.getMessage());
+                return;
             }
-        } catch (IOException | RuntimeException ex) {
-            logger.warn("Could not read the folder of stores {}: {}", dir, ex.getMessage());
-            return;
+            files.addAll(inDir);
         }
-        ignored.retainAll(files.keySet());
-        notIntact.keySet().retainAll(files.keySet());
-        intact.keySet().retainAll(files.keySet());
+        ignored.retainAll(files);
+        notIntact.keySet().retainAll(files);
+        intact.keySet().retainAll(files);
 
         boolean changed = false;
-        for (String name : new ArrayList<>(running.keySet())) {
+        for (Path name : new ArrayList<>(running.keySet())) {
             Running r = running.get(name);
-            Path file = files.get(name);
+            Path file = files.contains(name) ? name : null;
             String reason = null;
             try {
                 if (file == null) {
@@ -250,44 +297,44 @@ public final class StoreFolder implements AutoCloseable {
                 changed = true;
             }
         }
-        for (Map.Entry<String, Path> file : files.entrySet()) {
-            String fileName = file.getKey();
-            if (running.containsKey(fileName)) {
+        for (Path file : files) {
+            if (running.containsKey(file)) {
                 continue;
             }
             try {
-                long size = Files.size(file.getValue());
-                long modified = Files.getLastModifiedTime(file.getValue()).toMillis();
-                long[] failed = notIntact.get(fileName);
+                long size = Files.size(file);
+                long modified = Files.getLastModifiedTime(file).toMillis();
+                long[] failed = notIntact.get(file);
                 if (failed != null && failed[0] == size && failed[1] == modified) {
                     continue;
                 }
                 String hash;
                 try {
-                    hash = launcher.contentHash(file.getValue());
-                    notIntact.remove(fileName);
+                    hash = launcher.contentHash(file);
+                    notIntact.remove(file);
                 } catch (IOException ex) {
                     // Not a registry file. It is not looked at again until it is another file.
-                    logger.warn("Not serving {}: {}", file.getValue(), ex.getMessage());
-                    notIntact.put(fileName, new long[]{size, modified});
+                    logger.warn("Not serving {}: {}", file, ex.getMessage());
+                    notIntact.put(file, new long[]{size, modified});
                     continue;
                 }
                 String other = fixed.containsKey(hash) ? "a configured store" : running.entrySet().stream()
-                        .filter(e -> e.getValue().hash().equals(hash)).map(Map.Entry::getKey).findFirst().orElse(null);
+                        .filter(e -> e.getValue().hash().equals(hash)).map(e -> e.getKey().toString()).findFirst().orElse(null);
                 if (other != null) {
-                    if (ignored.add(fileName)) {
-                        logger.warn("Not serving {}: it is the same file as {}, which is served as {}", file.getValue(), other, hash);
+                    if (ignored.add(file)) {
+                        logger.warn("Not serving {}: it is the same file as {}, which is served as {}", file, other, hash);
                     }
                     continue;
                 }
-                Served served = launcher.start(file.getValue());
+                Served served = launcher.start(file);
+                String fileName = file.getFileName().toString();
                 String label = fileName.substring(0, fileName.length() - SUFFIX.length());
-                running.put(fileName, new Running(size, modified, hash, label, served));
-                logger.info("Store {}: serving {}", hash, file.getValue());
+                running.put(file, new Running(size, modified, hash, label, served));
+                logger.info("Store {}: serving {}", hash, file);
                 changed = true;
-                verifyLater(fileName, file.getValue(), size, modified, hash);
+                verifyLater(file, size, modified, hash);
             } catch (IOException | RuntimeException ex) {
-                logger.warn("{} could not be served: {}", file.getValue(), ex.getMessage());
+                logger.warn("{} could not be served: {}", file, ex.getMessage());
             }
         }
         if (changed) {
@@ -300,17 +347,17 @@ public final class StoreFolder implements AutoCloseable {
      * Has a file that is served checked against its hash, unless that was done or is under
      * way for this very file.
      */
-    private void verifyLater(String fileName, Path file, long size, long modified, String hash) {
-        if (same(intact.get(fileName), size, modified) || same(verifying.get(fileName), size, modified)) {
+    private void verifyLater(Path file, long size, long modified, String hash) {
+        if (same(intact.get(file), size, modified) || same(verifying.get(file), size, modified)) {
             return;
         }
         long[] check = {size, modified};
-        verifying.put(fileName, check);
+        verifying.put(file, check);
         try {
-            verifier.execute(() -> verify(fileName, file, check, hash));
+            verifier.execute(() -> verify(file, check, hash));
         } catch (RuntimeException ex) {
             // Being closed: the file goes on unverified, and is not served for much longer.
-            verifying.remove(fileName, check);
+            verifying.remove(file, check);
         }
     }
 
@@ -323,7 +370,7 @@ public final class StoreFolder implements AutoCloseable {
      * The check runs without the lock on the folder, so that the folder is looked at as usual
      * meanwhile.
      */
-    private void verify(String fileName, Path file, long[] check, String hash) {
+    private void verify(Path file, long[] check, String hash) {
         String failure = null;
         boolean interrupted = false;
         long start = System.currentTimeMillis();
@@ -335,25 +382,25 @@ public final class StoreFolder implements AutoCloseable {
             failure = ex.getMessage();
         }
         synchronized (this) {
-            verifying.remove(fileName, check);
+            verifying.remove(file, check);
             if (interrupted) {
                 return;
             }
-            Running r = running.get(fileName);
+            Running r = running.get(file);
             boolean served = r != null && r.size() == check[0] && r.modified() == check[1];
             if (failure == null) {
-                intact.put(fileName, check);
+                intact.put(file, check);
                 logger.info("Store {}: {} is intact (checked in {} s)", hash, file, (System.currentTimeMillis() - start) / 1000);
                 return;
             }
-            notIntact.put(fileName, check);
+            notIntact.put(file, check);
             if (!served) {
                 // Gone or replaced meanwhile: there is nothing of this file to take off the list.
                 logger.warn("{} is not intact: {}", file, failure);
                 return;
             }
-            logger.warn("Store {} ({}): its file is not intact: {}; unlisting it", hash, fileName, failure);
-            running.remove(fileName);
+            logger.warn("Store {} ({}): its file is not intact: {}; unlisting it", hash, file, failure);
+            running.remove(file);
             publish();
             StoreIndex.forget(hash);
             r.served().close();
@@ -365,24 +412,46 @@ public final class StoreFolder implements AutoCloseable {
         Map<String, String> labels = new LinkedHashMap<>();
         Map<String, RegistryStores.StoreFile> files = new LinkedHashMap<>();
         boolean offered = !"false".equalsIgnoreCase(Utils.getEnv(FILES_ENV, "true").trim());
-        running.forEach((fileName, r) -> {
+        running.forEach((file, r) -> {
             stores.put(r.hash(), r.served().store());
             labels.put(r.hash(), r.label());
             if (offered) {
-                files.put(r.hash(), new RegistryStores.StoreFile(dir.resolve(fileName), r.size()));
+                files.put(r.hash(), new RegistryStores.StoreFile(file, r.size()));
             }
         });
         RegistryStores.setNamed(stores, labels, files);
     }
 
     /**
-     * The files served from the folder now: their content hashes, which the stores are named
-     * by, by file name.
+     * The files served from the folders now: their content hashes, which the stores are named
+     * by, by file.
      */
-    public synchronized Map<String, String> served() {
-        Map<String, String> served = new TreeMap<>();
-        running.forEach((fileName, r) -> served.put(fileName, r.hash()));
+    public synchronized Map<Path, String> served() {
+        Map<Path, String> served = new TreeMap<>();
+        running.forEach((file, r) -> served.put(file, r.hash()));
         return served;
+    }
+
+    /**
+     * The files served now that have been checked against their hashes, as their labels by
+     * their content hashes.
+     */
+    public synchronized Map<String, String> servedIntact() {
+        Map<String, String> held = new TreeMap<>();
+        running.forEach((file, r) -> {
+            if (same(intact.get(file), r.size(), r.modified())) {
+                held.put(r.hash(), r.label());
+            }
+        });
+        return held;
+    }
+
+    /**
+     * Takes a file as checked against its hash, as it is now, so that it is not checked again
+     * when it is served. For a file that was checked before it was put in place.
+     */
+    public synchronized void markIntact(Path file) throws IOException {
+        intact.put(file, new long[]{Files.size(file), Files.getLastModifiedTime(file).toMillis()});
     }
 
     /**
@@ -393,10 +462,10 @@ public final class StoreFolder implements AutoCloseable {
         if (ownVerifier != null) {
             ownVerifier.shutdownNow();
         }
-        Map<String, Running> stopping = new LinkedHashMap<>(running);
+        Map<Path, Running> stopping = new LinkedHashMap<>(running);
         running.clear();
         publish();
-        stopping.forEach((fileName, r) -> {
+        stopping.forEach((file, r) -> {
             StoreIndex.forget(r.hash());
             r.served().close();
         });

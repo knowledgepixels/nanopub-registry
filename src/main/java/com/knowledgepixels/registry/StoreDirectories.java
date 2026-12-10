@@ -514,7 +514,7 @@ public final class StoreDirectories {
     /**
      * Reads the body of an answer, up to {@link #MAX_RESPONSE_BYTES}.
      */
-    private static String readBounded(CloseableHttpResponse resp) throws IOException {
+    static String readBounded(CloseableHttpResponse resp) throws IOException {
         if (resp.getEntity() == null) {
             throw new IOException("empty answer");
         }

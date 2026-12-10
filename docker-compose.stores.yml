@@ -25,8 +25,13 @@ services:
       - REGISTRY_READ_ONLY_STORE_DIR=/data/stores
       # The public URL of this instance:
       - REGISTRY_SERVICE_URL=https://url.of.this.registry.com/
+      # To copy the files other directories offer, and serve them too (see the README), name them and give the
+      # copies a folder this instance can write to (and mount it below):
+      # - REGISTRY_READ_ONLY_STORE_SOURCES=https://stores.registry.example.org/
+      # - REGISTRY_READ_ONLY_STORE_COPY_DIR=/data/copies
     volumes:
       - ${STORES_DIR:-./data/stores}:/data/stores:ro
+      # - ${COPIES_DIR:-./data/copies}:/data/copies
     # One limit for the registry and all its rete processes. rete takes no memory limit of its
     # own (caviri/rete#601), so without this a large store can take the memory of the other
     # services on the host. At the limit the kernel stops a process inside this container only:

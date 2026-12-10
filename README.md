@@ -154,6 +154,29 @@ Serving from a folder needs the `rete` binary. The image carries it, in the vers
 build copies it out of that rete image, so building the image needs Docker); elsewhere it is `rete` from the path,
 or the one `REGISTRY_RETE_BINARY` names.
 
+### Copying the files of other directories
+
+A directory can copy the files that other directories offer, and serve them as stores of its own:
+
+```
+REGISTRY_READ_ONLY_STORE_SOURCES=https://stores.registry.example.org/ https://other.example.org/
+REGISTRY_READ_ONLY_STORE_COPY_DIR=/data/copies
+```
+
+The sources are looked at every 10 minutes (`REGISTRY_READ_ONLY_STORE_COPY_INTERVAL`, in seconds). A file a source
+offers is downloaded into the copies folder, which the instance has to be able to write to, and served like the files
+of the folder above: under the same `/r/<hash>/` path as on the source, and with the source's label. Smaller files
+are copied first, one at a time. A download that breaks off is resumed, from any source that offers the file. A copy
+is put in place only once it has the hash it is listed under and `rete verify` finds it intact, so it does not matter
+which source it came from. The copies take at most 50,000 MB (`REGISTRY_READ_ONLY_STORE_COPY_BUDGET`, in MB) and
+leave at least 10,000 MB free on their disk (`REGISTRY_READ_ONLY_STORE_COPY_MIN_FREE`, in MB). A copies folder
+without a folder of files of its own makes a directory too.
+
+Nothing a source does later is followed: a file it stops offering stays here. What is remembered instead is what this
+directory has held. `held.txt` in the copies folder lists the hashes of its files, its own and the copied ones, and a
+file whose hash is listed there is not copied again, so a file taken out of either folder stays out. Remove its line
+to have it copied again, or add a hash to keep a file from being copied at all.
+
 ## Development
 
 The recommended development environment is Docker Compose too. Optional development features like remote JVM
