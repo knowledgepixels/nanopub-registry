@@ -550,6 +550,29 @@ is a store, and the directory runs the endpoints itself.
 For the 8 MB file of 2,000 nanopubs such a process idles at 11 MiB, against 1.1 GB for the full network (421 MB), so
 memory follows the data, not the number of files. What grows with the number of files is the number of processes.
 
+**Copies of other directories' files** (`StoreCopies`): with `REGISTRY_READ_ONLY_STORE_SOURCES` naming directories and
+`REGISTRY_READ_ONLY_STORE_COPY_DIR` a writable folder, a directory copies the files the sources offer into that
+folder, which `StoreFolder` serves alongside its own (a file in both is served from its own folder).
+
+- *What is copied.* Every file a source lists with a `file` at `r/<hash>.rete` and a `fileSize`, unless this directory
+  serves a file with that hash or has held one (see below): smallest first, one at a time, as long as the copies stay
+  within `REGISTRY_READ_ONLY_STORE_COPY_BUDGET` MB (50,000) and leave `REGISTRY_READ_ONLY_STORE_COPY_MIN_FREE` MB
+  (10,000) free on their disk. The sources are asked every `REGISTRY_READ_ONLY_STORE_COPY_INTERVAL` seconds (600),
+  with the ETag of their list, and on a thread of their own, as a download can take hours behind a proxy that limits
+  the rate.
+- *How.* A file is downloaded into `.partial/<hash>.rete.part` in the copies folder, without following redirects. One
+  that breaks off is resumed with `Range` and `If-Range` (the hash is the file's ETag), from any source that offers
+  it; one that has not grown for 7 days and is offered by none is removed. A complete download is put in place by a
+  rename only if `rete info` gives it the hash it is listed under and `rete verify` finds it intact; it is then not
+  verified again when it is served. Where it came from does not matter, as the hash names the file on every
+  directory. A download that is not the file is removed, and the file is not tried again for a day. Its name is the
+  source's label, made safe for a file name, with the hash added if a file of that name is there.
+- *What is not followed.* A file a source stops offering stays (decided 2026-12-10): a source cannot take back what
+  others copied. What a directory remembers instead is what it held. `held.txt` in the copies folder lists the hashes
+  of its files that were served and intact, its own and the copied ones, and a hash listed there is not copied, so a
+  file taken out of either folder stays out. Its operator edits it to have a file copied again, or to keep one out.
+  Without that file readable and writable, nothing is copied.
+
 ### The registry file
 
 The file is built by `readonly.Build` from nanopub files and holds three kinds of graphs, in the `npa:` namespace

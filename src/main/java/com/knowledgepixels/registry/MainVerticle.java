@@ -37,6 +37,7 @@ public class MainVerticle extends AbstractVerticle {
      * The folder of registry files this directory serves, if it serves one.
      */
     private volatile StoreFolder storeFolder;
+    private volatile StoreCopies storeCopies;
 
     @Override
     public void start(Promise<Void> startPromise) {
@@ -201,15 +202,36 @@ public class MainVerticle extends AbstractVerticle {
                     stores.put(name, SparqlRegistryStore.forEndpoint(url));
                 });
                 RegistryStores.setNamed(stores);
-                String storeDir = StoreFolder.configuredDir();
-                if (storeDir == null) {
+                java.util.List<java.nio.file.Path> storeDirs = new java.util.ArrayList<>(StoreFolder.configuredDirs());
+                java.nio.file.Path copyDir = StoreCopies.configuredCopyDir();
+                if (copyDir != null) {
+                    try {
+                        java.nio.file.Files.createDirectories(copyDir);
+                    } catch (java.io.IOException ex) {
+                        // Left out, as a folder that cannot be read would keep the others from being served.
+                        logger.error("The folder for copies {} cannot be created ({}); neither serving nor making copies", copyDir, ex.toString());
+                        storeDirs.remove(copyDir);
+                        copyDir = null;
+                    }
+                }
+                if (storeDirs.isEmpty()) {
                     StoreIndex.buildMissing();
                 } else {
                     // The registry files in a folder, each served by a rete process of its own
                     // that is started and stopped here as the files come and go.
-                    logger.info("Read-only mode: serving the registry files in {}", storeDir);
-                    storeFolder = new StoreFolder(java.nio.file.Path.of(storeDir), new StoreFolder.ReteLauncher(), stores);
+                    logger.info("Read-only mode: serving the registry files in {}", storeDirs);
+                    StoreFolder.ReteLauncher launcher = new StoreFolder.ReteLauncher();
+                    storeFolder = new StoreFolder(storeDirs, launcher, stores);
                     storeFolder.scan();
+                    java.util.List<String> sources = StoreCopies.configuredSources();
+                    if (!sources.isEmpty() && copyDir == null) {
+                        logger.warn("{} is set, but there is no folder for copies ({}): not copying from other directories", StoreCopies.SOURCES_ENV, StoreCopies.COPY_DIR_ENV);
+                    } else if (!sources.isEmpty()) {
+                        // The files of other directories, copied into a folder of this one.
+                        logger.info("Read-only mode: copying the registry files of {} into {}", sources, copyDir);
+                        storeCopies = new StoreCopies(sources, copyDir, storeFolder, launcher, StoreCopies.budgetBytes(), StoreCopies.minFreeBytes());
+                        storeCopies.start(StoreCopies.intervalMs());
+                    }
                 }
             } else if (ReadOnlyMode.isEnabled()) {
                 // A static registry file behind a SPARQL endpoint: nothing to initialize, no
@@ -233,7 +255,7 @@ public class MainVerticle extends AbstractVerticle {
         if (directory) {
             // A store whose endpoint was not up yet when its index was to be built gets it
             // once it is; until then it is asked for every nanopub.
-            vertx.setPeriodic(StoreFolder.configuredDir() == null ? 60_000 : StoreFolder.scanIntervalMs(), id -> vertx.executeBlocking(() -> {
+            vertx.setPeriodic(StoreFolder.configuredDirs().isEmpty() ? 60_000 : StoreFolder.scanIntervalMs(), id -> vertx.executeBlocking(() -> {
                 StoreFolder folder = storeFolder;
                 if (folder == null) {
                     StoreIndex.buildMissing();
@@ -248,6 +270,9 @@ public class MainVerticle extends AbstractVerticle {
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             try {
                 logger.info("Gracefully shutting down...");
+                if (storeCopies != null) {
+                    storeCopies.close();
+                }
                 if (storeFolder != null) {
                     storeFolder.close();
                 }
