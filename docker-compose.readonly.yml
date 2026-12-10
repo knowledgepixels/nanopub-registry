@@ -18,17 +18,15 @@ services:
       # To serve several files, each as a registry of its own under /r/<name>/, give them by name instead of
       # the line above, and add a rete service per file (see the one commented out below):
       # - REGISTRY_READ_ONLY_STORES=one=http://rete:7878/sparql two=http://rete-two:7878/sparql
-      # Or, for files that come and go, a folder of <name>.rete files that this instance serves itself. That
-      # needs the image built from readonly.Dockerfile (which has the rete binary), the folder mounted here, and
-      # no rete service at all:
-      # - REGISTRY_READ_ONLY_STORE_DIR=/data/stores
+      # For files that come and go, a folder of .rete files that the instance serves itself, without a rete
+      # service, is the better fit: see docker-compose.stores.yml.
       # The public URL of this instance:
       - REGISTRY_SERVICE_URL=https://url.of.this.registry.com/
     depends_on:
       - rete
 
   rete:
-    image: ghcr.io/caviri/rete-cli:0.7.11
+    image: ghcr.io/caviri/rete-cli:0.7.11  # the version rete.Dockerfile names
     restart: unless-stopped
     command: ["serve", "/data/registry.rete", "--bind", "0.0.0.0:7878"]
     ports:

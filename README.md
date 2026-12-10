@@ -67,7 +67,7 @@ scripts/build-readonly.sh data/readonly dumps/*.trig.gz -- --setting setting.tri
 The script runs the registry's `Build` command, which verifies every nanopub (trusty artifact code, signature, size
 limits) and writes `data/readonly/registry.nq.gz`, and then `rete build` in the `ghcr.io/caviri/rete-cli` container,
 which turns that into `data/readonly/registry.rete`. Keep the `.nq.gz`: the rete format is pre-1.0, and a format change
-means re-running only the second step. The rete version is the one `readonly.Dockerfile` names (0.7, which writes
+means re-running only the second step. The rete version is the one `rete.Dockerfile` names (0.7, which writes
 format `0x08`). It also serves the files that rete 0.5 wrote (`0x06`), so an existing file needs no rebuild; a file
 it writes is not read by a rete before 0.7. `Build --help` lists the options (coverage, `--no-content-quads` for a smaller
 registry-only file, `--skip-verify`, batch size).
@@ -103,6 +103,13 @@ itself:
 
 ```
 REGISTRY_READ_ONLY_STORE_DIR=/data/stores
+```
+
+`docker-compose.stores.yml` runs such an instance from the published image, with the files in `data/stores`
+(`STORES_DIR` names another folder):
+
+```bash
+docker compose -f docker-compose.stores.yml up -d
 ```
 
 Every `.rete` file in that folder is then a store. It is served under `/r/<hash>/`, where the hash is the content
@@ -143,9 +150,9 @@ location ~ ^/r/[0-9a-f]+\.rete$ {
 Leave `proxy_buffering` on: nginx does not apply `limit_rate` without it. The queries tried read a few hundred KB per
 request and are not slowed by this; a download of a whole file is.
 
-Serving from a folder needs the `rete` binary in the image, which the standard image does not have:
-`readonly.Dockerfile` adds it (`docker build -f readonly.Dockerfile -t nanopub/registry:readonly .`), or name one
-with `REGISTRY_RETE_BINARY`.
+Serving from a folder needs the `rete` binary. The image carries it, in the version `rete.Dockerfile` names (the
+build copies it out of that rete image, so building the image needs Docker); elsewhere it is `rete` from the path,
+or the one `REGISTRY_RETE_BINARY` names.
 
 ## Development
 

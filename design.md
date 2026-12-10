@@ -545,7 +545,7 @@ is a store, and the directory runs the endpoints itself.
   The same file under two names is served once.
 - A file has to be complete when it appears, so it is put in place by renaming. The stores of
   `REGISTRY_READ_ONLY_STORES` are served alongside, under the names they are given. The binary is `rete` from the
-  path, or the one `REGISTRY_RETE_BINARY` names; the standard image does not carry it, `readonly.Dockerfile` adds it.
+  path, or the one `REGISTRY_RETE_BINARY` names; the image carries it, in the version `rete.Dockerfile` names.
 
 For the 8 MB file of 2,000 nanopubs such a process idles at 11 MiB, against 1.1 GB for the full network (421 MB), so
 memory follows the data, not the number of files. What grows with the number of files is the number of processes.

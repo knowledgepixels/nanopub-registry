@@ -26,16 +26,11 @@ jobs:
           cache: 'maven'
 
       # The tests that need the real rete (ReteContainerTest, one of StoreFolderTest) are skipped
-      # without it. They run here against the version readonly.Dockerfile names, so that an
+      # without it. They run here against the version rete.Dockerfile names, so that an
       # update of that version is tested.
       - name: Get rete
         run: |
-          image=$(sed -n 's/^FROM \(ghcr\.io\/caviri\/rete-cli:[^ ]*\) AS rete$/\1/p' readonly.Dockerfile)
-          test -n "$image"
-          docker pull -q "$image"
-          container=$(docker create "$image")
-          docker cp "$container":/usr/local/bin/rete "$RUNNER_TEMP/rete"
-          docker rm "$container"
+          image=$(scripts/rete-binary.sh "$RUNNER_TEMP/rete")
           "$RUNNER_TEMP/rete" --version
           echo "RETE_IMAGE=$image" >> "$GITHUB_ENV"
 
