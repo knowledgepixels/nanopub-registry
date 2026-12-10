@@ -1,3 +1,13 @@
+## [1.23.0](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.22.0...nanopub-registry-1.23.0) (2026-12-10)
+
+### Features
+
+* show what a store's file says about itself in its Dataset Card ([2bba7c5](https://github.com/knowledgepixels/nanopub-registry/commit/2bba7c53d2e785ddf92ab3ded4ea7e0f2aecd6f5))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([7109393](https://github.com/knowledgepixels/nanopub-registry/commit/710939301b9ded25fef700bd760af70122d99030))
+
 ## [1.22.0](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.21.0...nanopub-registry-1.22.0) (2026-12-10)
 
 ### Features
