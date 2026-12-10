@@ -194,6 +194,38 @@ class DirectoryRoutesTest {
         }
     }
 
+    /**
+     * What the file of a store says about itself in its card is listed with it, and its title
+     * is what the page calls it, with the name of the file next to it. The description is
+     * shown as the text it is, and cut short.
+     */
+    @Test
+    void aStoreIsListedWithWhatItsCardSays() throws Exception {
+        Map<String, RegistryStore> before = RegistryStores.named();
+        Map<String, RegistryStore> stores = new LinkedHashMap<>();
+        String hash = "0123456789abcdef0123456789abcdef";
+        stores.put(hash, storeA);
+        String description = "Interactions from <b>LIDDI</b>. " + "More. ".repeat(100);
+        RegistryStores.setNamed(stores, Map.of(hash, "liddi-2026"), Map.of(),
+                Map.of(hash, new RegistryStores.StoreCard("LIDDI & co", description, "CC-BY-4.0", "https://example.org/liddi")));
+        try {
+            Map<?, ?> listed = (Map<?, ?>) ((List<?>) new Gson().fromJson(get("/.json").body(), Map.class).get("stores")).get(0);
+            assertEquals("liddi-2026", listed.get("label"));
+            assertEquals("LIDDI & co", listed.get("title"));
+            assertEquals(description, listed.get("description"), "in full");
+            assertEquals("CC-BY-4.0", listed.get("license"));
+            assertEquals("https://example.org/liddi", listed.get("source"));
+
+            String html = get("/", "Accept", "text/html").body();
+            assertTrue(html.contains("<a href=\"/r/" + hash + "/\">LIDDI &amp; co</a> (file <code>liddi-2026.rete</code>, <code>" + hash + "</code>)"), html);
+            assertTrue(html.contains("<small>Interactions from &lt;b&gt;LIDDI&lt;/b&gt;. More."), html);
+            assertFalse(html.contains("<b>LIDDI</b>"), "not rendered");
+            assertTrue(html.contains("…</small>"), "cut short");
+        } finally {
+            RegistryStores.setNamed(before);
+        }
+    }
+
     // ------------------------------------------------------------------ the file of a store
 
     private static final String FILE_HASH = "0123456789abcdef0123456789abcdef";

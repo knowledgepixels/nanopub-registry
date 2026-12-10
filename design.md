@@ -475,7 +475,8 @@ side by side. Each file is a *store*, and the instance a *directory* of them (`R
   positions are each store's own. So `/nanopubs.jelly`, `/list/…`, `/pubkeys` and the like answer `404` there.
   - `/` and `/.json` give `status` (`ready`), `isReadOnly`, `isDirectory` and `stores`: per store its `name`, `path`
     (`r/<name>/`), `storeChecksum`, `setupId`, `nanopubCount`, `pubkeyCount`, coverage and `status`, and for a store
-    served from a file in a folder also `contentHash`, `label`, `file` (`r/<hash>.rete`) and `fileSize` (see below). A store that does
+    served from a file in a folder also `contentHash`, `label`, `file` (`r/<hash>.rete`) and `fileSize`, and `title`,
+    `description`, `license` and `source` as far as the file's Dataset Card gives them (see below). A store that does
     not answer is listed as `unavailable`, without a checksum. The headers are `Nanopub-Registry-Status: ready`,
     `Nanopub-Registry-Read-Only: true` and `Nanopub-Registry-Directory: true`, with no setup id or load counter, and
     an `ETag` over the list of stores: `If-None-Match` with it is answered `304`. One request so tells a follower
@@ -498,7 +499,13 @@ is a store, and the directory runs the endpoints itself.
 - *A store is named by its file's content hash.* Rete keeps a hash over the content of a file in its header (16
   bytes, shown by `rete info`, checked by `rete verify`), which leaves the build record out, so that rewriting that
   record does not change it. The store is served under `/r/<hash>/` with the hash in hex, and listed with `contentHash`
-  and, as its `label`, the name of the file. A path so names a file, not a place for one: the same file has the same
+  and, as its `label`, the name of the file. What the file is about it says itself, in its Dataset Card: the title,
+  description, licence and source given to `scripts/build-readonly.sh` (the title is required there), read with
+  `rete card --json` when the file is first served, listed with it, and shown on the page in place of the name of the
+  file (the description as text, cut at 300 characters). The card is inside the content hash, so it is the same on
+  every directory and every copy, which a file name is not, and it cannot be changed without making another file. Files
+  are not renamed: the folder may be read-only, and a rename would restart and verify the store again. A path so names
+  a file, not a place for one: the same file has the same
   path on every directory that serves it, a directory that takes a copy from another can check it against its path,
   two files never clash over a name, and a URL never comes to mean other nanopubs. The hash is not the store checksum:
   two files built separately from the same nanopubs have the same store checksum and different content hashes, as
@@ -565,8 +572,8 @@ folder, which `StoreFolder` serves alongside its own (a file in both is served f
   it; one that has not grown for 7 days and is offered by none is removed. A complete download is put in place by a
   rename only if `rete info` gives it the hash it is listed under and `rete verify` finds it intact; it is then not
   verified again when it is served. Where it came from does not matter, as the hash names the file on every
-  directory. A download that is not the file is removed, and the file is not tried again for a day. Its name is the
-  source's label, made safe for a file name, with the hash added if a file of that name is there.
+  directory. A download that is not the file is removed, and the file is not tried again for a day. It is called
+  `<hash>.rete`: what it is about, its card says (see above). The source's label goes into the ledger.
 - *What is not followed.* A file a source stops offering stays (decided 2026-12-10): a source cannot take back what
   others copied. What a directory remembers instead is what it held. `held.txt` in the copies folder lists the hashes
   of its files that were served and intact, its own and the copied ones, and a hash listed there is not copied, so a

@@ -70,6 +70,14 @@ public final class DirectoryPage {
                 entry.put("label", label);
                 entry.put("contentHash", store.getKey());
             }
+            RegistryStores.StoreCard card = RegistryStores.card(store.getKey());
+            if (card != null) {
+                // What the file says about itself: the same wherever it is served.
+                putIfNotNull(entry, "title", card.title());
+                putIfNotNull(entry, "description", card.description());
+                putIfNotNull(entry, "license", card.license());
+                putIfNotNull(entry, "source", card.source());
+            }
             RegistryStores.StoreFile file = RegistryStores.file(store.getKey());
             if (file != null) {
                 // The file itself, which a client can query by reading ranges of it.
@@ -87,13 +95,24 @@ public final class DirectoryPage {
                 entry.put("coverageAgents", RegistryInfo.coverageAgents(serverInfo));
             } catch (RuntimeException ex) {
                 logger.warn("Store {} does not answer: {}", store.getKey(), ex.getMessage());
-                entry.keySet().retainAll(List.of("name", "path", "label", "contentHash", "file", "fileSize"));
+                entry.keySet().retainAll(List.of("name", "path", "label", "contentHash", "title", "description", "license", "source", "file", "fileSize"));
                 entry.put("status", "unavailable");
             }
             stores.add(entry);
         }
         return stores;
     }
+
+    private static void putIfNotNull(Map<String, Object> entry, String key, String value) {
+        if (value != null) {
+            entry.put(key, value);
+        }
+    }
+
+    /**
+     * What of a description the list of stores shows: its first 300 characters.
+     */
+    static final int DESCRIPTION_SHOWN = 300;
 
     /**
      * Serves the info of the directory: {@code /} and {@code /.json}.
@@ -145,10 +164,16 @@ public final class DirectoryPage {
         s.append("<h3>Formats</h3>\n<p><a href=\"/.json\">.json</a></p>\n");
         s.append("<h3>Stores</h3>\n<ul>\n");
         for (Map<String, Object> store : stores) {
-            String name = StringEscapeUtils.escapeHtml(String.valueOf(store.get("label") == null ? store.get("name") : store.get("label")));
+            // Named by the title its file gives itself, else by the name of the file.
+            Object shown = store.get("title") != null ? store.get("title") : store.get("label") != null ? store.get("label") : store.get("name");
+            String name = StringEscapeUtils.escapeHtml(String.valueOf(shown));
             s.append("<li><a href=\"/").append(store.get("path")).append("\">").append(name).append("</a>");
             if (store.get("label") != null) {
-                s.append(" (<code>").append(StringEscapeUtils.escapeHtml(String.valueOf(store.get("name")))).append("</code>)");
+                s.append(" (");
+                if (store.get("title") != null) {
+                    s.append("file <code>").append(StringEscapeUtils.escapeHtml(store.get("label") + ".rete")).append("</code>, ");
+                }
+                s.append("<code>").append(StringEscapeUtils.escapeHtml(String.valueOf(store.get("name")))).append("</code>)");
             }
             if (store.get("storeChecksum") == null) {
                 s.append(" (").append(StringEscapeUtils.escapeHtml(String.valueOf(store.get("status")))).append(")");
@@ -158,6 +183,13 @@ public final class DirectoryPage {
             }
             if (store.get("file") != null) {
                 s.append(", <a href=\"/").append(store.get("file")).append("\">file</a> (").append(store.get("fileSize")).append(" bytes)");
+            }
+            if (store.get("description") != null) {
+                // Markdown in the card; shown here as the text it is, not rendered.
+                String description = String.valueOf(store.get("description"));
+                boolean cut = description.length() > DESCRIPTION_SHOWN;
+                s.append("<br/><small>").append(StringEscapeUtils.escapeHtml(cut ? description.substring(0, DESCRIPTION_SHOWN) : description))
+                        .append(cut ? "…" : "").append("</small>");
             }
             s.append("</li>\n");
         }

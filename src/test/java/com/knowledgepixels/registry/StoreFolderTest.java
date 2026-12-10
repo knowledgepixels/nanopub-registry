@@ -134,6 +134,35 @@ class StoreFolderTest {
      * An operator who does not want to carry the downloads switches the files off: the
      * stores are served as before, and none of them has a file to offer.
      */
+    /**
+     * What a file says about itself in its card is read when it is first served, and listed
+     * with its store. A file whose card cannot be read is served all the same.
+     */
+    @Test
+    void whatTheCardOfAFileSaysIsReadWithIt() throws IOException {
+        Files.writeString(dir.resolve("liddi.rete"), "the registry file\ntitle: LIDDI\ndescription: Interactions\n");
+        Files.writeString(dir.resolve("plain.rete"), "a registry file without a card");
+        Files.writeString(dir.resolve("odd.rete"), "a registry file\ncard cannot be read\n");
+
+        folder.scan();
+
+        assertEquals(List.of("liddi", "odd", "plain"), listed());
+        assertEquals(new RegistryStores.StoreCard("LIDDI", "Interactions", null, null), RegistryStores.card(hashOf("liddi.rete")));
+        assertNull(RegistryStores.card(hashOf("plain.rete")));
+        assertNull(RegistryStores.card(hashOf("odd.rete")));
+    }
+
+    @Test
+    void readsTheCardFromWhatReteCardPrints() throws IOException {
+        assertEquals(new RegistryStores.StoreCard("LIDDI <test>", "Line one.\n\nTwo.", "CC-BY-4.0", "https://example.org/liddi"),
+                StoreFolder.ReteLauncher.parseCard("{\"schemaVersion\":1,\"title\":\" LIDDI <test> \",\"description\":\"Line one.\\n\\nTwo.\","
+                        + "\"license\":\"CC-BY-4.0\",\"source\":\"https://example.org/liddi\",\"quad_count\":5}"));
+        assertNull(StoreFolder.ReteLauncher.parseCard("{\"schemaVersion\":1,\"quad_count\":5,\"title\":\"  \"}"), "a card with nothing to read");
+        assertEquals(new RegistryStores.StoreCard("x".repeat(500), null, null, null),
+                StoreFolder.ReteLauncher.parseCard("{\"title\":\"" + "x".repeat(600) + "\",\"description\":[\"not\",\"a string\"]}"));
+        assertThrows(IOException.class, () -> StoreFolder.ReteLauncher.parseCard("not json {"));
+    }
+
     @Test
     void theFilesAreNotOfferedIfSwitchedOff() throws IOException {
         TestUtils.setupFakeEnv().addVariable(StoreFolder.FILES_ENV, "false").build();
@@ -413,7 +442,8 @@ class StoreFolderTest {
             Rio.write(model, out, RDFFormat.NQUADS);
         }
         Path built = dir.resolve("built.tmp");
-        Process build = new ProcessBuilder(rete, "build", nq.toString(), "-o", built.toString()).inheritIO().start();
+        Process build = new ProcessBuilder(rete, "build", nq.toString(), "-o", built.toString(), "--card", "--title", "The real one",
+                "--description", "Built *for* the test.").inheritIO().start();
         assertEquals(0, build.waitFor());
         Files.move(built, dir.resolve("real.rete"), StandardCopyOption.ATOMIC_MOVE);
 
@@ -435,6 +465,7 @@ class StoreFolderTest {
             assertNotNull(reader.storeChecksum());
         }
         assertEquals(hash, StoreIndex.find(ac));
+        assertEquals(new RegistryStores.StoreCard("The real one", "Built *for* the test.", null, null), RegistryStores.card(hash), "read from its card");
 
         byte[] all = Files.readAllBytes(dir.resolve("real.rete"));
         Files.delete(dir.resolve("real.rete"));
@@ -453,9 +484,11 @@ class StoreFolderTest {
         assertEquals(List.of(), listed());
         Files.delete(dir.resolve("cut.rete"));
 
-        // With bytes changed inside, rete serves it, and the verification finds it out.
+        // With bytes changed inside, rete serves it, and the verification finds it out. They are
+        // changed near the end, where the data is: the middle of a file this small is in the
+        // padding of the region kept for the card, which holds nothing and is not checked.
         byte[] changed = all.clone();
-        for (int i = all.length / 2; i < all.length / 2 + 8; i++) {
+        for (int i = all.length - 64; i < all.length - 56; i++) {
             changed[i] ^= (byte) 0xff;
         }
         Path damaged = dir.resolve("damaged.tmp");
