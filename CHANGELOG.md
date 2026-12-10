@@ -1,3 +1,17 @@
+## [1.22.0](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.21.0...nanopub-registry-1.22.0) (2026-12-10)
+
+### Features
+
+* copy the registry files of other directories ([c2ade2a](https://github.com/knowledgepixels/nanopub-registry/commit/c2ade2acf6786b7b53f4b255a1773fb211944eb3))
+
+### Dependency updates
+
+* **core-deps:** update dependency io.vertx:vertx-stack-depchain to v5.2.4 ([#298](https://github.com/knowledgepixels/nanopub-registry/issues/298)) ([4265d97](https://github.com/knowledgepixels/nanopub-registry/commit/4265d97464851defaa16647cc5e1abe82f634377))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([459f97a](https://github.com/knowledgepixels/nanopub-registry/commit/459f97ab399faa1a86014fc3cb60d0a3d0bd3076))
+
 ## [1.21.0](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.20.2...nanopub-registry-1.21.0) (2026-12-10)
 
 ### Features
