@@ -355,7 +355,22 @@ accounts are spread evenly over that interval, which for 900 accounts and three 
 requests about every 96 seconds. Only peers that report checksums are compared with: one that does not would be asked
 for its lists every time. The time of the last comparison is kept per pubkey in the `listComparisons` collection
 (`_id`: pubkey hash, `comparedAt`, `added`: how many nanopubs the comparison brought), apart from the accounts, which
-are rebuilt in every trust cycle. A comparison that fails is logged and does not fail the task.
+are rebuilt in every trust cycle. A comparison that fails is logged and does not fail the task. Every account that is
+looked at is recorded as compared, also when there was nothing to compare with: no peer answered, or the account has
+no nanopubs, as an empty list has no checksum. The line would otherwise stop at that account for good.
+
+**Peers that have not loaded an account yet**: a registry stores the nanopubs of a pubkey that is not approved without
+listing them, and lists them when it loads the account. Until then it reports the pubkey's list of all nanopubs as
+`encountered`, or not at all, and its lists do not show what it holds. The peers approve a pubkey at about the same
+time, each holding what its own allowance for unapproved publishing let in, so the registry that loads the account
+first finds such peers. They are not taken for peers that hold nothing: the comparison of the lists only counts as
+made with a peer once that peer reports the list as `loaded`. `LOAD_FULL` records the peers that do not in
+`listComparisons` (`awaitedPeers`, and `awaitingSince`), and while there are any, the account is compared again every
+`REGISTRY_LIST_COMPARISON_RETRY_INTERVAL` seconds (default 300, five minutes; 0 switches this off), at most one such
+account every ten seconds. An awaited peer that does not answer stays awaited. The waiting ends when every such peer
+has loaded the account, or after one comparison interval, as a peer need not approve the pubkey at all. Only a load
+starts it: the comparison an account gets once per interval finds peers that have not loaded it too, such as one that
+is set up anew, and waiting for those would have every account compared every few minutes.
 
 ### Store directories
 

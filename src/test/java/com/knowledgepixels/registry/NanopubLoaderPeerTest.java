@@ -268,6 +268,25 @@ class NanopubLoaderPeerTest {
     }
 
     /**
+     * A registry that holds nanopubs of a pubkey it has not approved does not list them: it
+     * reports the list of all nanopubs as {@code encountered}, or not at all. Such a list is
+     * told apart from a loaded one, which shows what the registry holds.
+     */
+    @Test
+    void tellsAListThePeerHasNotLoadedFromOneItHas() {
+        String answer = "[\n"
+                + "{\"pubkey\": \"" + PUBKEY_HASH + "\", \"type\": \"$\", \"status\": \"encountered\"},\n"
+                + "{\"pubkey\": \"" + PUBKEY_HASH + "\", \"type\": \"" + TYPE_HASH + "\", \"status\": \"loaded\", \"maxPosition\": 0, \"checksum\": \"c\"}\n"
+                + "]";
+        Map<String, NanopubLoader.PeerList> lists = NanopubLoader.parsePeerLists(
+                new java.io.ByteArrayInputStream(answer.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+
+        assertEquals(new NanopubLoader.PeerList(0, null, false), lists.get("$"));
+        org.junit.jupiter.api.Assertions.assertFalse(lists.get("$").loaded());
+        assertTrue(lists.get(TYPE_HASH).loaded());
+    }
+
+    /**
      * A peer that fails, answers with something else than the lists, or is not ready or
      * updating is left out, as for the fetch of a list.
      */
