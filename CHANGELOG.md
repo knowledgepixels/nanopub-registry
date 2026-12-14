@@ -1,3 +1,13 @@
+## [1.23.1](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.0...nanopub-registry-1.23.1) (2026-12-14)
+
+### Bug Fixes
+
+* sync an account's lists with peers that load it later ([9d6b512](https://github.com/knowledgepixels/nanopub-registry/commit/9d6b5126d5c4a7d7b9c0d93e1ae44ad91e5a4966)), closes [#271](https://github.com/knowledgepixels/nanopub-registry/issues/271)
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([b909fc8](https://github.com/knowledgepixels/nanopub-registry/commit/b909fc8ef5621fd5233244b457b889f4e26fc175))
+
 ## [1.23.0](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.22.0...nanopub-registry-1.23.0) (2026-12-10)
 
 ### Features
