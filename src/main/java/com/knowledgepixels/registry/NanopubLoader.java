@@ -396,8 +396,20 @@ public class NanopubLoader {
      * @param checksum the checksum of its last entry, which only depends on which nanopubs are on
      *                 the list, not on their order; null if the list is empty, or if the peer
      *                 does not report checksums (a version before issue #266)
+     * @param loaded   whether the peer has loaded the list, which it says with the status
+     *                 {@code loaded}; true as well if it gives no status. A list that is not
+     *                 loaded does not show what the peer holds: for the list of all nanopubs of
+     *                 a pubkey it has not approved yet, it holds them without listing them
      */
-    public record PeerList(long size, String checksum) {
+    public record PeerList(long size, String checksum, boolean loaded) {
+
+        /**
+         * A list the peer has loaded.
+         */
+        public PeerList(long size, String checksum) {
+            this(size, checksum, true);
+        }
+
     }
 
     /**
@@ -453,8 +465,10 @@ public class NanopubLoader {
                 continue;
             }
             JsonElement checksum = l.get("checksum");
+            JsonElement status = l.get("status");
             lists.put(l.get("type").getAsString(), new PeerList(listSize(l),
-                    (checksum == null || checksum.isJsonNull()) ? null : checksum.getAsString()));
+                    (checksum == null || checksum.isJsonNull()) ? null : checksum.getAsString(),
+                    status == null || status.isJsonNull() || EntryStatus.loaded.getValue().equals(status.getAsString())));
         }
         return lists;
     }

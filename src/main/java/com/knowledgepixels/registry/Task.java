@@ -3,6 +3,7 @@ package com.knowledgepixels.registry;
 import java.io.Serializable;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Calendar;
 import java.util.Comparator;
 import java.util.Date;
@@ -82,6 +83,7 @@ import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoCursor;
 import static com.mongodb.client.model.Filters.and;
 import static com.mongodb.client.model.Filters.eq;
+import static com.mongodb.client.model.Filters.exists;
 import static com.mongodb.client.model.Filters.in;
 import static com.mongodb.client.model.Filters.or;
 import com.mongodb.client.model.ReplaceOptions;
@@ -1351,6 +1353,8 @@ public enum Task implements Serializable {
             } else {
                 final String ph = a.getString("pubkey");
                 boolean quotaReached = false;
+                // The peers that have not loaded this account themselves yet (see awaitPeersYetToLoad).
+                List<String> yetToLoad = List.of();
                 if (!ph.equals("$")) {
                     if (!AgentFilter.isAllowed(s, ph)) {
                         logger.info("Pubkey {} is not covered by the agent filter; marking account as skipped", ph);
@@ -1370,7 +1374,10 @@ public enum Task implements Serializable {
                         // (see loadOrder). Each list from every peer whose copy holds other
                         // nanopubs than this registry's, so that a peer that lacks some, being
                         // behind or stale, leaves no gap that nothing fills later (issue #266).
+                        // A peer that has not loaded the account itself holds nanopubs its
+                        // lists do not show; those are taken when it has (see awaitPeersYetToLoad).
                         Map<String, Map<String, NanopubLoader.PeerList>> peerLists = NanopubLoader.retrieveListsFromPeers(ph);
+                        yetToLoad = peersYetToLoad(peerLists);
                         for (String typeHash : loadOrder(s, ph, peerLists)) {
                             logger.debug("Pubkey {}: starting load for typeHash={}", ph, typeHash);
                             loadListFromPeers(s, ph, typeHash, peerLists, totalLoaded);
@@ -1405,6 +1412,9 @@ public enum Task implements Serializable {
                 }
                 logger.info("Pubkey {}: account load complete, status={}", ph, accountStatus);
                 recordLoadOutcome(s, a, accountStatus);
+                if (accountStatus == loaded) {
+                    awaitPeersYetToLoad(s, ph, yetToLoad);
+                }
 
                 schedule(s, LOAD_FULL.withDelay(100));
             }
@@ -2326,7 +2336,9 @@ public enum Task implements Serializable {
      * The collection that records when the lists of a pubkey were last compared with the
      * peers' (see {@link #compareNextLoadedAccount}): one document per pubkey, with the pubkey
      * hash as {@code _id}, the time as {@code comparedAt} and the number of nanopubs the
-     * comparison added as {@code added}. Kept apart from the accounts, which are rebuilt in
+     * comparison added as {@code added}. While peers have not loaded the account themselves,
+     * {@code awaitedPeers} names them and {@code awaitingSince} says since when (see
+     * {@link #awaitPeersYetToLoad}). Kept apart from the accounts, which are rebuilt in
      * every trust cycle, and from the lists, whose documents are served as they are.
      */
     static final String LIST_COMPARISONS = "listComparisons";
@@ -2366,10 +2378,16 @@ public enum Task implements Serializable {
      * get a few small requests a minute and not a burst a day. Nothing here fails the task:
      * a comparison that goes wrong is logged and the account's turn comes again.
      *
+     * <p>
+     * An account that was looked at is recorded as compared whatever came of it, and so goes
+     * to the back of the line. The line would otherwise stop at the first account that has
+     * nothing to compare, with all the others behind it never getting their turn.
+     *
      * @param s the MongoDB client session
      */
     static void compareNextLoadedAccount(ClientSession s) {
         long now = System.currentTimeMillis();
+        compareNextAwaitingAccount(s, now);
         if (now < nextListComparisonAt) {
             return;
         }
@@ -2408,21 +2426,155 @@ public enum Task implements Serializable {
     }
 
     /**
+     * When {@link #compareNextAwaitingAccount} looks at the database next. Only kept in memory,
+     * like {@link #nextListComparisonAt}.
+     */
+    private static volatile long nextAwaitingComparisonAt = 0;
+
+    /**
+     * The least time between two comparisons of accounts that wait for peers, in milliseconds,
+     * so that many such accounts at once, as when a peer is set up anew while this registry
+     * loads its accounts, cost the peers a few small requests a minute.
+     */
+    private static final long AWAITING_COMPARISON_PACE_MS = 10_000;
+
+    /**
+     * How long after a comparison of an account's lists with peers that had not loaded the
+     * account yet the next one is due, in milliseconds: REGISTRY_LIST_COMPARISON_RETRY_INTERVAL
+     * seconds, five minutes by default. 0 or less switches the waiting for such peers off.
+     */
+    static long listComparisonRetryIntervalMs() {
+        return 1000L * Long.parseLong(Utils.getEnv("REGISTRY_LIST_COMPARISON_RETRY_INTERVAL", "300"));
+    }
+
+    /**
+     * The peers, among those that answered, that have not loaded the account of a pubkey yet:
+     * they do not report its list of all nanopubs as loaded, or not at all.
+     *
+     * <p>
+     * Such a peer is not one that holds nothing of the pubkey. A registry stores the nanopubs
+     * of a pubkey that is not approved yet without listing them, and lists them when it loads
+     * the account ({@link #listStoredNanopubs}). Until then its lists do not show what it holds.
+     *
+     * @param peerLists the lists of the pubkey by peer, as {@link NanopubLoader#retrieveListsFromPeers} gives them
+     * @return the URLs of those peers, sorted
+     */
+    static List<String> peersYetToLoad(Map<String, Map<String, NanopubLoader.PeerList>> peerLists) {
+        List<String> yetToLoad = new ArrayList<>();
+        peerLists.forEach((peer, lists) -> {
+            NanopubLoader.PeerList all = lists.get("$");
+            if (all == null || !all.loaded()) {
+                yetToLoad.add(peer);
+            }
+        });
+        Collections.sort(yetToLoad);
+        return yetToLoad;
+    }
+
+    /**
+     * Records that an account {@link #LOAD_FULL} has just loaded still has to be compared with
+     * peers that had not loaded it themselves.
+     *
+     * <p>
+     * The peers approve a pubkey at about the same time. Until then each registry has taken
+     * what it could of the pubkey's nanopubs out of its own allowance for unapproved publishing,
+     * so they hold different ones, on no list. The registry that loads the account first
+     * therefore finds nothing on the lists of the others, and what they list a moment later
+     * does not come in their streams, which only bring what they store. The comparison of the
+     * lists is only complete when it has been made with the list a peer has loaded, so the
+     * account is compared again every {@link #listComparisonRetryIntervalMs} until every such
+     * peer has loaded it (see {@link #compareNextAwaitingAccount}).
+     *
+     * @param s         the MongoDB client session
+     * @param ph        the pubkey
+     * @param yetToLoad the peers that have not loaded the account, as {@link #peersYetToLoad} gives them
+     */
+    static void awaitPeersYetToLoad(ClientSession s, String ph, List<String> yetToLoad) {
+        if (yetToLoad.isEmpty() || listComparisonIntervalMs() <= 0 || listComparisonRetryIntervalMs() <= 0) {
+            return;
+        }
+        logger.info("Pubkey {}: {} peer(s) have not loaded this account yet; its lists are compared with theirs when they have", ph, yetToLoad.size());
+        Date now = new Date();
+        // The load has compared the lists with the peers that have them, so this is a comparison.
+        collection(LIST_COMPARISONS).replaceOne(s, new Document("_id", ph),
+                new Document("_id", ph).append("comparedAt", now).append("added", 0L)
+                        .append("awaitedPeers", yetToLoad).append("awaitingSince", now),
+                new ReplaceOptions().upsert(true));
+        nextAwaitingComparisonAt = Math.min(nextAwaitingComparisonAt, now.getTime() + listComparisonRetryIntervalMs());
+    }
+
+    /**
+     * Compares the lists of one account that waits for peers to load it (see
+     * {@link #awaitPeersYetToLoad}) with the peers' again, if that is due: the one compared
+     * longest ago, each once per {@link #listComparisonRetryIntervalMs}. The waiting ends when
+     * the peers have loaded the account, which {@link #compareListsWithPeers} sees and records,
+     * and after {@link #listComparisonIntervalMs} at the latest: a peer may never approve the
+     * pubkey, and from then on the account is compared once per interval like every other.
+     *
+     * @param s   the MongoDB client session
+     * @param now the current time
+     */
+    private static void compareNextAwaitingAccount(ClientSession s, long now) {
+        if (now < nextAwaitingComparisonAt) {
+            return;
+        }
+        try {
+            long interval = listComparisonIntervalMs();
+            long retry = listComparisonRetryIntervalMs();
+            if (interval <= 0 || retry <= 0 || RegistryPeerConnector.livePeerUrls().isEmpty()) {
+                nextAwaitingComparisonAt = now + 60_000;
+                return;
+            }
+            Document next = collection(LIST_COMPARISONS).find(s, exists("awaitingSince"))
+                    .sort(new Document("comparedAt", 1).append("_id", 1)).first();
+            if (next == null) {
+                nextAwaitingComparisonAt = now + 60_000;
+                return;
+            }
+            String ph = next.getString("_id");
+            Document noLongerAwaiting = new Document("$unset", new Document("awaitedPeers", "").append("awaitingSince", ""));
+            if (next.getDate("awaitingSince").getTime() + interval <= now) {
+                logger.info("Pubkey {}: peers have not loaded this account within the comparison interval; no longer waiting for them", ph);
+                collection(LIST_COMPARISONS).updateOne(s, new Document("_id", ph), noLongerAwaiting);
+                return;
+            }
+            if (!has(s, Collection.ACCOUNTS.toString(), new Document("pubkey", ph).append("status", loaded.getValue()))) {
+                // Not approved any more, or at its quota: its lists take nothing from the peers.
+                collection(LIST_COMPARISONS).updateOne(s, new Document("_id", ph), noLongerAwaiting);
+                return;
+            }
+            long due = next.getDate("comparedAt").getTime() + retry;
+            if (due > now) {
+                nextAwaitingComparisonAt = due;
+                return;
+            }
+            nextAwaitingComparisonAt = now + Math.min(retry, AWAITING_COMPARISON_PACE_MS);
+            compareListsWithPeers(s, ph);
+        } catch (RuntimeException ex) {
+            logger.warn("Comparing the lists of an account with the peers that had not loaded it failed: {}", ex.getMessage(), ex);
+            nextAwaitingComparisonAt = now + 60_000;
+        }
+    }
+
+    /**
      * Compares the lists of a pubkey with the peers' and loads what they lack, as far as the
      * pubkey's quota allows, for {@link #compareNextLoadedAccount}.
      *
      * <p>
      * Only peers that report the checksums of their lists are compared with. A peer that does
      * not, a version before issue #266, would be asked for its lists every time, with nothing
-     * to tell whether they differ. If no peer reports any, the comparison is not recorded, and
-     * the pubkey's turn comes again.
+     * to tell whether they differ. If no peer reports any, there is nothing to compare with:
+     * no peer answered, or the pubkey has no nanopubs on any of them, as an empty list has no
+     * checksum. That is recorded like a comparison that found nothing, so that the turn goes
+     * to the next account and comes back to this one an interval later.
      *
      * @param s  the MongoDB client session
      * @param ph the pubkey
      */
     static void compareListsWithPeers(ClientSession s, String ph) {
         Map<String, Map<String, NanopubLoader.PeerList>> peerLists = new LinkedHashMap<>();
-        NanopubLoader.retrieveListsFromPeers(ph).forEach((peer, lists) -> {
+        Map<String, Map<String, NanopubLoader.PeerList>> answers = NanopubLoader.retrieveListsFromPeers(ph);
+        answers.forEach((peer, lists) -> {
             Map<String, NanopubLoader.PeerList> withChecksum = new HashMap<>();
             lists.forEach((typeHash, list) -> {
                 if (list.checksum() != null) {
@@ -2433,18 +2585,18 @@ public enum Task implements Serializable {
                 peerLists.put(peer, withChecksum);
             }
         });
-        if (peerLists.isEmpty()) {
-            logger.debug("Pubkey {}: no peer reports the checksums of its lists; nothing to compare with", ph);
-            return;
-        }
         long before = AgentFilter.getPublishedCount(s, ph);
         try {
-            // The list of all its nanopubs if that fits, and otherwise list by list, so that
-            // a list that does not fit as a whole does not keep the others from being
-            // compared (issue #287). The peers' lists hold what this registry has, as a rule,
-            // so it is the quota as a whole that their list of all nanopubs has to fit into.
-            for (String typeHash : loadOrder(s, ph, peerLists, AgentFilter.getQuota(s, ph))) {
-                loadListFromPeers(s, ph, typeHash, peerLists, new AtomicLong());
+            if (peerLists.isEmpty()) {
+                logger.debug("Pubkey {}: no peer reports the checksums of its lists; nothing to compare with", ph);
+            } else {
+                // The list of all its nanopubs if that fits, and otherwise list by list, so that
+                // a list that does not fit as a whole does not keep the others from being
+                // compared (issue #287). The peers' lists hold what this registry has, as a rule,
+                // so it is the quota as a whole that their list of all nanopubs has to fit into.
+                for (String typeHash : loadOrder(s, ph, peerLists, AgentFilter.getQuota(s, ph))) {
+                    loadListFromPeers(s, ph, typeHash, peerLists, new AtomicLong());
+                }
             }
         } catch (RuntimeException ex) {
             // Recorded all the same, so that one list that cannot be read does not keep the
@@ -2455,9 +2607,27 @@ public enum Task implements Serializable {
         if (added > 0) {
             logger.info("Pubkey {}: took {} nanopub(s) from the peers that its lists lacked", ph, added);
         }
-        collection(LIST_COMPARISONS).replaceOne(s, new Document("_id", ph),
-                new Document("_id", ph).append("comparedAt", new Date()).append("added", added),
-                new ReplaceOptions().upsert(true));
+        Document comparison = new Document("_id", ph).append("comparedAt", new Date()).append("added", added);
+        Document previous = collection(LIST_COMPARISONS).find(s, new Document("_id", ph)).first();
+        Date awaitingSince = previous == null ? null : previous.getDate("awaitingSince");
+        if (awaitingSince != null) {
+            // Still awaited: the peers that say again that they have not loaded the account,
+            // and the awaited ones that did not answer this time. A comparison that is not
+            // waiting already does not start to: that is for an account that was just loaded.
+            List<String> awaited = new ArrayList<>(peersYetToLoad(answers));
+            for (String peer : previous.getList("awaitedPeers", String.class, List.of())) {
+                if (!answers.containsKey(peer) && !awaited.contains(peer)) {
+                    awaited.add(peer);
+                }
+            }
+            Collections.sort(awaited);
+            if (awaited.isEmpty()) {
+                logger.info("Pubkey {}: the peers have loaded this account, and its lists are compared with theirs", ph);
+            } else if (awaitingSince.getTime() + listComparisonIntervalMs() > System.currentTimeMillis()) {
+                comparison.append("awaitedPeers", awaited).append("awaitingSince", awaitingSince);
+            }
+        }
+        collection(LIST_COMPARISONS).replaceOne(s, new Document("_id", ph), comparison, new ReplaceOptions().upsert(true));
     }
 
     /**

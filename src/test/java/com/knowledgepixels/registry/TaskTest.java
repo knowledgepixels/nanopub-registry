@@ -3742,7 +3742,8 @@ class TaskTest {
     /**
      * A peer that does not report the checksums of its lists, a version before they were added,
      * is not compared with: it would be asked for its lists every time. With no peer to compare
-     * with, the comparison is not recorded, and the account's turn comes again.
+     * with, nothing is asked for, and the account is recorded as compared all the same, so
+     * that the other accounts get their turn.
      */
     @Test
     void loadFullDoesNotCompareWithAPeerThatReportsNoChecksums() throws Exception {
@@ -3758,8 +3759,250 @@ class TaskTest {
             loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeer(any(), any(), any(), any()), Mockito.never());
         }
 
-        assertNull(one(Task.LIST_COMPARISONS, new Document("_id", pubkeyHash)));
+        assertEquals(0L, one(Task.LIST_COMPARISONS, new Document("_id", pubkeyHash)).getLong("added"));
         assertNotNull(queuedTask(Task.RUN_OPTIONAL_LOAD));
+    }
+
+    /**
+     * An account without nanopubs has empty lists on every peer, and an empty list has no
+     * checksum, so there is never anything to compare for it. It must not keep its place at
+     * the front of the line: the account behind it gets the next turn, and what its lists
+     * lack is taken.
+     */
+    @Test
+    void anAccountWithNothingToCompareDoesNotHoldUpTheOthers() throws Exception {
+        List<Nanopub> nps = seedLoadedAccountHoldingOneOfTwoNanopubs();
+        String pubkeyHash = Utils.getHash(RegistryDB.getPubkey(nps.getFirst()));
+        String afterFirst = NanopubUtils.updateXorChecksum(nps.get(0).getUri(), NanopubUtils.INIT_CHECKSUM);
+        String afterBoth = NanopubUtils.updateXorChecksum(nps.get(1).getUri(), afterFirst);
+        // Sorts before every pubkey hash, so its turn comes first among those never compared.
+        String emptyAccount = "+noNanopubs";
+        seed(Collection.ACCOUNTS.toString(), new Document("agent", "B").append("pubkey", emptyAccount)
+                .append("status", EntryStatus.loaded.getValue()));
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            loader.when(() -> NanopubLoader.retrieveListsFromPeers(emptyAccount))
+                    .thenReturn(Map.of(PEER_A, Map.of("$", new NanopubLoader.PeerList(0, null))));
+            loader.when(() -> NanopubLoader.retrieveListsFromPeers(pubkeyHash))
+                    .thenReturn(Map.of(PEER_A, Map.of("$", new NanopubLoader.PeerList(2, afterBoth))));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeer(PEER_A, "$", pubkeyHash, afterFirst))
+                    .thenAnswer(i -> Stream.of(new MaybeNanopub(nps.get(1))));
+
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+            assertNotNull(one(Task.LIST_COMPARISONS, new Document("_id", emptyAccount)), "the empty account has had its turn");
+            assertEquals(afterFirst, RegistryDB.getListChecksum(session, pubkeyHash, "$"));
+
+            lookForAComparisonAgain();
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+
+            loader.verify(() -> NanopubLoader.retrieveListsFromPeers(emptyAccount), Mockito.times(1));
+            assertEquals(afterBoth, RegistryDB.getListChecksum(session, pubkeyHash, "$"), "the account behind it is compared next");
+            assertEquals(1L, one(Task.LIST_COMPARISONS, new Document("_id", pubkeyHash)).getLong("added"));
+        }
+    }
+
+    private void comparisonWasMinutesAgo(String pubkeyHash, int minutes) {
+        collection(Task.LIST_COMPARISONS).updateOne(session, new Document("_id", pubkeyHash),
+                new Document("$set", new Document("comparedAt", new Date(System.currentTimeMillis() - minutes * 60_000L))));
+        TestUtils.clearStaticFields(Task.class, Map.of("nextAwaitingComparisonAt", 0L));
+    }
+
+    /** What a peer reports for a pubkey it has not loaded the account of: no list of all its nanopubs that is loaded. */
+    private static final NanopubLoader.PeerList NOT_LOADED = new NanopubLoader.PeerList(0, null, false);
+
+    /**
+     * The peers approve a pubkey at about the same time, and until then hold its nanopubs
+     * without listing them. The registry that loads the account first finds a peer that has
+     * not loaded it, whose lists do not show what it holds. That is not taken for a peer that
+     * holds nothing: the lists are compared with that peer's again every few minutes until it
+     * has loaded the account, and what it has listed by then is taken.
+     */
+    @Test
+    void loadFullComparesWithAPeerAgainOnceThatPeerHasLoadedTheAccount() throws Exception {
+        List<Nanopub> nps = seedAccountOfTwoNanopubsToLoad();
+        String pubkeyHash = Utils.getHash(RegistryDB.getPubkey(nps.getFirst()));
+        String afterFirst = NanopubUtils.updateXorChecksum(nps.get(0).getUri(), NanopubUtils.INIT_CHECKSUM);
+        String afterBoth = NanopubUtils.updateXorChecksum(nps.get(1).getUri(), afterFirst);
+        TestUtils.clearStaticFields(Utils.class, Map.of("peerUrls", List.of(PEER_A, PEER_B)));
+        lookForAComparisonAgain();
+        NanopubLoader.PeerList loadedWithOne = new NanopubLoader.PeerList(1, afterFirst);
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            // PEER_A has loaded the account and lists one nanopub. PEER_B holds the other one,
+            // but has not approved the pubkey yet, and says nothing of a list of all nanopubs.
+            loader.when(() -> NanopubLoader.retrieveListsFromPeers(pubkeyHash)).thenReturn(Map.of(
+                    PEER_A, Map.of("$", loadedWithOne), PEER_B, Map.of("someList", NOT_LOADED)));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeer(Mockito.eq(PEER_A), Mockito.eq("$"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> Stream.of(new MaybeNanopub(nps.get(0))));
+
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+
+            assertEquals(EntryStatus.loaded.getValue(), one(Collection.ACCOUNTS.toString(), new Document("agent", "A")).getString("status"));
+            assertEquals(afterFirst, RegistryDB.getListChecksum(session, pubkeyHash, "$"));
+            Document comparison = one(Task.LIST_COMPARISONS, new Document("_id", pubkeyHash));
+            assertNotNull(comparison, "the peer that has not loaded the account is on record");
+            assertEquals(List.of(PEER_B), comparison.getList("awaitedPeers", String.class));
+            Date awaitingSince = comparison.getDate("awaitingSince");
+            assertNotNull(awaitingSince);
+
+            // The rounds that follow have no account to load, and no comparison is due yet.
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+            loader.verify(() -> NanopubLoader.retrieveListsFromPeers(any()), Mockito.times(1));
+
+            // Five minutes later the peer is still at it: now it has the list, not loaded.
+            loader.when(() -> NanopubLoader.retrieveListsFromPeers(pubkeyHash)).thenReturn(Map.of(
+                    PEER_A, Map.of("$", loadedWithOne), PEER_B, Map.of("$", NOT_LOADED)));
+            comparisonWasMinutesAgo(pubkeyHash, 6);
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+
+            loader.verify(() -> NanopubLoader.retrieveListsFromPeers(any()), Mockito.times(2));
+            comparison = one(Task.LIST_COMPARISONS, new Document("_id", pubkeyHash));
+            assertEquals(List.of(PEER_B), comparison.getList("awaitedPeers", String.class));
+            assertEquals(awaitingSince, comparison.getDate("awaitingSince"), "the waiting is counted from the load");
+            assertEquals(afterFirst, RegistryDB.getListChecksum(session, pubkeyHash, "$"));
+
+            // Another five minutes later it has loaded the account, and lists what it held.
+            loader.when(() -> NanopubLoader.retrieveListsFromPeers(pubkeyHash)).thenReturn(Map.of(
+                    PEER_A, Map.of("$", loadedWithOne), PEER_B, Map.of("$", new NanopubLoader.PeerList(2, afterBoth))));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeer(Mockito.eq(PEER_B), Mockito.eq("$"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> Stream.of(new MaybeNanopub(nps.get(1))));
+            comparisonWasMinutesAgo(pubkeyHash, 6);
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+
+            assertEquals(afterBoth, RegistryDB.getListChecksum(session, pubkeyHash, "$"), "what the peer has listed since is taken");
+            comparison = one(Task.LIST_COMPARISONS, new Document("_id", pubkeyHash));
+            assertEquals(1L, comparison.getLong("added"));
+            assertNull(comparison.get("awaitedPeers"), "the comparison is complete");
+            assertNull(comparison.get("awaitingSince"));
+
+            // From here on the account is compared once per interval, like every other.
+            comparisonWasMinutesAgo(pubkeyHash, 6);
+            lookForAComparisonAgain();
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+            loader.verify(() -> NanopubLoader.retrieveListsFromPeers(any()), Mockito.times(3));
+        }
+    }
+
+    /**
+     * When every peer that answers has loaded the account, the load has compared with all
+     * there is, and nothing is waited for.
+     */
+    @Test
+    void loadFullWaitsForNoPeerWhenAllHaveLoadedTheAccount() throws Exception {
+        List<Nanopub> nps = seedAccountOfTwoNanopubsToLoad();
+        String pubkeyHash = Utils.getHash(RegistryDB.getPubkey(nps.getFirst()));
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            loader.when(() -> NanopubLoader.retrieveListsFromPeers(pubkeyHash))
+                    .thenReturn(Map.of(PEER_A, Map.of("$", new NanopubLoader.PeerList(2, null))));
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeer(Mockito.eq(PEER_A), Mockito.eq("$"), Mockito.eq(pubkeyHash), any()))
+                    .thenAnswer(i -> Stream.of(new MaybeNanopub(nps.get(0)), new MaybeNanopub(nps.get(1))));
+
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+        }
+
+        assertEquals(EntryStatus.loaded.getValue(), one(Collection.ACCOUNTS.toString(), new Document("agent", "A")).getString("status"));
+        assertNull(one(Task.LIST_COMPARISONS, new Document("_id", pubkeyHash)));
+    }
+
+    /**
+     * An awaited peer that does not answer is still awaited: its silence does not say that it
+     * has loaded the account.
+     */
+    @Test
+    void anAwaitedPeerThatDoesNotAnswerIsStillAwaited() throws Exception {
+        List<Nanopub> nps = seedLoadedAccountHoldingOneOfTwoNanopubs();
+        String pubkeyHash = Utils.getHash(RegistryDB.getPubkey(nps.getFirst()));
+        Date since = new Date(System.currentTimeMillis() - 3600_000);
+        seed(Task.LIST_COMPARISONS, new Document("_id", pubkeyHash).append("comparedAt", since).append("added", 0L)
+                .append("awaitedPeers", List.of(PEER_A)).append("awaitingSince", since));
+        comparisonWasMinutesAgo(pubkeyHash, 6);
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            loader.when(() -> NanopubLoader.retrieveListsFromPeers(pubkeyHash)).thenReturn(Map.of());
+
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+
+            loader.verify(() -> NanopubLoader.retrieveListsFromPeers(pubkeyHash), Mockito.times(1));
+        }
+
+        Document comparison = one(Task.LIST_COMPARISONS, new Document("_id", pubkeyHash));
+        assertEquals(List.of(PEER_A), comparison.getList("awaitedPeers", String.class));
+        assertEquals(since, comparison.getDate("awaitingSince"));
+    }
+
+    /**
+     * A peer may never load the account: it need not approve the pubkey. After a comparison
+     * interval the waiting ends without another request, and the account is compared once
+     * per interval like every other.
+     */
+    @Test
+    void theWaitingForAPeerEndsAfterAComparisonInterval() throws Exception {
+        List<Nanopub> nps = seedLoadedAccountHoldingOneOfTwoNanopubs();
+        String pubkeyHash = Utils.getHash(RegistryDB.getPubkey(nps.getFirst()));
+        seed(Task.LIST_COMPARISONS, new Document("_id", pubkeyHash).append("comparedAt", new Date()).append("added", 0L)
+                .append("awaitedPeers", List.of(PEER_A)).append("awaitingSince", daysAgo(2)));
+        comparisonWasMinutesAgo(pubkeyHash, 6);
+        lookForAComparisonAgain();
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+
+            loader.verify(() -> NanopubLoader.retrieveListsFromPeers(any()), Mockito.never());
+        }
+
+        Document comparison = one(Task.LIST_COMPARISONS, new Document("_id", pubkeyHash));
+        assertNull(comparison.get("awaitedPeers"));
+        assertNull(comparison.get("awaitingSince"));
+    }
+
+    /**
+     * Only a load starts the waiting. The comparison an account gets once per interval finds
+     * peers that have not loaded it too, as one that is set up anew has loaded none: waiting
+     * for those would have every account compared every few minutes.
+     */
+    @Test
+    void theComparisonOncePerIntervalDoesNotStartToWaitForPeers() throws Exception {
+        List<Nanopub> nps = seedLoadedAccountHoldingOneOfTwoNanopubs();
+        String pubkeyHash = Utils.getHash(RegistryDB.getPubkey(nps.getFirst()));
+        lookForAComparisonAgain();
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            loader.when(() -> NanopubLoader.retrieveListsFromPeers(pubkeyHash))
+                    .thenReturn(Map.of(PEER_A, Map.of("$", NOT_LOADED)));
+
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+        }
+
+        Document comparison = one(Task.LIST_COMPARISONS, new Document("_id", pubkeyHash));
+        assertNotNull(comparison);
+        assertNull(comparison.get("awaitedPeers"));
+        assertNull(comparison.get("awaitingSince"));
+    }
+
+    /**
+     * An account that is not loaded any more, because its pubkey lost its approval or reached
+     * its quota, takes nothing from the peers, and is not waited for either.
+     */
+    @Test
+    void anAccountThatIsNotLoadedAnyMoreWaitsForNoPeer() throws Exception {
+        List<Nanopub> nps = seedLoadedAccountHoldingOneOfTwoNanopubs();
+        String pubkeyHash = Utils.getHash(RegistryDB.getPubkey(nps.getFirst()));
+        collection(Collection.ACCOUNTS.toString()).updateOne(session, new Document("pubkey", pubkeyHash),
+                new Document("$set", new Document("status", EntryStatus.capped.getValue())));
+        seed(Task.LIST_COMPARISONS, new Document("_id", pubkeyHash).append("comparedAt", new Date()).append("added", 0L)
+                .append("awaitedPeers", List.of(PEER_A)).append("awaitingSince", new Date()));
+        comparisonWasMinutesAgo(pubkeyHash, 6);
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            Task.runTask(Task.LOAD_FULL, Task.LOAD_FULL.asDocument());
+
+            loader.verify(() -> NanopubLoader.retrieveListsFromPeers(any()), Mockito.never());
+        }
+
+        assertNull(one(Task.LIST_COMPARISONS, new Document("_id", pubkeyHash)).get("awaitingSince"));
     }
 
     /**
