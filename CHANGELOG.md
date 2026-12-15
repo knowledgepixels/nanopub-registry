@@ -1,3 +1,13 @@
+## [1.23.2](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.1...nanopub-registry-1.23.2) (2026-12-15)
+
+### Bug Fixes
+
+* **legacy:** retry nanopubs that could not be fetched ([9dc83e2](https://github.com/knowledgepixels/nanopub-registry/commit/9dc83e2e51a081f40a35bd870236842d24a9c86a))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([d80d909](https://github.com/knowledgepixels/nanopub-registry/commit/d80d909edd23088d86849c1c55a857a29a7e66a8))
+
 ## [1.23.1](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.0...nanopub-registry-1.23.1) (2026-12-14)
 
 ### Bug Fixes
