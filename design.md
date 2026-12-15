@@ -247,6 +247,9 @@ see `PublishPolicy.admitFromPeer`), drawing on the same allowance as POSTs:
   maximum age, still leaves it out.
 - A nanopublication the registry holds already is not judged again: taking it stores nothing new, so it spends
   neither a quota nor the allowance, which would otherwise happen once for every peer that passes it on.
+- A nanopublication that a legacy server lists but that cannot be fetched is asked for again, first after 10 seconds
+  and then at pauses that double up to an hour. Nothing else would bring it, and once it has reached the maximum
+  age, rule 3 no longer lets it in.
 
 What is not taken stays on the peers. `LOAD_FULL` loads it from there if its pubkey is approved or its quota grows.
 Optional loading, which takes whole lists of pubkeys that are not approved, does not run under enforcement: a list

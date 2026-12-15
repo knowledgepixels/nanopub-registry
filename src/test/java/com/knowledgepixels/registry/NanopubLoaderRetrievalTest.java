@@ -325,7 +325,7 @@ class NanopubLoaderRetrievalTest {
             CloseableHttpClient client = mock(CloseableHttpClient.class);
 
             try (MockedStatic<NanopubUtils> ignored = mockHttpClient(client)) {
-                NanopubLoader.loadFromPeer(s, stored.getUri().stringValue());
+                assertTrue(NanopubLoader.loadFromPeer(s, stored.getUri().stringValue()));
             }
 
             verify(client, never()).execute(any(HttpUriRequest.class));
@@ -347,7 +347,7 @@ class NanopubLoaderRetrievalTest {
             when(client.execute(any(HttpUriRequest.class))).thenReturn(ok);
 
             try (MockedStatic<NanopubUtils> ignored = mockHttpClient(client)) {
-                NanopubLoader.loadFromPeer(s, expected.getUri().stringValue());
+                assertTrue(NanopubLoader.loadFromPeer(s, expected.getUri().stringValue()));
             }
 
             verify(client).execute(any(HttpUriRequest.class));
@@ -368,7 +368,7 @@ class NanopubLoaderRetrievalTest {
 
             // Not local and no peer has it: skipped without retrying, unlike the persisting
             // variant, which would keep trying and then throw.
-            NanopubLoader.loadFromPeer(s, expected.getUri().stringValue());
+            assertFalse(NanopubLoader.loadFromPeer(s, expected.getUri().stringValue()));
 
             dbMock.verify(() -> RegistryDB.loadNanopubVerified(any(), any(), any(), any()), never());
         }
@@ -401,7 +401,7 @@ class NanopubLoaderRetrievalTest {
             CloseableHttpClient client = mock(CloseableHttpClient.class);
 
             try (MockedStatic<NanopubUtils> ignored = mockHttpClient(client)) {
-                NanopubLoader.loadFromPeer(s, expected.getUri().stringValue());
+                assertFalse(NanopubLoader.loadFromPeer(s, expected.getUri().stringValue()));
             }
 
             verify(client, never()).execute(any(HttpUriRequest.class));
@@ -422,7 +422,7 @@ class NanopubLoaderRetrievalTest {
             when(client.execute(any(HttpUriRequest.class))).thenReturn(informational);
 
             try (MockedStatic<NanopubUtils> ignored = mockHttpClient(client)) {
-                NanopubLoader.loadFromPeer(s, expected.getUri().stringValue());
+                assertFalse(NanopubLoader.loadFromPeer(s, expected.getUri().stringValue()));
             }
 
             dbMock.verify(() -> RegistryDB.loadNanopubVerified(any(), any(), any(), any()), never());
