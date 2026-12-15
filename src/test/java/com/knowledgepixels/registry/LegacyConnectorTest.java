@@ -7,6 +7,7 @@ import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.client.methods.HttpUriRequest;
 import org.apache.http.impl.client.CloseableHttpClient;
 import org.apache.http.message.BasicHeader;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
@@ -16,9 +17,8 @@ import org.nanopub.NanopubUtils;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.util.HashMap;
-import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 import static org.mockito.Mockito.eq;
@@ -30,25 +30,22 @@ import static org.mockito.Mockito.eq;
  */
 class LegacyConnectorTest {
 
+    private static final String NP1 = "http://example.org/np1";
+    private static final String NP2 = "http://example.org/np2";
+
+    private long now = 1_000_000;
+
     @BeforeEach
-    void clearLoadedCache() {
-        // The cache is static and shared across polls; each test needs a clean slate.
-        TestSupport.setLoadedCache(new HashMap<>());
+    void forgetSeen() {
+        // What was seen is kept in static state across polls; each test needs a clean slate.
+        LegacyConnector.forgetSeen();
+        LegacyConnector.clock = () -> now;
     }
 
-    /**
-     * Reflection helper kept separate so the intent above stays readable.
-     */
-    private static final class TestSupport {
-        static void setLoadedCache(Map<String, Boolean> cache) {
-            try {
-                var field = LegacyConnector.class.getDeclaredField("loadedCache");
-                field.setAccessible(true);
-                field.set(null, cache);
-            } catch (ReflectiveOperationException e) {
-                throw new RuntimeException(e);
-            }
-        }
+    @AfterEach
+    void restoreClock() {
+        LegacyConnector.forgetSeen();
+        LegacyConnector.clock = System::currentTimeMillis;
     }
 
     private static CloseableHttpResponse response(String body, String prevLink) throws IOException {
@@ -103,24 +100,82 @@ class LegacyConnectorTest {
         }
     }
 
+    /**
+     * Makes the legacy server list the given nanopubs, on a single page, in every check.
+     */
+    private static void serveList(MockedStatic<NanopubUtils> httpMock, String... npUris) throws IOException {
+        CloseableHttpClient client = mock(CloseableHttpClient.class);
+        httpMock.when(NanopubUtils::getHttpClient).thenReturn(client);
+        when(client.execute(any(HttpUriRequest.class))).thenAnswer(i -> response(String.join("\n", npUris) + "\n", null));
+    }
+
     @Test
     void alreadySeenNanopubsAreNotReloaded() throws Exception {
-        TestSupport.setLoadedCache(new HashMap<>(Map.of("http://example.org/np1", true)));
-
         try (MockedStatic<NanopubUtils> httpMock = mockStatic(NanopubUtils.class);
              MockedStatic<NanopubLoader> loaderMock = mockStatic(NanopubLoader.class)) {
-
-            CloseableHttpClient client = mock(CloseableHttpClient.class);
-            httpMock.when(NanopubUtils::getHttpClient).thenReturn(client);
-            CloseableHttpResponse page = response("http://example.org/np1\nhttp://example.org/np2\n", null);
-            when(client.execute(any(HttpUriRequest.class))).thenReturn(page);
-
             ClientSession session = mock(ClientSession.class);
+            loaderMock.when(() -> NanopubLoader.loadFromPeer(any(ClientSession.class), anyString())).thenReturn(true);
+
+            serveList(httpMock, NP1);
+            LegacyConnector.checkForNewNanopubs(session);
+            now += 10 * LegacyConnector.MAX_RETRY_PAUSE_MS;
+            serveList(httpMock, NP1, NP2);
             LegacyConnector.checkForNewNanopubs(session);
 
             // The cache exists to avoid 1000+ redundant DB round-trips on every poll.
-            loaderMock.verify(() -> NanopubLoader.loadFromPeer(session, "http://example.org/np1"), never());
-            loaderMock.verify(() -> NanopubLoader.loadFromPeer(session, "http://example.org/np2"));
+            loaderMock.verify(() -> NanopubLoader.loadFromPeer(session, NP1), times(1));
+            loaderMock.verify(() -> NanopubLoader.loadFromPeer(session, NP2), times(1));
+        }
+    }
+
+    @Test
+    void aNanopubThatCouldNotBeFetchedIsTriedAgain() throws Exception {
+        try (MockedStatic<NanopubUtils> httpMock = mockStatic(NanopubUtils.class);
+             MockedStatic<NanopubLoader> loaderMock = mockStatic(NanopubLoader.class)) {
+            ClientSession session = mock(ClientSession.class);
+            serveList(httpMock, NP1, NP2);
+            loaderMock.when(() -> NanopubLoader.loadFromPeer(session, NP1)).thenReturn(false, true);
+            loaderMock.when(() -> NanopubLoader.loadFromPeer(session, NP2)).thenReturn(true);
+
+            LegacyConnector.checkForNewNanopubs(session);
+            now += LegacyConnector.FIRST_RETRY_PAUSE_MS - 1;
+            LegacyConnector.checkForNewNanopubs(session);
+            loaderMock.verify(() -> NanopubLoader.loadFromPeer(session, NP1), times(1));
+
+            now += 1;
+            LegacyConnector.checkForNewNanopubs(session);
+            loaderMock.verify(() -> NanopubLoader.loadFromPeer(session, NP1), times(2));
+
+            // Fetched now, so that was the last time.
+            now += 10 * LegacyConnector.MAX_RETRY_PAUSE_MS;
+            LegacyConnector.checkForNewNanopubs(session);
+            loaderMock.verify(() -> NanopubLoader.loadFromPeer(session, NP1), times(2));
+            loaderMock.verify(() -> NanopubLoader.loadFromPeer(session, NP2), times(1));
+        }
+    }
+
+    @Test
+    void aNanopubThatNoServerHasIsAskedForLessAndLessOften() throws Exception {
+        try (MockedStatic<NanopubUtils> httpMock = mockStatic(NanopubUtils.class);
+             MockedStatic<NanopubLoader> loaderMock = mockStatic(NanopubLoader.class)) {
+            ClientSession session = mock(ClientSession.class);
+            serveList(httpMock, NP1);
+            loaderMock.when(() -> NanopubLoader.loadFromPeer(session, NP1)).thenReturn(false);
+
+            LegacyConnector.checkForNewNanopubs(session);
+            int attempts = 1;
+            long pause = LegacyConnector.FIRST_RETRY_PAUSE_MS;
+            for (int i = 0; i < 12; i++) {
+                now += pause - 1;
+                LegacyConnector.checkForNewNanopubs(session);
+                loaderMock.verify(() -> NanopubLoader.loadFromPeer(session, NP1), times(attempts));
+                now += 1;
+                LegacyConnector.checkForNewNanopubs(session);
+                attempts++;
+                loaderMock.verify(() -> NanopubLoader.loadFromPeer(session, NP1), times(attempts));
+                pause = Math.min(2 * pause, LegacyConnector.MAX_RETRY_PAUSE_MS);
+            }
+            assertEquals(LegacyConnector.MAX_RETRY_PAUSE_MS, pause, "the pause stops growing at its maximum");
         }
     }
 

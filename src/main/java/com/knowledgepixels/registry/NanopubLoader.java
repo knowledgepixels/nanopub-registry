@@ -78,8 +78,11 @@ public class NanopubLoader {
      * servers list ids of new nanopubs, which are then fetched from the peers. The local copy
      * is used if there is one. A fetched one is not stored as such, only if
      * {@link #loadFromPeer(ClientSession, Nanopub, String)} takes it.
+     *
+     * @return false if the nanopub could not be fetched, so that it is worth asking for again;
+     * true if it was, whether or not this registry then took it
      */
-    public static void loadFromPeer(ClientSession mongoSession, String nanopubId) {
+    public static boolean loadFromPeer(ClientSession mongoSession, String nanopubId) {
         Nanopub np = retrieveLocalNanopub(mongoSession, nanopubId);
         if (np == null) {
             logger.debug("Nanopub {} not found locally; fetching from peers without persisting on retrieve", nanopubId);
@@ -87,14 +90,15 @@ public class NanopubLoader {
         }
         if (np == null) {
             logger.warn("Could not retrieve nanopub {} from any peer; skipping load", nanopubId);
-            return;
+            return false;
         }
         String pubkey = RegistryDB.getPubkey(np);
         if (pubkey == null) {
             logger.warn("Skipping load of nanopub {}: no valid signature found, so its public key could not be determined", np.getUri());
-            return;
+            return true;
         }
         loadFromPeer(mongoSession, np, pubkey);
+        return true;
     }
 
     /**
