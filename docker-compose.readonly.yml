@@ -26,7 +26,7 @@ services:
       - rete
 
   rete:
-    image: ghcr.io/caviri/rete-cli:0.7.11  # the version rete.Dockerfile names
+    image: ghcr.io/caviri/rete-cli:0.9.0  # the version rete.Dockerfile names
     restart: unless-stopped
     command: ["serve", "/data/registry.rete", "--bind", "0.0.0.0:7878"]
     ports:
