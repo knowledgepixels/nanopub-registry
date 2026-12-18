@@ -11,4 +11,4 @@
 # rete is published under the Apache License 2.0 (https://github.com/caviri/rete). The image
 # jib builds is for x86-64, and the binary is taken for that platform.
 
-FROM ghcr.io/caviri/rete-cli:0.7.11 AS rete
+FROM ghcr.io/caviri/rete-cli:0.9.0 AS rete
