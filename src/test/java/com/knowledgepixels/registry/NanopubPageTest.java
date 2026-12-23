@@ -50,7 +50,8 @@ class NanopubPageTest {
         try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
             HttpServerResponse response = setupMocks(dbMock, "/np/" + ARTIFACT_CODE, "text/html", false, makeNpDoc());
             verify(response, never()).setStatusCode(302);
-            verify(response).write("<!DOCTYPE HTML>\n");
+            // The page is written in one piece when it ends, and not string by string.
+            verify(response).write(org.mockito.ArgumentMatchers.startsWith("<!DOCTYPE HTML>\n"));
         }
     }
 

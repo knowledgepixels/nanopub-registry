@@ -67,6 +67,8 @@ class ReadRoutesTest {
      */
     private static volatile boolean holdEverything;
 
+    private static final String LINE = "\"RA0123456789abcdefghijklmnopqrstuvwxyzABCDEFG\"";
+    private static final int LINES = 40 * 1024 * 1024 / (LINE.length() + 2);
     private static final int LARGE_CHUNK = 64 * 1024;
     private static final int LARGE_CHUNKS = 2000;
     private static final AtomicInteger largeWritten = new AtomicInteger();
@@ -152,8 +154,25 @@ class ReadRoutesTest {
                     largeGivenUp.set(true);
                     throw ex;
                 } finally {
-                    c.response().end();
+                    Page.end(page, c);
                 }
+            }
+        }));
+        // A page of 40 MB, printed as a listing is: a short string at a time.
+        router.route("/lines").handler(Routes.offEventLoop(c -> {
+            Page page = null;
+            try (RegistryReader reader = otherStore.reader()) {
+                page = new Page(reader, c) {
+                    @Override
+                    protected void show() {
+                    }
+                };
+                for (int i = 0; i < LINES; i++) {
+                    page.print(LINE);
+                    page.println(",");
+                }
+            } finally {
+                Page.end(page, c);
             }
         }));
         Routes.registerDirectory(router);
@@ -349,6 +368,23 @@ class ReadRoutesTest {
         waitUntil(largeGivenUp::get);
         assertTrue(largeWritten.get() < LARGE_CHUNKS, "the page was written to the end for nobody");
         assertEquals(200, get("/r/other/").statusCode(), "and the thread serves the next request");
+    }
+
+    /**
+     * Waiting for the client must not slow down a client that keeps up. Release 1.23.3 wrote
+     * every short string of a listing on its own and waited 5 ms after every 16 of them: a
+     * listing came at 76 KB/s, whatever the client, where it had come at 5 MB/s.
+     */
+    @Test
+    void aListingForAClientThatKeepsUpIsNotHeldBack() throws Exception {
+        long start = System.currentTimeMillis();
+        HttpResponse<byte[]> resp = http.send(HttpRequest.newBuilder(URI.create(root + "/lines")).timeout(java.time.Duration.ofSeconds(40)).build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+        long ms = System.currentTimeMillis() - start;
+        assertEquals(200, resp.statusCode());
+        assertEquals((long) LINES * (LINE.length() + 2), resp.body().length, "all of it, in the end");
+        // At 76 KB/s this takes nine minutes. A slow machine is given 20 seconds.
+        assertTrue(ms < 20_000, "40 MB of short lines took " + ms + " ms");
     }
 
     @Test

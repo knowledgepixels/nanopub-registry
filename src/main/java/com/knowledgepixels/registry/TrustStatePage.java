@@ -35,7 +35,7 @@ public class TrustStatePage extends Page {
     private static final String SUPPORTED_TYPES = TYPE_JSON + "," + TYPE_HTML;
 
     public static void show(RoutingContext context) {
-        TrustStatePage page;
+        TrustStatePage page = null;
         logger.info("Received trust-state request: {}", context.request().path());
         try (RegistryReader r = RegistryStores.forRequest(context).snapshotReader()) {
             page = new TrustStatePage(r, context);
@@ -44,7 +44,7 @@ public class TrustStatePage extends Page {
             logger.warn("Failed to show trust-state for request {}: {} ({})", context.request().path(), ex.getMessage(), ex.getClass().getSimpleName(), ex);
         } finally {
             logger.debug("Ending response for trust-state request: {}", context.request().path());
-            context.response().end();
+            end(page, context);
         }
     }
 

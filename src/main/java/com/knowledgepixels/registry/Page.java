@@ -159,12 +159,59 @@ public abstract class Page {
             logger.debug("Suppressing response body for HEAD request: {}", context.request().path());
             return;
         }
+        pending.append(s);
+        if (pending.length() >= WRITE_CHARS) {
+            flush();
+        }
+    }
+
+    /**
+     * The characters that are printed before they are written to the response in one piece.
+     */
+    static final int WRITE_CHARS = 32 * 1024;
+
+    /**
+     * What has been printed and not written to the response yet. A listing is printed as
+     * millions of short strings, and each write to the response is a message to the event
+     * loop, of which Vert.x takes 16 before the response counts as full: written one by one,
+     * a listing is held back every few hundred bytes.
+     */
+    private final StringBuilder pending = new StringBuilder();
+
+    /**
+     * Writes to the response what has been printed so far. To be called before anything is
+     * written to the response directly, and at the end, which {@link #end} does.
+     *
+     * @throws ClientGone if the client has closed the connection, or stopped reading
+     */
+    public void flush() {
+        if (pending.isEmpty()) {
+            return;
+        }
         HttpServerResponse response = context.response();
         if (response.closed()) {
             throw new ClientGone("the client has closed the connection");
         }
-        response.write(s);
+        String out = pending.toString();
+        pending.setLength(0);
+        response.write(out);
         waitForClient(response);
+    }
+
+    /**
+     * Ends the response of a page, after writing what the page has printed and not written
+     * yet.
+     *
+     * @param page the page, or null if it could not be made
+     */
+    static void end(Page page, RoutingContext context) {
+        try {
+            if (page != null) {
+                page.flush();
+            }
+        } finally {
+            context.response().end();
+        }
     }
 
     /**
@@ -181,6 +228,9 @@ public abstract class Page {
             return;
         }
         long deadline = System.currentTimeMillis() + CLIENT_STALLED_MS;
+        // Mostly the event loop has only not got to the last writes yet, which takes it
+        // microseconds: the first looks are close together, the later ones are not.
+        long pauseNanos = 50_000;
         while (response.writeQueueFull()) {
             if (response.closed()) {
                 throw new ClientGone("the client has closed the connection");
@@ -190,7 +240,8 @@ public abstract class Page {
                 context.request().connection().close();
                 throw new ClientGone("the client has read nothing for " + CLIENT_STALLED_MS / 1000 + "s");
             }
-            LockSupport.parkNanos(5_000_000);
+            LockSupport.parkNanos(pauseNanos);
+            pauseNanos = Math.min(pauseNanos * 2, 5_000_000);
         }
     }
 

@@ -38,7 +38,7 @@ public class NanopubPage extends Page {
     }
 
     public static void show(RoutingContext context, boolean forwardHtml) {
-        NanopubPage page;
+        NanopubPage page = null;
         logger.info("Received nanopub request: {} forwardHtml={}", context.request().path(), forwardHtml);
         try (RegistryReader r = RegistryStores.forRequest(context).snapshotReader()) {
             page = new NanopubPage(r, context, forwardHtml);
@@ -47,7 +47,7 @@ public class NanopubPage extends Page {
             logger.warn("Failed to show nanopub for request {}: {} ({})", context.request().path(), ex.getMessage(), ex.getClass().getSimpleName(), ex);
         } finally {
             logger.debug("Ending response for nanopub request: {}", context.request().path());
-            context.response().end();
+            end(page, context);
             // TODO Clean-up here?
         }
     }
@@ -121,6 +121,7 @@ public class NanopubPage extends Page {
                             ((Binary) npDoc.get("jelly")).getData(),
                             outputStream
                     );
+                    flush();
                     c.response().write(outputStream.getBuffer());
                     logger.info("Served nanopub {} as Jelly frame (bytes written)", ac);
                 }
@@ -186,6 +187,7 @@ public class NanopubPage extends Page {
         RoutingContext c = getContext();
         try {
             Nanopub np = new NanopubImpl(npDoc.getString("content"), RDFFormat.TRIG);
+            flush();
             c.response().write(NanopubUtils.writeToString(np, rdfFormat), Charsets.UTF_8.toString());
             logger.info("Transformed nanopub {} to {}", npDoc.getString("_id"), rdfFormat);
         } catch (RDF4JException | MalformedNanopubException | IOException ex) {
