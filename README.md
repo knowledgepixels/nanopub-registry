@@ -160,6 +160,20 @@ Serving from a folder needs the `rete` binary. The image carries it, in the vers
 build copies it out of that rete image, so building the image needs Docker); elsewhere it is `rete` from the path,
 or the one `REGISTRY_RETE_BINARY` names.
 
+### One slow store does not hold up the others
+
+Read requests are served by 20 threads (`REGISTRY_READ_THREADS`), on any registry. A request holds one of them
+for as long as its store takes to answer, and a full listing of a large store takes minutes. So that a few such
+listings, or a store that has stopped answering, do not hold all of them, each store of a directory serves at
+most 6 requests at a time (`REGISTRY_READ_MAX_PER_STORE`), of which at most 3 are listings
+(`REGISTRY_READ_MAX_LISTINGS_PER_STORE`; the paths under `agent`, `nanopubs`, `list` and `pubkeys`). A request
+above a limit is answered at once with `503` and a `Retry-After` header, and is not queued. `0` switches a limit
+off. A registry that is no directory has one store and no limits unless they are set.
+
+A query to a store's endpoint is given up when the endpoint sends nothing for 5 minutes. That is RDF4J's
+`org.eclipse.rdf4j.client.sparql.http.socketTimeout`, in milliseconds, and a value given as a Java system
+property is kept.
+
 ### Copying the files of other directories
 
 A directory can copy the files that other directories offer, and serve them as stores of its own:

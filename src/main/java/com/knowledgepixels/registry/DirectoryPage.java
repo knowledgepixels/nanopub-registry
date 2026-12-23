@@ -208,16 +208,23 @@ public final class DirectoryPage {
      */
     public static void lookup(RoutingContext c) {
         Matcher m = ARTIFACT_CODE.matcher(c.request().path());
-        String store = m.find() ? StoreIndex.find(m.group()) : null;
+        String store;
+        try {
+            store = m.find() ? StoreIndex.find(m.group(), Routes.load()) : null;
+        } catch (ReadLoad.Busy ex) {
+            // Not "not found": the store that may hold it could not be asked.
+            putHeaders(c);
+            Routes.refuse(c, ex.store(), false);
+            return;
+        }
         if (store == null) {
             putHeaders(c);
             notFound(c, "None of the stores of this directory holds that nanopublication.");
             return;
         }
-        c.put(RegistryStores.CONTEXT_STORE, store);
         c.response().putHeader("Nanopub-Registry-Directory", "true");
         c.response().putHeader("Nanopub-Registry-Store", store);
-        NanopubPage.show(c);
+        Routes.serve(c, store, false, NanopubPage::show);
     }
 
     /**

@@ -113,13 +113,36 @@ public final class StoreIndex {
      * it, the one listed first.
      */
     public static String find(String artifactCode) {
+        try {
+            return find(artifactCode, null);
+        } catch (ReadLoad.Busy ex) {
+            throw new IllegalStateException(ex);  // not thrown without limits
+        }
+    }
+
+    /**
+     * As {@link #find(String)}, with each question to a store counted as one of the requests
+     * the store is serving, and not asked if those are as many as it may serve at a time.
+     *
+     * @param load the requests that are being served and the limits on them, or null for none
+     * @throws ReadLoad.Busy if no store that could be asked holds the nanopub, and a store
+     *                       that may hold it could not be asked
+     */
+    static String find(String artifactCode, ReadLoad load) throws ReadLoad.Busy {
         Long b = bits(artifactCode);
         if (b == null) {
             return null;
         }
+        String busy = null;
         for (Map.Entry<String, RegistryStore> store : RegistryStores.named().entrySet()) {
             long[] index = indexes.get(store.getKey());
             if (index != null && Arrays.binarySearch(index, b) < 0) {
+                continue;
+            }
+            if (load != null && !load.enter(store.getKey(), false)) {
+                if (busy == null) {
+                    busy = store.getKey();
+                }
                 continue;
             }
             try (RegistryReader reader = store.getValue().reader()) {
@@ -128,7 +151,14 @@ public final class StoreIndex {
                 }
             } catch (RuntimeException ex) {
                 logger.warn("Store {} could not be asked for nanopub {}: {}", store.getKey(), artifactCode, ex.getMessage());
+            } finally {
+                if (load != null) {
+                    load.leave(store.getKey(), false);
+                }
             }
+        }
+        if (busy != null) {
+            throw new ReadLoad.Busy(busy);
         }
         return null;
     }
