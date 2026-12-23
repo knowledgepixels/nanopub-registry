@@ -140,6 +140,122 @@ class PageOutputTest {
         }
     }
 
+    /**
+     * What is not printed goes to the response through a stream of bytes, in the same pieces.
+     */
+    @Test
+    void bytesAreWrittenInPiecesAfterWhatWasPrinted() throws Exception {
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            PageMocks.Db db = PageMocks.mockDb(dbMock);
+            PageMocks.MockContext ctx = PageMocks.context("/anything");
+            Page p = page(db, ctx);
+            p.print("head:");
+            byte[] bytes = new byte[2 * Page.WRITE_CHARS + 100];
+            java.util.Arrays.fill(bytes, (byte) 'x');
+            try (java.io.OutputStream out = p.bytes()) {
+                out.write(bytes, 0, 10);
+                out.write('x');
+                out.flush();
+                assertEquals("head:", ctx.body(), "a flush does not send a piece that is not full");
+                out.write(bytes, 11, bytes.length - 11);
+                assertEquals(5 + 2 * Page.WRITE_CHARS, ctx.body().length(), "full pieces are sent");
+            }
+            assertEquals("head:" + new String(bytes, java.nio.charset.StandardCharsets.US_ASCII), ctx.body());
+            verify(ctx.response, org.mockito.Mockito.times(3)).write(org.mockito.ArgumentMatchers.any(io.vertx.core.buffer.Buffer.class));
+        }
+    }
+
+    /**
+     * A stream of nanopubs as a store delivers it, which fails after so many of them.
+     */
+    private static org.nanopub.jelly.NanopubStream nanopubs(int count, int failAfter) throws Exception {
+        org.nanopub.Nanopub np = com.knowledgepixels.registry.utils.ReadOnlyFixtures.simple(
+                com.knowledgepixels.registry.utils.ReadOnlyFixtures.KEY1, "a nanopub", com.knowledgepixels.registry.utils.ReadOnlyFixtures.TYPE_A);
+        byte[] jelly = org.nanopub.jelly.JellyUtils.writeNanopubForDB(np);
+        java.util.Iterator<Document> docs = new java.util.Iterator<>() {
+            private int i;
+
+            @Override
+            public boolean hasNext() {
+                return i < count;
+            }
+
+            @Override
+            public Document next() {
+                if (i == failAfter) {
+                    throw new IllegalStateException("the store has gone");
+                }
+                return new Document("jelly", new org.bson.types.Binary(jelly)).append("counter", (long) ++i);
+            }
+        };
+        return org.nanopub.jelly.NanopubStream.fromMongoCursorWithCounter(new com.knowledgepixels.registry.store.DocumentCursor(docs));
+    }
+
+    @Test
+    void aJellyStreamIsWrittenAsItComes() throws Exception {
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            PageMocks.Db db = PageMocks.mockDb(dbMock);
+            PageMocks.MockContext ctx = PageMocks.context("/nanopubs.jelly");
+            Page p = page(db, ctx);
+            p.writeJelly(nanopubs(200, -1));
+            int afterStream = ctx.body().length();
+            assertTrue(afterStream > 3 * Page.WRITE_CHARS, "a stream of " + afterStream + " bytes");
+            verify(ctx.response, org.mockito.Mockito.atLeast(4)).write(org.mockito.ArgumentMatchers.any(io.vertx.core.buffer.Buffer.class));
+            Page.end(p, ctx.context);
+            verify(ctx.response).end();
+        }
+    }
+
+    /**
+     * A Jelly stream has no mark at its end: one that breaks off reads as a shorter one. A
+     * client that got a part must not be told that this was all.
+     */
+    @Test
+    void aJellyStreamThatFailsAfterAPartWasWrittenIsNotEnded() throws Exception {
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            PageMocks.Db db = PageMocks.mockDb(dbMock);
+            PageMocks.MockContext ctx = PageMocks.context("/nanopubs.jelly");
+            io.vertx.core.http.HttpConnection connection = org.mockito.Mockito.mock(io.vertx.core.http.HttpConnection.class);
+            when(ctx.request.connection()).thenReturn(connection);
+            Page p = page(db, ctx);
+
+            assertThrows(Page.ClientGone.class, () -> p.writeJelly(nanopubs(200, 150)));
+            assertTrue(ctx.body().length() >= Page.WRITE_CHARS, "a part was written");
+            verify(connection).close();
+            Page.end(p, ctx.context);
+            verify(ctx.response, never()).end();
+        }
+    }
+
+    /**
+     * With nothing written yet, the failure is the store's, and is answered as one.
+     */
+    @Test
+    void aJellyStreamThatFailsAtOnceFailsTheRequest() throws Exception {
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            PageMocks.Db db = PageMocks.mockDb(dbMock);
+            PageMocks.MockContext ctx = PageMocks.context("/nanopubs.jelly");
+            Page p = page(db, ctx);
+            RuntimeException ex = assertThrows(RuntimeException.class, () -> p.writeJelly(nanopubs(200, 0)));
+            assertTrue(!(ex instanceof Page.ClientGone), "not given up: " + ex);
+            assertEquals("", ctx.body());
+            Page.end(p, ctx.context);
+            verify(ctx.response).end();
+        }
+    }
+
+    @Test
+    void aJellyStreamIsNotWrittenOnForAClientThatHasGone() throws Exception {
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            PageMocks.Db db = PageMocks.mockDb(dbMock);
+            PageMocks.MockContext ctx = PageMocks.context("/nanopubs.jelly");
+            Page p = page(db, ctx);
+            when(ctx.response.closed()).thenReturn(true);
+            assertThrows(Page.ClientGone.class, () -> p.writeJelly(nanopubs(200, -1)));
+            assertEquals("", ctx.body(), "nothing is written, and the store is not read to the end");
+        }
+    }
+
     @Test
     void headRequestsGetHeadersButNoBody() {
         try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
