@@ -50,9 +50,44 @@ class PageOutputTest {
             p.print("a");
             p.println("b");
             p.print("c");
+            assertEquals("", ctx.body(), "collected first: every write is a message to the event loop");
 
+            p.flush();
             assertEquals("ab\nc", ctx.body());
+            p.flush();
+            assertEquals("ab\nc", ctx.body(), "written once");
         }
+    }
+
+    /**
+     * A listing is printed as millions of short strings. They are written to the response in
+     * pieces of {@link Page#WRITE_CHARS} and not one by one, and the rest when the page ends.
+     */
+    @Test
+    void whatIsPrintedIsWrittenInLargePieces() {
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            PageMocks.Db db = PageMocks.mockDb(dbMock);
+            PageMocks.MockContext ctx = PageMocks.context("/anything");
+            Page p = page(db, ctx);
+            String line = "0123456789abcdef";
+            int lines = 3 * Page.WRITE_CHARS / line.length() + 5;
+            for (int i = 0; i < lines; i++) {
+                p.print(line);
+            }
+            verify(ctx.response, org.mockito.Mockito.times(3)).write(anyString());
+            assertEquals(3 * Page.WRITE_CHARS, ctx.body().length());
+
+            Page.end(p, ctx.context);
+            assertEquals(lines * line.length(), ctx.body().length(), "the rest is written when the page ends");
+            verify(ctx.response).end();
+        }
+    }
+
+    @Test
+    void aPageThatCouldNotBeMadeIsEndedAllTheSame() {
+        PageMocks.MockContext ctx = PageMocks.context("/anything");
+        Page.end(null, ctx.context);
+        verify(ctx.response).end();
     }
 
     /**
@@ -64,17 +99,19 @@ class PageOutputTest {
         try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
             PageMocks.Db db = PageMocks.mockDb(dbMock);
             PageMocks.MockContext ctx = PageMocks.context("/anything");
-            // Behind for the first three looks, caught up at the fourth.
-            when(ctx.response.writeQueueFull()).thenReturn(true, true, true, false);
+            // Behind for the first seven looks, caught up at the eighth.
+            when(ctx.response.writeQueueFull()).thenReturn(true, true, true, true, true, true, true, false);
 
             Page p = page(db, ctx);
             long start = System.nanoTime();
             p.print("a");
-            long waitedMs = (System.nanoTime() - start) / 1_000_000;
+            p.flush();
+            long waitedMicros = (System.nanoTime() - start) / 1_000;
             p.print("b");
+            p.flush();
 
             assertEquals("ab", ctx.body());
-            assertTrue(waitedMs >= 5, "waited " + waitedMs + " ms for the client");
+            assertTrue(waitedMicros >= 1_000, "waited " + waitedMicros + " µs for the client");
         }
     }
 
@@ -88,15 +125,18 @@ class PageOutputTest {
             PageMocks.MockContext ctx = PageMocks.context("/anything");
             Page p = page(db, ctx);
             p.print("a");
+            p.flush();
 
             when(ctx.response.closed()).thenReturn(true);
-            assertThrows(Page.ClientGone.class, () -> p.print("b"));
+            p.print("b");
+            assertThrows(Page.ClientGone.class, p::flush);
             assertEquals("a", ctx.body());
 
             // Gone while the writing waited for it.
             when(ctx.response.closed()).thenReturn(false, true);
             when(ctx.response.writeQueueFull()).thenReturn(true);
-            assertThrows(Page.ClientGone.class, () -> p.print("c"));
+            p.print("c");
+            assertThrows(Page.ClientGone.class, p::flush);
         }
     }
 
@@ -122,6 +162,7 @@ class PageOutputTest {
             Page p = page(db, ctx);
             p.printHtmlHeader("My Title");
             p.printHtmlFooter();
+            p.flush();
 
             String body = ctx.body();
             assertTrue(body.startsWith("<!DOCTYPE HTML>"), "emits a doctype");

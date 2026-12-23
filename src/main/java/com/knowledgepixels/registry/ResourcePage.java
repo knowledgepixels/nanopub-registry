@@ -16,7 +16,7 @@ public class ResourcePage extends Page {
     private static final Logger logger = LoggerFactory.getLogger(ResourcePage.class);
 
     public static void show(RoutingContext context, String resourceName, String resourceType) {
-        ResourcePage page;
+        ResourcePage page = null;
         try (RegistryReader r = RegistryStores.forRequest(context).snapshotReader()) {
             page = new ResourcePage(r, context, resourceName, resourceType);
             page.show();
@@ -24,7 +24,7 @@ public class ResourcePage extends Page {
             logger.warn("Failed to show resource {} (type={}): {} ({})", resourceName, resourceType, ex.getMessage(), ex.getClass().getSimpleName(), ex);
         } finally {
             logger.debug("Ending response for resource {} (type={})", resourceName, resourceType);
-            context.response().end();
+            end(page, context);
             // TODO Clean-up here?
         }
     }
@@ -45,6 +45,7 @@ public class ResourcePage extends Page {
         try (InputStream in = MainVerticle.class.getResourceAsStream(resourceName);
              BufferOutputStream out = new BufferOutputStream()) {
             IOUtils.copy(Objects.requireNonNull(in), out);
+            flush();
             getContext().response().write(out.getBuffer());
             logger.info("Served resource {} (type={})", resourceName, resourceType);
         }

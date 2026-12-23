@@ -24,7 +24,7 @@ public class ListPage extends Page {
     private static final Logger logger = LoggerFactory.getLogger(ListPage.class);
 
     public static void show(RoutingContext context) {
-        ListPage page;
+        ListPage page = null;
         logger.info("Received list request: {}", context.request().path());
         try (RegistryReader r = RegistryStores.forRequest(context).reader()) {
             // No transaction here: the nanopubs.jelly endpoint streams large result sets
@@ -35,7 +35,7 @@ public class ListPage extends Page {
             logger.warn("Failed to show list for request {}: {} ({})", context.request().path(), ex.getMessage(), ex.getClass().getSimpleName(), ex);
         } finally {
             logger.debug("Ending response for list request: {}", context.request().path());
-            context.response().end();
+            end(page, context);
         }
     }
 
@@ -98,6 +98,7 @@ public class ListPage extends Page {
                     logger.info("Streaming Jelly nanopubs for pubkey={} type={} afterPosition={}", getLabel(pubkey), getLabel(type), afterPosition);
                     BufferOutputStream outputStream = new BufferOutputStream();
                     result.stream().writeToByteStream(outputStream);
+                    flush();
                     context.response().write(outputStream.getBuffer());
                     logger.info("Finished streaming Jelly nanopubs for pubkey={} type={}", getLabel(pubkey), getLabel(type));
                 }
@@ -410,6 +411,7 @@ public class ListPage extends Page {
                 try (JellyStream result = reader.nanopubsAfterCounter(afterCounter)) {
                     BufferOutputStream outputStream = new BufferOutputStream();
                     result.stream().writeToByteStream(outputStream);
+                    flush();
                     context.response().write(outputStream.getBuffer());
                 }
                 logger.info("Finished streaming nanopubs.jelly for {}", getFullRequest());

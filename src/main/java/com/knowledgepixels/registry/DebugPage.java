@@ -18,7 +18,7 @@ public class DebugPage extends Page {
     private static final Logger logger = LoggerFactory.getLogger(DebugPage.class);
 
     public static void show(RoutingContext context) {
-        DebugPage page;
+        DebugPage page = null;
         logger.info("Received debug request: {}", context.request().path());
         try (ClientSession s = RegistryDB.getClient().startSession()) {
             s.startTransaction();
@@ -28,7 +28,7 @@ public class DebugPage extends Page {
             logger.warn("Failed to show debug page for request {}: {} ({})", context.request().path(), ex.getMessage(), ex.getClass().getSimpleName(), ex);
         } finally {
             logger.debug("Ending response for debug request: {}", context.request().path());
-            context.response().end();
+            end(page, context);
             // TODO Clean-up here?
         }
     }

@@ -13,7 +13,7 @@ public class MainPage extends Page {
     private static final Logger logger = LoggerFactory.getLogger(MainPage.class);
 
     public static void show(RoutingContext context) {
-        MainPage page;
+        MainPage page = null;
         logger.info("Received main request: {}", context.request().path());
         try (RegistryReader r = RegistryStores.forRequest(context).snapshotReader()) {
             page = new MainPage(r, context);
@@ -22,7 +22,7 @@ public class MainPage extends Page {
             logger.warn("Failed to show main page for request {}: {} ({})", context.request().path(), ex.getMessage(), ex.getClass().getSimpleName(), ex);
         } finally {
             logger.debug("Ending response for main request: {}", context.request().path());
-            context.response().end();
+            end(page, context);
             // TODO Clean-up here?
         }
     }
