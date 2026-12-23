@@ -1,3 +1,13 @@
+## [1.23.4](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.3...nanopub-registry-1.23.4) (2026-12-23)
+
+### Bug Fixes
+
+* **read:** write a page in large pieces, not string by string ([5e91d76](https://github.com/knowledgepixels/nanopub-registry/commit/5e91d7643fc479188ea3cfcb4fc7029996b180e0))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([d132c50](https://github.com/knowledgepixels/nanopub-registry/commit/d132c50a90f0354aff26937cafdb99b2b8003d74))
+
 ## [1.23.3](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.2...nanopub-registry-1.23.3) (2026-12-23)
 
 ### Dependency updates
