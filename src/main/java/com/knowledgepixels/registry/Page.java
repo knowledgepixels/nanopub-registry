@@ -3,15 +3,19 @@ package com.knowledgepixels.registry;
 import com.knowledgepixels.registry.store.RegistryReader;
 import com.knowledgepixels.registry.store.RegistryStores;
 import io.vertx.core.Context;
+import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpServerResponse;
 import io.vertx.ext.web.RoutingContext;
 import org.apache.commons.lang.StringEscapeUtils;
+import org.nanopub.jelly.NanopubStream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.text.DecimalFormat;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.locks.LockSupport;
 
@@ -205,12 +209,128 @@ public abstract class Page {
      * @param page the page, or null if it could not be made
      */
     static void end(Page page, RoutingContext context) {
+        if (page != null && page.abandoned) {
+            // Not ended: an end would tell the client that it has all of it.
+            return;
+        }
         try {
             if (page != null) {
                 page.flush();
             }
         } finally {
-            context.response().end();
+            if (page == null || !page.abandoned) {
+                context.response().end();
+            }
+        }
+    }
+
+    /**
+     * Whether the response was given up after a part of it was written.
+     */
+    private boolean abandoned;
+
+    /**
+     * Gives the response up after a part of it was written: the connection is closed and the
+     * response is not ended, so that the client does not take the part for the whole.
+     */
+    private ClientGone abandon(String why) {
+        abandoned = true;
+        context.request().connection().close();
+        return new ClientGone(why);
+    }
+
+    /**
+     * The bytes written to the response through {@link #bytes()}.
+     */
+    private long bytesWritten;
+
+    /**
+     * The response as a stream of bytes, for what is not printed. What is written to it goes
+     * to the response in pieces of {@link #WRITE_CHARS} bytes, each of which waits for the
+     * client as a printed piece does, and the rest when the stream is closed.
+     */
+    protected OutputStream bytes() {
+        flush();
+        return new OutputStream() {
+
+            private final byte[] piece = new byte[WRITE_CHARS];
+            private int filled;
+
+            @Override
+            public void write(int b) {
+                piece[filled++] = (byte) b;
+                if (filled == piece.length) {
+                    send();
+                }
+            }
+
+            @Override
+            public void write(byte[] bytes, int offset, int length) {
+                while (length > 0) {
+                    int n = Math.min(length, piece.length - filled);
+                    System.arraycopy(bytes, offset, piece, filled, n);
+                    filled += n;
+                    offset += n;
+                    length -= n;
+                    if (filled == piece.length) {
+                        send();
+                    }
+                }
+            }
+
+            @Override
+            public void flush() {
+                // Pieces go out when they are full: a writer that flushes after every few
+                // bytes would otherwise undo them.
+            }
+
+            @Override
+            public void close() {
+                send();
+            }
+
+            private void send() {
+                if (filled == 0) {
+                    return;
+                }
+                HttpServerResponse response = context.response();
+                if (response.closed()) {
+                    throw new ClientGone("the client has closed the connection");
+                }
+                response.write(Buffer.buffer(Arrays.copyOf(piece, filled)));
+                bytesWritten += filled;
+                filled = 0;
+                waitForClient(response);
+            }
+        };
+    }
+
+    /**
+     * Writes a stream of nanopubs to the response as Jelly, frame by frame as the store
+     * delivers them. The stream is not built in memory first: all nanopubs of a store can be
+     * gigabytes, and a client that has left would be served to the end.
+     * <p>
+     * A Jelly stream has no mark at its end, so one that breaks off reads as a shorter one.
+     * If the store fails after a part was written, the response is therefore given up, and
+     * the client sees a connection that broke.
+     *
+     * @throws ClientGone if the client has gone, or the response was given up
+     */
+    protected void writeJelly(NanopubStream stream) {
+        long before = bytesWritten;
+        try (OutputStream out = bytes()) {
+            stream.writeToByteStream(out);
+        } catch (ClientGone ex) {
+            throw ex;
+        } catch (IOException | RuntimeException ex) {
+            if (ex.getCause() instanceof ClientGone gone) {
+                throw gone;
+            }
+            if (bytesWritten == before) {
+                throw ex instanceof RuntimeException r ? r : new RuntimeException(ex);
+            }
+            logger.warn("Giving up the response to {} after {} bytes: {}", context.request().path(), bytesWritten - before, ex.toString());
+            throw abandon("the store failed after " + (bytesWritten - before) + " bytes were written");
         }
     }
 
@@ -236,9 +356,7 @@ public abstract class Page {
                 throw new ClientGone("the client has closed the connection");
             }
             if (System.currentTimeMillis() > deadline) {
-                // Closed, so that the client does not take a response cut short for a whole one.
-                context.request().connection().close();
-                throw new ClientGone("the client has read nothing for " + CLIENT_STALLED_MS / 1000 + "s");
+                throw abandon("the client has read nothing for " + CLIENT_STALLED_MS / 1000 + "s");
             }
             LockSupport.parkNanos(pauseNanos);
             pauseNanos = Math.min(pauseNanos * 2, 5_000_000);

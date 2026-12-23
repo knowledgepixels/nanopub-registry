@@ -55,7 +55,9 @@ class ReadRoutesTest {
     private static final HttpClient http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
 
     private static Nanopub inSlow, inOther;
-    private static SparqlRegistryStore slowStore, otherStore;
+    private static SparqlRegistryStore slowStore, otherStore, manyStore;
+    private static final int MANY = 60;
+    private static List<Nanopub> many;
 
     /**
      * Opened to let the listings of the slow store go on.
@@ -127,9 +129,15 @@ class ReadRoutesTest {
         inOther = simple(KEY2, "in the other store", TYPE_A);
         slowStore = new SparqlRegistryStore(repository(build(options(2), List.of(inSlow))), 0);
         otherStore = new SparqlRegistryStore(repository(build(options(2), List.of(inOther))), 0);
+        many = new java.util.ArrayList<>();
+        for (int i = 0; i < MANY; i++) {
+            many.add(simple(KEY1, "one of many, number " + i, TYPE_A));
+        }
+        manyStore = new SparqlRegistryStore(repository(build(options(7), many)), 0);
         Map<String, RegistryStore> stores = new LinkedHashMap<>();
         stores.put("slow", slow(slowStore));
         stores.put("other", otherStore);
+        stores.put("many", manyStore);
         RegistryStores.setNamed(stores);
         StoreIndex.clear();
         StoreIndex.buildMissing();
@@ -190,6 +198,7 @@ class ReadRoutesTest {
         StoreIndex.clear();
         slowStore.close();
         otherStore.close();
+        manyStore.close();
         TestUtils.setupFakeEnv().reset();
     }
 
@@ -385,6 +394,29 @@ class ReadRoutesTest {
         assertEquals((long) LINES * (LINE.length() + 2), resp.body().length, "all of it, in the end");
         // At 76 KB/s this takes nine minutes. A slow machine is given 20 seconds.
         assertTrue(ms < 20_000, "40 MB of short lines took " + ms + " ms");
+    }
+
+    /**
+     * All nanopubs of a store as Jelly are written as the store delivers them, in pieces, and
+     * not built in memory first. What arrives is every nanopub, once, in the order of the
+     * store.
+     */
+    @Test
+    void allNanopubsOfAStoreArriveAsOneJellyStream() throws Exception {
+        HttpResponse<byte[]> resp = http.send(HttpRequest.newBuilder(URI.create(root + "/r/many/nanopubs.jelly")).timeout(java.time.Duration.ofSeconds(30)).build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+        assertEquals(200, resp.statusCode());
+        assertTrue(resp.body().length > Page.WRITE_CHARS, "more than one piece: " + resp.body().length + " bytes");
+        List<String> got = org.nanopub.jelly.NanopubStream.fromByteStream(new java.io.ByteArrayInputStream(resp.body())).getAsNanopubs()
+                .map(m -> m.getNanopub().getUri().stringValue()).toList();
+        assertEquals(MANY, got.size());
+        assertEquals(many.stream().map(np -> np.getUri().stringValue()).collect(java.util.stream.Collectors.toSet()), new java.util.HashSet<>(got));
+
+        HttpResponse<byte[]> rest = http.send(HttpRequest.newBuilder(URI.create(root + "/r/many/nanopubs.jelly?afterCounter=" + (MANY - 5))).build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+        List<String> last = org.nanopub.jelly.NanopubStream.fromByteStream(new java.io.ByteArrayInputStream(rest.body())).getAsNanopubs()
+                .map(m -> m.getNanopub().getUri().stringValue()).toList();
+        assertEquals(got.subList(MANY - 5, MANY), last, "the same stream, from a counter on");
     }
 
     @Test

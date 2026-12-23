@@ -96,10 +96,7 @@ public class ListPage extends Page {
 
                 try (JellyStream result = reader.listEntriesAfterPosition(pubkey, type, afterPosition)) {
                     logger.info("Streaming Jelly nanopubs for pubkey={} type={} afterPosition={}", getLabel(pubkey), getLabel(type), afterPosition);
-                    BufferOutputStream outputStream = new BufferOutputStream();
-                    result.stream().writeToByteStream(outputStream);
-                    flush();
-                    context.response().write(outputStream.getBuffer());
+                    writeJelly(result.stream());
                     logger.info("Finished streaming Jelly nanopubs for pubkey={} type={}", getLabel(pubkey), getLabel(type));
                 }
             } else {
@@ -409,10 +406,7 @@ public class ListPage extends Page {
                 }
                 logger.info("Streaming nanopubs.jelly afterCounter={}", afterCounter);
                 try (JellyStream result = reader.nanopubsAfterCounter(afterCounter)) {
-                    BufferOutputStream outputStream = new BufferOutputStream();
-                    result.stream().writeToByteStream(outputStream);
-                    flush();
-                    context.response().write(outputStream.getBuffer());
+                    writeJelly(result.stream());
                 }
                 logger.info("Finished streaming nanopubs.jelly for {}", getFullRequest());
             } else {
