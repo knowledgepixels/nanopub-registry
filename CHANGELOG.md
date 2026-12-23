@@ -1,3 +1,29 @@
+## [1.23.3](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.2...nanopub-registry-1.23.3) (2026-12-23)
+
+### Dependency updates
+
+* **core-deps:** update dependency io.micrometer:micrometer-registry-prometheus to v1.18.1 ([#309](https://github.com/knowledgepixels/nanopub-registry/issues/309)) ([bc0d658](https://github.com/knowledgepixels/nanopub-registry/commit/bc0d6589db11e84a08587b7b8ebf86187cf6506d))
+* **core-deps:** update dependency io.vertx:vertx-stack-depchain to v5.2.5 ([#310](https://github.com/knowledgepixels/nanopub-registry/issues/310)) ([f77d159](https://github.com/knowledgepixels/nanopub-registry/commit/f77d1598c63aa24b8e483174a4a243ced9289f9f))
+* **core-deps:** update dependency org.mongodb:mongodb-driver-sync to v5.17.0 ([#264](https://github.com/knowledgepixels/nanopub-registry/issues/264)) ([c7dce5a](https://github.com/knowledgepixels/nanopub-registry/commit/c7dce5a32004d3250b128e1bf6873c5b4ec10885))
+* **core-deps:** update dependency org.nanopub:nanopub to v1.104.0 ([#308](https://github.com/knowledgepixels/nanopub-registry/issues/308)) ([c5ba041](https://github.com/knowledgepixels/nanopub-registry/commit/c5ba041c6b2e32e3551026f410da3cb176bd3a9f))
+* **core-deps:** update dependency org.nanopub:nanopub to v1.109.0 ([#311](https://github.com/knowledgepixels/nanopub-registry/issues/311)) ([b222566](https://github.com/knowledgepixels/nanopub-registry/commit/b22256630cec6645aec2a21da1ea2851b22de1d5))
+* **deps:** update rdf4j.version to v5.3.3 ([#306](https://github.com/knowledgepixels/nanopub-registry/issues/306)) ([e089638](https://github.com/knowledgepixels/nanopub-registry/commit/e0896382f8f73727c88e6ef0aeb757a59b246463))
+
+### Bug Fixes
+
+* **read:** serve read requests off the event loop, with limits per store ([9b0b1bc](https://github.com/knowledgepixels/nanopub-registry/commit/9b0b1bce78050b364dfad6c63de981ce11dba936))
+
+### Build and continuous integration
+
+* **deps:** update dependency com.google.cloud.tools:jib-maven-plugin to v3.5.4 ([#305](https://github.com/knowledgepixels/nanopub-registry/issues/305)) ([0c8eef0](https://github.com/knowledgepixels/nanopub-registry/commit/0c8eef06f2b61a0a4b20beed84895d9851fd6476))
+* **deps:** update dependency node to v22.24.0 ([#145](https://github.com/knowledgepixels/nanopub-registry/issues/145)) ([6aca53c](https://github.com/knowledgepixels/nanopub-registry/commit/6aca53c40a1ac23e21048a9ce5a5a3426944bb54))
+* **deps:** update dependency node to v26 ([#197](https://github.com/knowledgepixels/nanopub-registry/issues/197)) ([a4c5cd5](https://github.com/knowledgepixels/nanopub-registry/commit/a4c5cd52397a5d591fbefd738adfa06705f74579))
+* **deps:** update maven-surefire-plugin.version to v3.7.0 ([#307](https://github.com/knowledgepixels/nanopub-registry/issues/307)) ([455175f](https://github.com/knowledgepixels/nanopub-registry/commit/455175f77c3458adacd63d80da69f68af418f3b6))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([106d6e3](https://github.com/knowledgepixels/nanopub-registry/commit/106d6e39468262109aee10d906bed27de957d413))
+
 ## [1.23.2](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.1...nanopub-registry-1.23.2) (2026-12-15)
 
 ### Bug Fixes
