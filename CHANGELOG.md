@@ -1,3 +1,13 @@
+## [1.23.5](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.4...nanopub-registry-1.23.5) (2026-12-23)
+
+### Bug Fixes
+
+* **read:** write Jelly responses in pieces as the store delivers them ([cf174b9](https://github.com/knowledgepixels/nanopub-registry/commit/cf174b95bacf4cdbbc27e5a209f7bd2a228fb0aa))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([e9757eb](https://github.com/knowledgepixels/nanopub-registry/commit/e9757eb4b22e1644a572834fcc7e6c770ea2b757))
+
 ## [1.23.4](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.3...nanopub-registry-1.23.4) (2026-12-23)
 
 ### Bug Fixes
