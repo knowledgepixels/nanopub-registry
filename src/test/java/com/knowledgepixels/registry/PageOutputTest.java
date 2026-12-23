@@ -13,12 +13,14 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * Tests for {@link Page}'s output helpers and the registry headers it stamps on every
@@ -50,6 +52,51 @@ class PageOutputTest {
             p.print("c");
 
             assertEquals("ab\nc", ctx.body());
+        }
+    }
+
+    /**
+     * A listing is written as fast as its store delivers. What the client has not taken yet
+     * is kept in memory, so the writing waits for a client that is behind.
+     */
+    @Test
+    void writingWaitsForAClientThatIsBehind() {
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            PageMocks.Db db = PageMocks.mockDb(dbMock);
+            PageMocks.MockContext ctx = PageMocks.context("/anything");
+            // Behind for the first three looks, caught up at the fourth.
+            when(ctx.response.writeQueueFull()).thenReturn(true, true, true, false);
+
+            Page p = page(db, ctx);
+            long start = System.nanoTime();
+            p.print("a");
+            long waitedMs = (System.nanoTime() - start) / 1_000_000;
+            p.print("b");
+
+            assertEquals("ab", ctx.body());
+            assertTrue(waitedMs >= 5, "waited " + waitedMs + " ms for the client");
+        }
+    }
+
+    /**
+     * A listing of minutes is not written to the end for a client that has gone.
+     */
+    @Test
+    void nothingIsWrittenForAClientThatHasGone() {
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            PageMocks.Db db = PageMocks.mockDb(dbMock);
+            PageMocks.MockContext ctx = PageMocks.context("/anything");
+            Page p = page(db, ctx);
+            p.print("a");
+
+            when(ctx.response.closed()).thenReturn(true);
+            assertThrows(Page.ClientGone.class, () -> p.print("b"));
+            assertEquals("a", ctx.body());
+
+            // Gone while the writing waited for it.
+            when(ctx.response.closed()).thenReturn(false, true);
+            when(ctx.response.writeQueueFull()).thenReturn(true);
+            assertThrows(Page.ClientGone.class, () -> p.print("c"));
         }
     }
 

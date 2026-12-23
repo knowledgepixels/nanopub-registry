@@ -15,6 +15,32 @@ public class SparqlRegistryStore implements RegistryStore {
 
     private static final Logger logger = LoggerFactory.getLogger(SparqlRegistryStore.class);
 
+    /**
+     * How long an endpoint may send nothing, while a query is under way, before the query is
+     * given up. RDF4J's own limit is an hour, for which a request thread is held. Long enough
+     * for an endpoint that works on a full listing before it sends the first row.
+     */
+    static final int SILENT_ENDPOINT_MS = 5 * 60_000;
+
+    /**
+     * How long a query waits for a free connection to its endpoint. RDF4J's own limit is ten
+     * minutes.
+     */
+    static final int NO_FREE_CONNECTION_MS = 30_000;
+
+    static {
+        // RDF4J's HTTP client reads these once, when it is first used, and that is the only
+        // way to set them for a SPARQLRepository. A value given on the command line is kept.
+        setIfUnset("org.eclipse.rdf4j.client.sparql.http.socketTimeout", SILENT_ENDPOINT_MS);
+        setIfUnset("org.eclipse.rdf4j.client.sparql.http.connectionRequestTimeout", NO_FREE_CONNECTION_MS);
+    }
+
+    private static void setIfUnset(String property, int value) {
+        if (System.getProperty(property) == null) {
+            System.setProperty(property, String.valueOf(value));
+        }
+    }
+
     private final Repository repository;
     private final long cacheMillis;
 

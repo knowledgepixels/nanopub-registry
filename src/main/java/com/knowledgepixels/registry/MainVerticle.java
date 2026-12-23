@@ -71,7 +71,7 @@ public class MainVerticle extends AbstractVerticle {
         if (directory) {
             Routes.registerDirectory(router);
         } else {
-            Routes.registerRegistry(router, "");
+            Routes.registerRegistry(router);
         }
 
         // Metrics

@@ -285,7 +285,15 @@ public class Utils {
     // Content types supported on a NanopubPage
     public static final String SUPPORTED_TYPES_NANOPUB = TYPE_TRIG + "," + TYPE_JELLY + "," + TYPE_JSONLD + "," + TYPE_NQUADS + "," + TYPE_TRIX + "," + TYPE_HTML;
 
-    private static Map<String, String> extensionTypeMap;
+    // Filled here and not on first use: requests are served by several threads.
+    private static final Map<String, String> extensionTypeMap = Map.of(
+            "trig", TYPE_TRIG,
+            "jelly", TYPE_JELLY,
+            "jsonld", TYPE_JSONLD,
+            "nq", TYPE_NQUADS,
+            "xml", TYPE_TRIX,
+            "html", TYPE_HTML,
+            "json", TYPE_JSON);
 
     /**
      * Get the type corresponding to a given file extension.
@@ -296,16 +304,6 @@ public class Utils {
     public static String getType(String extension) {
         if (extension == null) {
             return null;
-        }
-        if (extensionTypeMap == null) {
-            extensionTypeMap = new HashMap<>();
-            extensionTypeMap.put("trig", TYPE_TRIG);
-            extensionTypeMap.put("jelly", TYPE_JELLY);
-            extensionTypeMap.put("jsonld", TYPE_JSONLD);
-            extensionTypeMap.put("nq", TYPE_NQUADS);
-            extensionTypeMap.put("xml", TYPE_TRIX);
-            extensionTypeMap.put("html", TYPE_HTML);
-            extensionTypeMap.put("json", TYPE_JSON);
         }
         String type = extensionTypeMap.get(extension);
         if (type == null) {

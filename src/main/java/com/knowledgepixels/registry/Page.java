@@ -2,7 +2,9 @@ package com.knowledgepixels.registry;
 
 import com.knowledgepixels.registry.store.RegistryReader;
 import com.knowledgepixels.registry.store.RegistryStores;
+import io.vertx.core.Context;
 import io.vertx.core.http.HttpMethod;
+import io.vertx.core.http.HttpServerResponse;
 import io.vertx.ext.web.RoutingContext;
 import org.apache.commons.lang.StringEscapeUtils;
 import org.slf4j.Logger;
@@ -11,13 +13,33 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.text.DecimalFormat;
 import java.util.Map;
+import java.util.concurrent.locks.LockSupport;
 
 public abstract class Page {
 
     private static final Logger logger = LoggerFactory.getLogger(Page.class);
 
-    protected static final DecimalFormat df8 = new DecimalFormat("0.00000000");
-    protected static final DecimalFormat df1 = new DecimalFormat("0.0");
+    // Of the page and not shared: pages are written by several threads, and a DecimalFormat
+    // is for one thread at a time.
+    protected final DecimalFormat df8 = new DecimalFormat("0.00000000");
+    protected final DecimalFormat df1 = new DecimalFormat("0.0");
+
+    /**
+     * How long a client may go without reading anything of a response that is being written
+     * for it, before the request is given up.
+     */
+    static final long CLIENT_STALLED_MS = 60_000;
+
+    /**
+     * A response that is not written any further: its client has closed the connection, or
+     * has stopped reading.
+     */
+    static final class ClientGone extends RuntimeException {
+
+        ClientGone(String message) {
+            super(message, null, false, false);
+        }
+    }
 
     private RoutingContext context;
     protected final RegistryReader reader;
@@ -137,7 +159,39 @@ public abstract class Page {
             logger.debug("Suppressing response body for HEAD request: {}", context.request().path());
             return;
         }
-        context.response().write(s);
+        HttpServerResponse response = context.response();
+        if (response.closed()) {
+            throw new ClientGone("the client has closed the connection");
+        }
+        response.write(s);
+        waitForClient(response);
+    }
+
+    /**
+     * Holds the writing of a response back while its client is behind with reading it. A
+     * page is written as fast as its store delivers, and what the client has not taken yet is
+     * kept in memory: without this, a listing of 70 MB for a slow client is 70 MB of memory,
+     * and a few of them are all there is. Not on the event loop, which must not wait.
+     *
+     * @throws ClientGone if the client closes the connection, or reads nothing for
+     *                    {@link #CLIENT_STALLED_MS}
+     */
+    private void waitForClient(HttpServerResponse response) {
+        if (!response.writeQueueFull() || Context.isOnEventLoopThread()) {
+            return;
+        }
+        long deadline = System.currentTimeMillis() + CLIENT_STALLED_MS;
+        while (response.writeQueueFull()) {
+            if (response.closed()) {
+                throw new ClientGone("the client has closed the connection");
+            }
+            if (System.currentTimeMillis() > deadline) {
+                // Closed, so that the client does not take a response cut short for a whole one.
+                context.request().connection().close();
+                throw new ClientGone("the client has read nothing for " + CLIENT_STALLED_MS / 1000 + "s");
+            }
+            LockSupport.parkNanos(5_000_000);
+        }
     }
 
     /**
