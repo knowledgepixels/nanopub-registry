@@ -55,9 +55,39 @@ public final class Routes {
     }
 
     /**
+     * What a page of this registry may load: its stylesheet, and nothing else. No script runs
+     * on a page, whatever markup got into it, no form is sent and no base URL is set. The
+     * pages have no scripts, images or inline styles of their own.
+     */
+    static final String CONTENT_SECURITY_POLICY = "default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'none'";
+
+    /**
+     * Has every answer carry the headers that keep a browser from running what is not a page
+     * of this registry: none is taken for another type than the one it is sent as, and the
+     * HTML ones come with {@link #CONTENT_SECURITY_POLICY}. Registered before any other route,
+     * and for all methods.
+     */
+    static void registerSecurityHeaders(Router router) {
+        router.route().handler(c -> {
+            c.response().putHeader("X-Content-Type-Options", "nosniff");
+            // Decided when the headers are sent, as only then the type is known. Only for
+            // HTML: on other types the policy does nothing but get in the way of a browser's
+            // own viewers.
+            c.addHeadersEndHandler(v -> {
+                String contentType = c.response().headers().get("Content-Type");
+                if (contentType != null && contentType.toLowerCase().startsWith(Utils.TYPE_HTML)) {
+                    c.response().putHeader("Content-Security-Policy", CONTENT_SECURITY_POLICY);
+                }
+            });
+            c.next();
+        });
+    }
+
+    /**
      * Registers the read API of a registry at the root.
      */
     static void registerRegistry(Router router) {
+        registerSecurityHeaders(router);
         load = ReadLoad.fromEnvironment(false);
         register(router, "");
     }
@@ -95,6 +125,7 @@ public final class Routes {
      * POST anywhere is answered as on any read-only registry, and anything else is not found.
      */
     static void registerDirectory(Router router) {
+        registerSecurityHeaders(router);
         // The file of a store, before the routes of the stores: a name with a dot in it is
         // no store's.
         router.routeWithRegex(HttpMethod.GET, StoreFilePage.ROUTE).handler(StoreFilePage::show);

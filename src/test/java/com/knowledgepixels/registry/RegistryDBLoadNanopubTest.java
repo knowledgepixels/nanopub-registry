@@ -356,6 +356,138 @@ class RegistryDBLoadNanopubTest {
         }
 
         /**
+         * What nanopub-java counts as the size of a nanopub leaves out the datatype IRIs of its
+         * literals: one with a long datatype on each of its triples counted as a few kilobytes
+         * and was stored as megabytes. What is stored is held to the limit as well.
+         */
+        @Test
+        void reportsANanopubThatIsLargerAsItIsStoredAsContentTooLarge() throws Exception {
+            NanopubCreator creator = sizeTestCreator();
+            for (int i = 0; i < 1000; i++) {
+                creator.addAssertionStatement(iri("http://example.org/s"), iri("http://example.org/p" + i),
+                        SimpleValueFactory.getInstance().createLiteral("x", iri("http://example.org/datatype/" + i + "/" + "d".repeat(2000))));
+            }
+            Nanopub nanopub = creator.finalizeTrustyNanopub();
+            assertTrue(nanopub.getByteCount() < 200_000, "counted as small: " + nanopub.getByteCount());
+            assertTrue(nanopub.getTripleCount() <= 1200);
+
+            NanopubRejectedException ex = rejectionOf(nanopub, "some-pubkey", null);
+            assertEquals(413, ex.getStatusCode());
+            assertTrue(ex.getMessage().matches("size \\d+ bytes .*exceeds limit of 1000000"), ex.getMessage());
+            assertNull(nanopubDoc(TrustyUriUtils.getArtifactCode(nanopub.getUri().stringValue())), "it is not stored");
+            assertFalse(RegistryDB.loadNanopubVerified(session, nanopub, "some-pubkey", null));
+        }
+
+        /**
+         * The same with the datatypes under one prefix: in TriG and in Jelly the long IRI is
+         * written once, so that the nanopub is small as it is stored, and written out on every
+         * triple in the formats without prefixes it is asked for in, where it is as many times
+         * larger as it has triples.
+         */
+        @Test
+        void reportsANanopubThatIsOnlySmallWithItsPrefixesAsContentTooLarge() throws Exception {
+            String namespace = "http://example.org/datatype/" + "d".repeat(100_000) + "/";
+            NanopubCreator creator = sizeTestCreator();
+            creator.addNamespace("dt", namespace);
+            for (int i = 0; i < 1000; i++) {
+                creator.addAssertionStatement(iri("http://example.org/s"), iri("http://example.org/p" + i),
+                        SimpleValueFactory.getInstance().createLiteral("x", iri(namespace + "t")));
+            }
+            Nanopub nanopub = creator.finalizeTrustyNanopub();
+            assertTrue(nanopub.getByteCount() < 200_000, "counted as small: " + nanopub.getByteCount());
+            assertTrue(NanopubUtils.writeToString(nanopub, RDFFormat.TRIG).length() < 400_000, "and small as TriG");
+            assertTrue(NanopubUtils.writeToString(nanopub, RDFFormat.NQUADS).length() > 100_000_000, "but not as N-Quads");
+
+            NanopubRejectedException ex = rejectionOf(nanopub, "some-pubkey", null);
+            assertEquals(413, ex.getStatusCode());
+            assertTrue(ex.getMessage().matches("size 100\\d{6} bytes with the datatypes and language tags of its literals exceeds limit of 1000000"), ex.getMessage());
+            assertNull(nanopubDoc(TrustyUriUtils.getArtifactCode(nanopub.getUri().stringValue())), "it is not stored");
+        }
+
+        /**
+         * A language tag can be as long as one likes as well.
+         */
+        @Test
+        void countsTheLanguageTagsOfANanopub() throws Exception {
+            NanopubCreator creator = sizeTestCreator();
+            String tag = "en-x" + "-abcdefgh".repeat(200);
+            for (int i = 0; i < 1000; i++) {
+                creator.addAssertionStatement(iri("http://example.org/s"), iri("http://example.org/p" + i),
+                        SimpleValueFactory.getInstance().createLiteral("x", tag));
+            }
+            Nanopub nanopub = creator.finalizeTrustyNanopub();
+            assertTrue(nanopub.getByteCount() < 200_000, "counted as small: " + nanopub.getByteCount());
+            assertEquals(1000L * tag.length(), RegistryDB.literalTagSize(nanopub));
+
+            assertEquals(413, rejectionOf(nanopub, "some-pubkey", null).getStatusCode());
+        }
+
+        /**
+         * Plain literals count as before, and a typed one with its datatype.
+         */
+        @Test
+        void countsNoDatatypeForAPlainLiteral() throws Exception {
+            NanopubCreator creator = sizeTestCreator();
+            creator.addAssertionStatement(iri("http://example.org/s"), iri("http://example.org/p"),
+                    SimpleValueFactory.getInstance().createLiteral("plain"));
+            assertEquals(0, RegistryDB.literalTagSize(creator.finalizeTrustyNanopub()));
+
+            creator = sizeTestCreator();
+            creator.addAssertionStatement(iri("http://example.org/s"), iri("http://example.org/p"),
+                    SimpleValueFactory.getInstance().createLiteral(42));
+            creator.addAssertionStatement(iri("http://example.org/s"), iri("http://example.org/q"),
+                    SimpleValueFactory.getInstance().createLiteral("ein Text", "de"));
+            assertEquals("http://www.w3.org/2001/XMLSchema#int".length() + 2, RegistryDB.literalTagSize(creator.finalizeTrustyNanopub()));
+        }
+
+        /**
+         * The size nanopub-java counts is in characters. Text in a script of three bytes a
+         * character is three times that as it is stored.
+         */
+        @Test
+        void reportsANanopubWhoseTextTakesMoreBytesThanCharactersAsContentTooLarge() throws Exception {
+            NanopubCreator creator = sizeTestCreator();
+            creator.addAssertionStatement(iri("http://example.org/s"), iri("http://example.org/p"),
+                    SimpleValueFactory.getInstance().createLiteral("\u4e2d".repeat(400_000)));
+            Nanopub nanopub = creator.finalizeTrustyNanopub();
+            assertTrue(nanopub.getByteCount() < 500_000, "counted as: " + nanopub.getByteCount());
+
+            NanopubRejectedException ex = rejectionOf(nanopub, "some-pubkey", null);
+            assertEquals(413, ex.getStatusCode());
+            assertTrue(ex.getMessage().matches("size 12\\d{5} bytes as TriG exceeds limit of 1000000"), ex.getMessage());
+        }
+
+        /**
+         * A nanopub close to the limit as it is counted, of plain text and typed literals as
+         * nanopubs have them, is taken as before.
+         */
+        @Test
+        void takesALargeNanopubWithinTheLimit() throws Exception {
+            NanopubCreator creator = sizeTestCreator();
+            creator.addAssertionStatement(iri("http://example.org/s"), iri("http://example.org/p"),
+                    SimpleValueFactory.getInstance().createLiteral("x".repeat(820_000)));
+            for (int i = 0; i < 1000; i++) {
+                creator.addAssertionStatement(iri("http://example.org/s"), iri("http://example.org/p" + i),
+                        SimpleValueFactory.getInstance().createLiteral(i));
+            }
+            creator.addAssertionStatement(iri("http://example.org/s"), iri("http://example.org/label"),
+                    SimpleValueFactory.getInstance().createLiteral("a label", "en"));
+            Nanopub nanopub = creator.finalizeTrustyNanopub();
+            assertTrue(nanopub.getByteCount() > 900_000 && nanopub.getByteCount() <= 1_000_000, "counted as: " + nanopub.getByteCount());
+
+            RegistryDB.loadNanopubOrReject(session, nanopub, "some-pubkey", null);
+
+            assertNotNull(nanopubDoc(TrustyUriUtils.getArtifactCode(nanopub.getUri().stringValue())));
+        }
+
+        private static NanopubCreator sizeTestCreator() throws Exception {
+            NanopubCreator creator = new NanopubCreator("http://example.org/size/");
+            creator.addProvenanceStatement(iri("http://www.w3.org/ns/prov#wasAttributedTo"), iri("http://example.org/someone"));
+            creator.addPubinfoStatement(iri("http://purl.org/dc/terms/creator"), iri("http://example.org/someone"));
+            return creator;
+        }
+
+        /**
          * The reason from the issue report: the registry knew the timestamp was in the future and
          * said so in its log, while the publisher got the same sentence as every other refusal.
          */

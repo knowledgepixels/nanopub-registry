@@ -39,7 +39,7 @@ public class MainPage extends Page {
             return "none";
         }
         String s = settingAc.toString();
-        return "<a href=\"" + base() + "/np/" + s + "\"><code>" + (s.length() > 10 ? s.substring(0, 10) : s) + "</code></a>";
+        return "<a href=\"" + base() + "/np/" + escapeHtml(s) + "\"><code>" + escapeHtml(s.length() > 10 ? s.substring(0, 10) : s) + "</code></a>";
     }
 
     protected void show() throws IOException {
@@ -60,13 +60,8 @@ public class MainPage extends Page {
             return;
         }
 
-        if (getPresentationFormat() != null) {
-            setRespContentType(getPresentationFormat());
-            logger.debug("Overriding response content type with presentation format: {}", getPresentationFormat());
-        } else {
-            setRespContentType(format);
-            logger.debug("Set response content type: {}", format);
-        }
+        setRespContentType(contentTypeFor(format));
+        logger.debug("Set response content type: {} (format={}, presentation format={})", contentTypeFor(format), format, getPresentationFormat());
 
         if ("application/json".equals(format)) {
             logger.info("Serving main registry info as JSON for {}", getFullRequest());
@@ -76,7 +71,7 @@ public class MainPage extends Page {
             printHtmlHeader("Nanopub Registry");
             println("<h1>Nanopub Registry</h1>");
             if (serverInfo.get("testInstance") != null && (Boolean) serverInfo.get("testInstance")) {
-                println("<p style=\"color: red\">This is a test instance.</p>");
+                println("<p class=\"warning\">This is a test instance.</p>");
             }
             println("<h3>Formats</h3>");
             println("<p>");
@@ -85,15 +80,15 @@ public class MainPage extends Page {
             println("</p>");
             println("<h3>Server</h3>");
             println("<ul>");
-            println("<li><em>setupId:</em> " + serverInfo.get("setupId") + "</li>");
-            println("<li><em>coverageTypes:</em> " + RegistryInfo.coverageTypes(serverInfo) + "</li>");
-            println("<li><em>coverageAgents:</em> " + RegistryInfo.coverageAgents(serverInfo) + "</li>");
+            println("<li><em>setupId:</em> " + escapeHtml(serverInfo.get("setupId")) + "</li>");
+            println("<li><em>coverageTypes:</em> " + escapeHtml(RegistryInfo.coverageTypes(serverInfo)) + "</li>");
+            println("<li><em>coverageAgents:</em> " + escapeHtml(RegistryInfo.coverageAgents(serverInfo)) + "</li>");
             // The pubkeys whose quota grants this registry applies, as configured right now.
             // They decide quotas here, and registries that list different ones can differ in
             // their trust state hash, so they are shown for anyone comparing registries.
             StringBuilder quotaAuthorities = new StringBuilder();
             for (String authority : RegistryInfo.quotaAuthorities()) {
-                quotaAuthorities.append(" <a href=\"" + base() + "/list/").append(authority).append("\"><code>").append(authority, 0, 10).append("</code></a>");
+                quotaAuthorities.append(" <a href=\"" + base() + "/list/").append(escapeHtml(authority)).append("\"><code>").append(escapeHtml(authority.substring(0, 10))).append("</code></a>");
             }
             println("<li><em>quotaAuthorities:</em>" + (quotaAuthorities.isEmpty() ? " none" : quotaAuthorities) + "</li>");
             println("<li><em>optionalLoadEnabled:</em> " + !"false".equals(Utils.getEnv("REGISTRY_ENABLE_OPTIONAL_LOAD", null)) + "</li>");
@@ -101,15 +96,15 @@ public class MainPage extends Page {
             println("<li><em>localInstance:</em> " + Utils.isLocalInstance() + "</li>");
             println("<li><em>readOnly:</em> " + ReadOnlyMode.isEnabled() + "</li>");
             if (reader.storeChecksum() != null) {
-                println("<li><em>storeChecksum:</em> <code>" + reader.storeChecksum() + "</code></li>");
+                println("<li><em>storeChecksum:</em> <code>" + escapeHtml(reader.storeChecksum()) + "</code></li>");
             }
-            println("<li><em>status:</em> " + status + "</li>");
+            println("<li><em>status:</em> " + escapeHtml(status) + "</li>");
             println("<li><em>loadCounter:</em> " + reader.maxCounter() + "</li>");
             println("<li><em>nanopubCount:</em> " + reader.nanopubCount() + "</li>");
-            println("<li><em>trustStateCounter:</em> " + serverInfo.get("trustStateCounter") + "</li>");
+            println("<li><em>trustStateCounter:</em> " + escapeHtml(serverInfo.get("trustStateCounter")) + "</li>");
             Object lastTimeUpdate = serverInfo.get("lastTrustStateUpdate");
             if (lastTimeUpdate != null) {
-                println("<li><em>lastTrustStateUpdate:</em> " + lastTimeUpdate.toString().replaceFirst("\\.[^.]*$", "") + "</li>");
+                println("<li><em>lastTrustStateUpdate:</em> " + escapeHtml(lastTimeUpdate.toString().replaceFirst("\\.[^.]*$", "")) + "</li>");
             } else {
                 println("<li><em>lastTrustStateUpdate:</em> null</li>");
             }
@@ -117,12 +112,12 @@ public class MainPage extends Page {
             if (trustStateHash != null) {
                 trustStateHash = trustStateHash.toString().substring(0, 10);
             }
-            println("<li><em>trustStateHash:</em> " + trustStateHash + "</li>");
+            println("<li><em>trustStateHash:</em> " + escapeHtml(trustStateHash) + "</li>");
             // A registry without trust paths has no network hash, and leaves the line out as it
             // leaves out the response header.
             Object trustNetworkHash = serverInfo.get("trustNetworkHash");
             if (trustNetworkHash != null) {
-                println("<li><em>trustNetworkHash:</em> " + trustNetworkHash.toString().substring(0, 10) + "</li>");
+                println("<li><em>trustNetworkHash:</em> " + escapeHtml(trustNetworkHash.toString().substring(0, 10)) + "</li>");
             }
             println("<li><em>originalSetting:</em> " + settingLink(reader.settingValue("original")) + "</li>");
             println("<li><em>currentSetting:</em> " + settingLink(reader.settingValue("current")) + "</li>");

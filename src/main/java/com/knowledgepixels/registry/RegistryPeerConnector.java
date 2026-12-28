@@ -285,13 +285,33 @@ public class RegistryPeerConnector {
         return lastReceivedCounter.get();
     }
 
+    /**
+     * A peer that lists more pubkeys than this has none of them taken.
+     */
+    static final int MAX_PUBKEYS_PER_PEER = 100_000;
+
     static void discoverPubkeys(ClientSession s, String peerUrl) {
         logger.info("Discovering pubkeys from peer: {}", peerUrl);
         try {
             List<String> peerPubkeys = Utils.retrieveListFromJsonUrl(peerUrl + "pubkeys.json");
+            if (peerPubkeys == null) {
+                logger.warn("Peer {} gives no list of pubkeys", peerUrl);
+                return;
+            }
+            if (peerPubkeys.size() > MAX_PUBKEYS_PER_PEER) {
+                logger.warn("Peer {} lists {} pubkeys, more than the {} that are taken from a peer; taking none", peerUrl, peerPubkeys.size(), MAX_PUBKEYS_PER_PEER);
+                return;
+            }
             int discovered = 0;
+            int refused = 0;
             logger.debug("Retrieved {} pubkeys from {} for discovery", peerPubkeys.size(), peerUrl);
             for (String pubkeyHash : peerPubkeys) {
+                if (!Utils.isPubkeyHash(pubkeyHash)) {
+                    // What the peer gives is stored, shown and asked the peers for. Only what
+                    // can be the hash of a pubkey is taken.
+                    refused++;
+                    continue;
+                }
                 Document filter = new Document("pubkey", pubkeyHash).append("type", NanopubLoader.INTRO_TYPE_HASH);
                 if (!has(s, "lists", filter)) {
                     try {
@@ -312,6 +332,9 @@ public class RegistryPeerConnector {
                             new Document("$set", new Document("status", EntryStatus.encountered.getValue())));
                     discovered++;
                 }
+            }
+            if (refused > 0) {
+                logger.warn("Peer {} lists {} entries that are not hashes of pubkeys; not taken", peerUrl, refused);
             }
             logger.info("Discovered {} new pubkeys from peer {}", discovered, peerUrl);
         } catch (Exception ex) {

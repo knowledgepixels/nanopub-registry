@@ -4,7 +4,9 @@ services:
     image: nanopub/registry:latest
     restart: unless-stopped
     ports:
-      - "9292:9292"
+      # On the host's loopback only: the registry is reached through a reverse proxy, which a port on all
+      # interfaces bypasses, and Docker's own firewall rules bypass ufw.
+      - "127.0.0.1:9292:9292"
       # :9293 is only accessible from localhost as it is used for the /metrics endpoint
       - "127.0.0.1:9293:9293"
     volumes:

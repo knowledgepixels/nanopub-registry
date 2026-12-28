@@ -5,7 +5,6 @@ import com.knowledgepixels.registry.store.RegistryReader;
 import com.knowledgepixels.registry.store.RegistryStores;
 import eu.neverblink.jelly.core.utils.IoUtils;
 import io.vertx.ext.web.RoutingContext;
-import org.apache.commons.lang.StringEscapeUtils;
 import org.bson.Document;
 import org.bson.types.Binary;
 import org.eclipse.rdf4j.common.exception.RDF4JException;
@@ -76,13 +75,8 @@ public class NanopubPage extends Page {
         }
 
         var presentationFormat = getPresentationFormat();
-        if (presentationFormat != null) {
-            setRespContentType(presentationFormat);
-            logger.debug("Overriding response content type with presentation format: {}", presentationFormat);
-        } else {
-            setRespContentType(format);
-            logger.debug("Set response content type: {}", format);
-        }
+        setRespContentType(contentTypeFor(format));
+        logger.debug("Set response content type: {} (format={}, presentation format={})", contentTypeFor(format), format, presentationFormat);
 
         if (req.matches("/(np|get)/RA[a-zA-Z0-9-_]{43}(\\.[a-z]+)?")) {
             String ac = req.replaceFirst("/(np|get)/(RA[a-zA-Z0-9-_]{43})(\\.[a-z]+)?", "$2");
@@ -152,7 +146,7 @@ public class NanopubPage extends Page {
                 println("<p><a href=\"" + base() + "/\">&lt; Home</a></p>");
                 println("<h3>ID</h3>");
                 String fullId = npDoc.getString("fullId");
-                println("<p><a href=\"" + fullId + "\"><code>" + fullId + "</code></a></p>");
+                println("<p>" + linkTo(fullId, "<code>" + escapeHtml(fullId) + "</code>") + "</p>");
                 println("<h3>Formats</h3>");
                 println("<p>");
                 println("<a href=\"" + base() + "/np/" + ac + ".trig\">.trig</a> |");
@@ -168,7 +162,7 @@ public class NanopubPage extends Page {
                 println("</p>");
                 println("<h3>Content</h3>");
                 println("<pre>");
-                println(StringEscapeUtils.escapeHtml(npDoc.getString("content")));
+                println(escapeHtml(npDoc.getString("content")));
                 println("</pre>");
                 printHtmlFooter();
             }

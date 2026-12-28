@@ -31,13 +31,14 @@ import org.slf4j.LoggerFactory;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.lang.reflect.Type;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.URLConnection;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.regex.Pattern;
 
 /**
  * Utility class for the Nanopub Registry.
@@ -416,20 +417,48 @@ public class Utils {
     private static Type listType = new TypeToken<List<String>>() {
     }.getType();
 
+    private static final Pattern PUBKEY_HASH = Pattern.compile("[0-9a-f]{64}");
+
     /**
-     * Retrieve a list of strings from a JSON URL.
+     * Whether a string is the hash of a pubkey, as this registry writes it: 64 lowercase hex
+     * characters. What a peer gives as one is only taken if it is, as it is stored, shown on
+     * the pages and made a part of the URLs of requests to the peers.
+     */
+    public static boolean isPubkeyHash(String s) {
+        return s != null && PUBKEY_HASH.matcher(s).matches();
+    }
+
+    /**
+     * How long the connection to a URL a list is retrieved from may take, and how long the
+     * answer may send nothing, in milliseconds.
+     */
+    static final int LIST_CONNECT_TIMEOUT_MS = 10_000;
+    static final int LIST_READ_TIMEOUT_MS = 30_000;
+
+    /**
+     * Retrieve a list of strings from a JSON URL. The answer is waited for no longer than
+     * {@link #LIST_READ_TIMEOUT_MS} at a time, and read up to
+     * {@link StoreDirectories#MAX_RESPONSE_BYTES}: it comes from a peer, which could otherwise
+     * hold the caller for good, or fill its memory.
      *
      * @param url the URL to retrieve the JSON from
      * @return the list of strings
      * @throws JsonIOException     if there is an error reading the JSON
      * @throws JsonSyntaxException if the JSON syntax is invalid
-     * @throws IOException         if there is an I/O error
+     * @throws IOException         if there is an I/O error, or the answer is too long
      * @throws URISyntaxException  if the URL syntax is invalid
      */
     public static List<String> retrieveListFromJsonUrl(String url) throws JsonIOException, JsonSyntaxException, IOException, URISyntaxException {
+        return retrieveListFromJsonUrl(url, LIST_CONNECT_TIMEOUT_MS, LIST_READ_TIMEOUT_MS);
+    }
+
+    static List<String> retrieveListFromJsonUrl(String url, int connectTimeoutMs, int readTimeoutMs) throws JsonIOException, JsonSyntaxException, IOException, URISyntaxException {
         logger.debug("Retrieving JSON list from '{}'", url);
         try {
-            List<String> result = g.fromJson(new InputStreamReader(new URI(url).toURL().openStream()), listType);
+            URLConnection connection = new URI(url).toURL().openConnection();
+            connection.setConnectTimeout(connectTimeoutMs);
+            connection.setReadTimeout(readTimeoutMs);
+            List<String> result = g.fromJson(StoreDirectories.readBounded(connection.getInputStream()), listType);
             logger.debug("Retrieved {} entries from '{}'", result == null ? 0 : result.size(), url);
             return result;
         } catch (JsonIOException | JsonSyntaxException | IOException | URISyntaxException ex) {

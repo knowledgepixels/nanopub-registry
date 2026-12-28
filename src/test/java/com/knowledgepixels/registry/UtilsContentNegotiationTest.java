@@ -132,4 +132,52 @@ class UtilsContentNegotiationTest {
         assertThrows(IOException.class, () -> Utils.retrieveListFromJsonUrl(url));
     }
 
+    /**
+     * The list comes from a peer. One that sends no end of it does not fill the memory.
+     */
+    @Test
+    void aListLongerThanTheLimitIsNotRead(@TempDir Path tempDir) throws Exception {
+        Path file = tempDir.resolve("endless.json");
+        byte[] chunk = ("\"" + "a".repeat(64) + "\",\n").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        try (java.io.OutputStream out = Files.newOutputStream(file)) {
+            out.write('[');
+            for (long written = 0; written <= StoreDirectories.MAX_RESPONSE_BYTES; written += chunk.length) {
+                out.write(chunk);
+            }
+            out.write("\"\"]".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+
+        String url = file.toUri().toString();
+        IOException ex = assertThrows(IOException.class, () -> Utils.retrieveListFromJsonUrl(url));
+        assertTrue(ex.getMessage().contains("longer than"), ex.getMessage());
+    }
+
+    /**
+     * A peer that takes the connection and sends nothing does not hold the caller for good:
+     * before, there was no timeout at all.
+     */
+    @Test
+    @org.junit.jupiter.api.Timeout(20)
+    void aPeerThatSendsNothingIsGivenUp() throws Exception {
+        try (java.net.ServerSocket silent = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress())) {
+            String url = "http://127.0.0.1:" + silent.getLocalPort() + "/pubkeys.json";
+            long start = System.currentTimeMillis();
+            assertThrows(java.net.SocketTimeoutException.class, () -> Utils.retrieveListFromJsonUrl(url, 2000, 300));
+            assertTrue(System.currentTimeMillis() - start < 10_000);
+        }
+    }
+
+    @Test
+    void onlyTheHashOfAPubkeyIsOne() {
+        assertTrue(Utils.isPubkeyHash("0123456789abcdef".repeat(4)));
+        assertFalse(Utils.isPubkeyHash("0123456789ABCDEF".repeat(4)), "written in lowercase");
+        assertFalse(Utils.isPubkeyHash("a".repeat(63)));
+        assertFalse(Utils.isPubkeyHash("a".repeat(65)));
+        assertFalse(Utils.isPubkeyHash("a".repeat(64) + "\n"));
+        assertFalse(Utils.isPubkeyHash("a".repeat(32) + " " + "a".repeat(31)));
+        assertFalse(Utils.isPubkeyHash("$"));
+        assertFalse(Utils.isPubkeyHash(""));
+        assertFalse(Utils.isPubkeyHash(null));
+    }
+
 }

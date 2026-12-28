@@ -819,6 +819,30 @@ class TaskTest {
     }
 
     /**
+     * An endorsement names one nanopub by its artifact code. Should the lookup give another
+     * one, however valid, it does not stand in for the one named: no trust edge is built on it.
+     */
+    @Test
+    void loadDeclarationsDiscardsAnEndorsementResolvedToAnotherNanopub() throws Exception {
+        prepareLoadingCollections();
+        String endorsedAc = "RA" + "x".repeat(43);
+        seedIntroEndorsement(endorsedAc, SETTING_ID);
+        Nanopub otherIntro = new NanopubImpl(NanopubTestSuite.getLatest().getByArtifactCode(INTRO_AC).getFirst().toFile());
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            loader.when(() -> NanopubLoader.retrieveNanopubOnce(any(), Mockito.eq(endorsedAc))).thenReturn(otherIntro);
+
+            Task.runTask(Task.LOAD_DECLARATIONS, Task.LOAD_DECLARATIONS.asDocument().append("depth", 1));
+        }
+
+        assertEquals(EntryStatus.discarded.getValue(),
+                one("endorsements_loading", new Document("endorsedNanopub", endorsedAc)).getString("status"));
+        assertTrue(all("trustEdges").isEmpty());
+        assertTrue(all("accounts_loading").isEmpty());
+        assertNotNull(queuedTask(Task.EXPAND_TRUST_PATHS), "and the cycle moves on");
+    }
+
+    /**
      * The trusty URI an endorsement names need not be that of a nanopub: a file's, say. No peer
      * is asked for it over and over, and the endorsement is passed over like any other that
      * cannot be resolved.
@@ -1266,6 +1290,30 @@ class TaskTest {
         }
 
         assertEquals(aPeerHasIt ? List.of(endorsementOfTheIntro(pubkeyHash, endorsement)) : List.of(), stagedEndorsements());
+        assertEquals(EntryStatus.visited.getValue(),
+                one("accounts_loading", new Document("agent", ENDORSER.stringValue())).getString("status"));
+    }
+
+    /**
+     * A listed endorsement that the store has lost is looked up by its id. Should the lookup
+     * give another nanopub, its endorsements are not taken for those of the listed one.
+     */
+    @Test
+    void loadCoreSkipsAListedEndorsementResolvedToAnotherNanopub() throws Exception {
+        String pubkeyHash = seedEndorserForLoadCore(endorserKey());
+        Nanopub endorsement = endorsementSignedWith(endorserKey());
+        assertTrue(RegistryDB.loadNanopub(session, endorsement, pubkeyHash, NanopubLoader.ENDORSE_TYPE));
+        String ac = TrustyUriUtils.getArtifactCode(endorsement.getUri().stringValue());
+        collection(Collection.NANOPUBS.toString()).deleteOne(session, new Document("_id", ac));
+        Nanopub another = endorsementSignedWith(endorserKey());
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            loader.when(() -> NanopubLoader.retrieveNanopub(any(), Mockito.eq(ac))).thenReturn(another);
+
+            runLoadCoreAtDepth1();
+        }
+
+        assertEquals(List.of(), stagedEndorsements());
         assertEquals(EntryStatus.visited.getValue(),
                 one("accounts_loading", new Document("agent", ENDORSER.stringValue())).getString("status"));
     }
@@ -2979,6 +3027,11 @@ class TaskTest {
 
     // -------------------------------------------------------- RUN_OPTIONAL_LOAD
 
+    /**
+     * The hash of a pubkey that optional loading encounters.
+     */
+    private static final String OPTIONAL_PUBKEY = "e".repeat(64);
+
     @Test
     void runOptionalLoadYieldsToCheckNewWhenThereIsNothingEncountered() throws Exception {
         prepareLoadingCollections();
@@ -2991,18 +3044,18 @@ class TaskTest {
     @Test
     void runOptionalLoadPromotesAnEncounteredPubkeyToLoaded() throws Exception {
         prepareLoadingCollections();
-        seed("lists", new Document("pubkey", "P").append("type", NanopubLoader.INTRO_TYPE_HASH)
+        seed("lists", new Document("pubkey", OPTIONAL_PUBKEY).append("type", NanopubLoader.INTRO_TYPE_HASH)
                 .append("status", EntryStatus.encountered.getValue()));
 
         Task.runTask(Task.RUN_OPTIONAL_LOAD, Task.RUN_OPTIONAL_LOAD.asDocument());
 
         assertEquals(EntryStatus.loaded.getValue(),
-                one("lists", new Document("pubkey", "P").append("type", NanopubLoader.INTRO_TYPE_HASH)).getString("status"));
+                one("lists", new Document("pubkey", OPTIONAL_PUBKEY).append("type", NanopubLoader.INTRO_TYPE_HASH)).getString("status"));
         // Loading a core also creates the endorsement list and flags the full list for later.
         assertEquals(EntryStatus.loaded.getValue(),
-                one("lists", new Document("pubkey", "P").append("type", NanopubLoader.ENDORSE_TYPE_HASH)).getString("status"));
+                one("lists", new Document("pubkey", OPTIONAL_PUBKEY).append("type", NanopubLoader.ENDORSE_TYPE_HASH)).getString("status"));
         assertEquals(EntryStatus.loaded.getValue(),
-                one("lists", new Document("pubkey", "P").append("type", "$")).getString("status"));
+                one("lists", new Document("pubkey", OPTIONAL_PUBKEY).append("type", "$")).getString("status"));
         assertEquals(List.of(Task.CHECK_NEW.name()), queuedActions());
     }
 
@@ -3046,7 +3099,7 @@ class TaskTest {
     void runOptionalLoadChecksForRemainingWorkWhenPrioritisingAllPubkeys() throws Exception {
         prepareLoadingCollections();
         fakeEnv.addVariable("REGISTRY_PRIORITIZE_ALL_PUBKEYS", "true").build();
-        seed("lists", new Document("pubkey", "P").append("type", NanopubLoader.INTRO_TYPE_HASH)
+        seed("lists", new Document("pubkey", OPTIONAL_PUBKEY).append("type", NanopubLoader.INTRO_TYPE_HASH)
                 .append("status", EntryStatus.encountered.getValue()));
 
         Task.runTask(Task.RUN_OPTIONAL_LOAD, Task.RUN_OPTIONAL_LOAD.asDocument());
@@ -3056,7 +3109,69 @@ class TaskTest {
         // everything they were given, and this run hands over to CHECK_NEW like the
         // throttled path does. The immediate re-queue needs a batch cut-off to be observed.
         assertEquals(EntryStatus.loaded.getValue(),
-                one("lists", new Document("pubkey", "P").append("type", NanopubLoader.INTRO_TYPE_HASH)).getString("status"));
+                one("lists", new Document("pubkey", OPTIONAL_PUBKEY).append("type", NanopubLoader.INTRO_TYPE_HASH)).getString("status"));
+        assertEquals(List.of(Task.CHECK_NEW.name()), queuedActions());
+    }
+
+    /**
+     * What a peer gave as its pubkeys used to be taken as it was. A string with a space in it
+     * made the URL of the request for its list invalid, which failed this task, every time it
+     * ran, with the tasks that sync with the peers waiting behind it. Such an entry is removed
+     * now, without a request, and the pubkeys after it are loaded.
+     */
+    @Test
+    void runOptionalLoadRemovesAListWhoseKeyIsNoPubkeyHash() throws Exception {
+        prepareLoadingCollections();
+        for (String noPubkey : new String[]{"not a pubkey", "<script>alert(1)</script>", "ABCDEF", null}) {
+            seed("lists", new Document("pubkey", noPubkey).append("type", NanopubLoader.INTRO_TYPE_HASH)
+                    .append("status", EntryStatus.encountered.getValue()));
+        }
+        seed("lists", new Document("pubkey", "also not one").append("type", "$")
+                .append("status", EntryStatus.encountered.getValue()));
+        seed("lists", new Document("pubkey", OPTIONAL_PUBKEY).append("type", NanopubLoader.INTRO_TYPE_HASH)
+                .append("status", EntryStatus.encountered.getValue()));
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            Task.runTask(Task.RUN_OPTIONAL_LOAD, Task.RUN_OPTIONAL_LOAD.asDocument());
+
+            loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeers(any(), Mockito.argThat(p -> !OPTIONAL_PUBKEY.equals(p)), any()), Mockito.never());
+        }
+
+        assertEquals(List.of(OPTIONAL_PUBKEY, OPTIONAL_PUBKEY, OPTIONAL_PUBKEY),
+                all("lists").stream().map(d -> d.getString("pubkey")).toList(), "only the lists of the pubkey are left");
+        assertEquals(EntryStatus.loaded.getValue(),
+                one("lists", new Document("pubkey", OPTIONAL_PUBKEY).append("type", "$")).getString("status"));
+        assertEquals(List.of(Task.CHECK_NEW.name()), queuedActions());
+    }
+
+    /**
+     * A pubkey whose loading fails is passed over until the next run, and does not fail the
+     * task: the other pubkeys are loaded, and the loading loop goes on.
+     */
+    @Test
+    void runOptionalLoadPassesOverAPubkeyWhoseLoadingFails() throws Exception {
+        prepareLoadingCollections();
+        String failing = "f".repeat(64);
+        seed("lists", new Document("pubkey", failing).append("type", NanopubLoader.INTRO_TYPE_HASH)
+                .append("status", EntryStatus.encountered.getValue()));
+        seed("lists", new Document("pubkey", OPTIONAL_PUBKEY).append("type", NanopubLoader.INTRO_TYPE_HASH)
+                .append("status", EntryStatus.encountered.getValue()));
+
+        try (MockedStatic<NanopubLoader> loader = mockStatic(NanopubLoader.class, Mockito.CALLS_REAL_METHODS)) {
+            loader.when(() -> NanopubLoader.retrieveNanopubsFromPeers(any(), Mockito.eq(failing), any()))
+                    .thenThrow(new IllegalStateException("this one cannot be loaded"));
+
+            Task.runTask(Task.RUN_OPTIONAL_LOAD, Task.RUN_OPTIONAL_LOAD.asDocument());
+
+            // Asked for once, and not again and again within the run.
+            loader.verify(() -> NanopubLoader.retrieveNanopubsFromPeers(any(), Mockito.eq(failing), any()), Mockito.times(1));
+        }
+
+        assertEquals(EntryStatus.encountered.getValue(),
+                one("lists", new Document("pubkey", failing).append("type", NanopubLoader.INTRO_TYPE_HASH)).getString("status"),
+                "to be tried again in the next run");
+        assertEquals(EntryStatus.loaded.getValue(),
+                one("lists", new Document("pubkey", OPTIONAL_PUBKEY).append("type", "$")).getString("status"));
         assertEquals(List.of(Task.CHECK_NEW.name()), queuedActions());
     }
 

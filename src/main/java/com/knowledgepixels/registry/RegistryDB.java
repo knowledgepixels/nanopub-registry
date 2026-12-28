@@ -23,7 +23,10 @@ import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.bson.types.Binary;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.rio.RDFFormat;
 import org.nanopub.Nanopub;
 import org.nanopub.NanopubUtils;
@@ -37,6 +40,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -593,6 +597,30 @@ public class RegistryDB {
     }
 
     /**
+     * The size a nanopublication may have, in bytes.
+     */
+    static final int MAX_NANOPUB_BYTES = 1000000;
+
+    /**
+     * The characters of the datatype IRIs and language tags of a nanopublication's literals,
+     * which {@link Nanopub#getByteCount()} does not count. The datatype of a plain literal is
+     * left out, as no format writes it.
+     */
+    static long literalTagSize(Nanopub nanopub) {
+        long size = 0;
+        for (Statement st : NanopubUtils.getStatements(nanopub)) {
+            if (st.getObject() instanceof Literal literal) {
+                if (literal.getLanguage().isPresent()) {
+                    size += literal.getLanguage().get().length();
+                } else if (!XSD.STRING.equals(literal.getDatatype())) {
+                    size += literal.getDatatype().stringValue().length();
+                }
+            }
+        }
+        return size;
+    }
+
+    /**
      * Same as {@link #loadNanopubVerified}, but says why a nanopublication was refused instead
      * of collapsing every reason into {@code false}.
      * <p>
@@ -607,9 +635,17 @@ public class RegistryDB {
             throw new NanopubRejectedException(NanopubRejectedException.CONTENT_TOO_LARGE,
                     "triple count " + nanopub.getTripleCount() + " exceeds limit of 1200");
         }
-        if (nanopub.getByteCount() > 1000000) {
+        if (nanopub.getByteCount() > MAX_NANOPUB_BYTES) {
             throw new NanopubRejectedException(NanopubRejectedException.CONTENT_TOO_LARGE,
-                    "size " + nanopub.getByteCount() + " bytes exceeds limit of 1000000");
+                    "size " + nanopub.getByteCount() + " bytes exceeds limit of " + MAX_NANOPUB_BYTES);
+        }
+        // The size above leaves out the datatype IRIs and language tags of the literals. Under
+        // a prefix, a long datatype IRI takes no room in TriG or Jelly either, and is written
+        // out on every triple in the formats without prefixes, so it is counted here.
+        long sizeWithLiteralTags = nanopub.getByteCount() + literalTagSize(nanopub);
+        if (sizeWithLiteralTags > MAX_NANOPUB_BYTES) {
+            throw new NanopubRejectedException(NanopubRejectedException.CONTENT_TOO_LARGE,
+                    "size " + sizeWithLiteralTags + " bytes with the datatypes and language tags of its literals exceeds limit of " + MAX_NANOPUB_BYTES);
         }
         if (!Utils.isLocalInstance() && NanopubServerUtils.isProtectedNanopub(nanopub)) {
             throw new NanopubRejectedException(NanopubRejectedException.FORBIDDEN,
@@ -664,6 +700,18 @@ public class RegistryDB {
             } catch (IOException ex) {
                 logger.error("Failed to serialize nanopub {}: {}", nanopub.getUri(), ex.getMessage(), ex);
                 throw new RuntimeException(ex);
+            }
+            // The sizes checked before are counts of characters, where a character of
+            // several bytes is one, and of no format in particular. What is stored is held
+            // to the same limit, in bytes.
+            long trigBytes = nanopubString.getBytes(StandardCharsets.UTF_8).length;
+            if (trigBytes > MAX_NANOPUB_BYTES) {
+                throw new NanopubRejectedException(NanopubRejectedException.CONTENT_TOO_LARGE,
+                        "size " + trigBytes + " bytes as TriG exceeds limit of " + MAX_NANOPUB_BYTES);
+            }
+            if (jellyContent.length > MAX_NANOPUB_BYTES) {
+                throw new NanopubRejectedException(NanopubRejectedException.CONTENT_TOO_LARGE,
+                        "size " + jellyContent.length + " bytes as Jelly exceeds limit of " + MAX_NANOPUB_BYTES);
             }
             long counter = getNextCounter(mongoSession);
             try {

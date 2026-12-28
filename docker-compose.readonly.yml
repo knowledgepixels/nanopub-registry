@@ -11,7 +11,9 @@ services:
     image: nanopub/registry:latest
     restart: unless-stopped
     ports:
-      - "9292:9292"
+      # On the host's loopback only: the registry is reached through a reverse proxy, which a port on all
+      # interfaces bypasses, and Docker's own firewall rules bypass ufw.
+      - "127.0.0.1:9292:9292"
       - "127.0.0.1:9293:9293"
     environment:
       - REGISTRY_READ_ONLY_SPARQL_URL=http://rete:7878/sparql

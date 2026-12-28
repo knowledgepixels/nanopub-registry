@@ -387,12 +387,12 @@ public abstract class Page {
     /**
      * Print the HTML header.
      *
-     * @param title The title of the page.
+     * @param title The title of the page, as text: it is escaped here.
      */
     public void printHtmlHeader(String title) {
         println("<!DOCTYPE HTML>");
         println("<html><head>");
-        println("<title>" + title + "</title>");
+        println("<title>" + escapeHtml(title) + "</title>");
         println("<meta charset=\"utf-8\"/>");
         println("<link rel=\"stylesheet\" href=\"" + base() + "/style.css\" type=\"text/css\" media=\"screen\" title=\"Stylesheet\" />");
         println("</head><body>");
@@ -406,13 +406,56 @@ public abstract class Page {
     }
 
     /**
-     * Escape HTML special characters in a string.
+     * Escape HTML special characters in a value, for element content and for attribute values
+     * in double quotes. Everything a page prints that is not fixed text goes through this:
+     * names, IRIs and hashes come from nanopubs, peers, request parameters or a store file,
+     * and are text, not markup.
      *
-     * @param text The text to escape.
-     * @return The escaped text.
+     * @param value The value to escape.
+     * @return The escaped text, or null for null.
      */
-    public String escapeHtml(String text) {
-        return StringEscapeUtils.escapeHtml(text);
+    public String escapeHtml(Object value) {
+        return value == null ? null : StringEscapeUtils.escapeHtml(value.toString());
+    }
+
+    /**
+     * Whether an IRI can be the target of a link: an http(s) one. Any other scheme is not
+     * linked to, as an IRI from a nanopub or a request can be a {@code javascript:} one.
+     */
+    static boolean isLinkable(String iri) {
+        return iri != null && iri.matches("(?i)https?://[^\\s\\p{Cntrl}]+");
+    }
+
+    /**
+     * An IRI as a link to itself if it is an http(s) one, and as text otherwise.
+     *
+     * @param iri  The IRI.
+     * @param html What the link shows, as HTML.
+     */
+    protected String linkTo(String iri, String html) {
+        if (!isLinkable(iri)) {
+            return html;
+        }
+        return "<a href=\"" + escapeHtml(iri) + "\">" + html + "</a>";
+    }
+
+    /**
+     * The content type a response of the given format is sent with: the format, or the one a
+     * {@code .txt} or {@code .html} at the end of the path asks for. Only a page that is HTML
+     * is sent as HTML. Anything else that is asked for with {@code .html} is sent as plain
+     * text: a nanopub or a list in any format holds text of whoever published it, which a
+     * browser would run as markup.
+     *
+     * @param format The format of what is written.
+     */
+    protected String contentTypeFor(String format) {
+        if (presentationFormat == null) {
+            return format;
+        }
+        if (Utils.TYPE_HTML.equals(presentationFormat) && !Utils.TYPE_HTML.equals(format)) {
+            return "text/plain";
+        }
+        return presentationFormat;
     }
 
     /**

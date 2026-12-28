@@ -241,11 +241,15 @@ class NanopubLoaderPeerTest {
         try (MockedStatic<NanopubUtils> httpMock = mockStatic(NanopubUtils.class)) {
             CloseableHttpClient client = mock(CloseableHttpClient.class);
             httpMock.when(NanopubUtils::getHttpClient).thenReturn(client);
+            String emptyType = "e".repeat(64);
             // As /list/{pubkey}.json serves them; a list without entries has no maxPosition
             // and no checksum.
             CloseableHttpResponse fromA = peerResponse(200, "ready", "[\n"
                     + "{\"pubkey\": \"" + PUBKEY_HASH + "\", \"type\": \"$\", \"status\": \"loaded\", \"maxPosition\": 22, \"checksum\": \"checksumA\"},\n"
-                    + "{\"pubkey\": \"" + PUBKEY_HASH + "\", \"type\": \"empty\", \"status\": \"loaded\"}\n"
+                    + "{\"pubkey\": \"" + PUBKEY_HASH + "\", \"type\": \"" + emptyType + "\", \"status\": \"loaded\"},\n"
+                    // Not the hash of a type: it would become a part of the URLs of requests.
+                    + "{\"pubkey\": \"" + PUBKEY_HASH + "\", \"type\": \"../../np/x y\", \"status\": \"loaded\", \"maxPosition\": 7},\n"
+                    + "{\"pubkey\": \"" + PUBKEY_HASH + "\", \"type\": \"" + TYPE_HASH.toUpperCase() + "\", \"status\": \"loaded\", \"maxPosition\": 7}\n"
                     + "]");
             // A peer of a version before issue #266 reports no checksums.
             CloseableHttpResponse fromB = peerResponse(200, "updating", "[\n"
@@ -261,9 +265,47 @@ class NanopubLoaderPeerTest {
             });
 
             assertEquals(Map.of(
-                            PEER_A, Map.of("$", new NanopubLoader.PeerList(23, "checksumA"), "empty", new NanopubLoader.PeerList(0, null)),
+                            PEER_A, Map.of("$", new NanopubLoader.PeerList(23, "checksumA"), emptyType, new NanopubLoader.PeerList(0, null)),
                             PEER_B, Map.of(TYPE_HASH, new NanopubLoader.PeerList(6, null))),
                     NanopubLoader.retrieveListsFromPeers(PUBKEY_HASH));
+        }
+    }
+
+    /**
+     * What is not the hash of a pubkey is not asked of any peer: it came from a peer, and
+     * would be made a part of the URL as it is. With a space in it, that used to throw out
+     * of the task that loads the lists, which then failed every time it ran.
+     */
+    @Test
+    void asksNoPeerForTheListsOfWhatIsNoPubkeyHash() throws Exception {
+        setPeers(PEER_A, PEER_B);
+        try (MockedStatic<NanopubUtils> httpMock = mockStatic(NanopubUtils.class)) {
+            CloseableHttpClient client = mock(CloseableHttpClient.class);
+            httpMock.when(NanopubUtils::getHttpClient).thenReturn(client);
+
+            for (String noPubkey : new String[]{"not a pubkey", "../../np/RA", PUBKEY_HASH + "?x=y", PUBKEY_HASH.toUpperCase(), "", null}) {
+                assertEquals(0, NanopubLoader.retrieveNanopubsFromPeers(TYPE_HASH, noPubkey).count(), String.valueOf(noPubkey));
+                assertNull(NanopubLoader.retrieveNanopubsFromPeer(PEER_A, TYPE_HASH, noPubkey, null), String.valueOf(noPubkey));
+            }
+
+            verify(client, never()).execute(any(HttpUriRequest.class));
+        }
+    }
+
+    /**
+     * A URL that cannot be made of what is asked for is a peer that did not answer, and not
+     * a failure of the caller.
+     */
+    @Test
+    void aRequestThatMakesNoUrlIsAPeerThatDidNotAnswer() throws Exception {
+        setPeers(PEER_A);
+        try (MockedStatic<NanopubUtils> httpMock = mockStatic(NanopubUtils.class)) {
+            CloseableHttpClient client = mock(CloseableHttpClient.class);
+            httpMock.when(NanopubUtils::getHttpClient).thenReturn(client);
+
+            assertNull(NanopubLoader.retrieveNanopubsFromPeer(PEER_A, "not a type", PUBKEY_HASH, null));
+            assertEquals(0, NanopubLoader.retrieveNanopubsFromPeers("not a type", PUBKEY_HASH).count());
+            verify(client, never()).execute(any(HttpUriRequest.class));
         }
     }
 

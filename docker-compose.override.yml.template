@@ -13,11 +13,11 @@
 # '#' with a space, so the indentation stays intact.
 #
 # Note on connectivity: the registry itself only speaks plain HTTP on port
-# 9292 (mapped to the host in docker-compose.yml; port 9293 is the metrics
-# endpoint, reachable from localhost only). To make the instance publicly
-# reachable via HTTPS, run a reverse proxy (e.g. nginx) on the host that
-# terminates TLS and forwards to localhost:9292. To check that the service
-# itself is running, on the server run: curl -i http://localhost:9292/
+# 9292 (mapped to the host's loopback in docker-compose.yml, as is port 9293,
+# the metrics endpoint: both are reachable from localhost only). To make the
+# instance publicly reachable via HTTPS, run a reverse proxy (e.g. nginx) on
+# the host that terminates TLS and forwards to localhost:9292. To check that
+# the service itself is running, on the server run: curl -i http://localhost:9292/
 #
 # If that proxy rate-limits publishing, make it answer 429 with a Retry-After
 # header rather than nginx's default 503 (limit_req_status 429;). Publishing
@@ -81,6 +81,10 @@ services:
 #     - REGISTRY_LOCAL_INSTANCE=true  # Local/private instance: accept nanopubs of type npx:ProtectedNanopub
 #                                     # (public instances reject them; do NOT enable on a public instance)
 #     - REGISTRY_SETTING_FILE=/data/registry.trig
+#     - REGISTRY_MAX_POST_BYTES=5000000  # The largest body of a POST that is read, in bytes; a larger one is answered with
+#                                        # 413. A nanopublication is at most 1 MB as it is stored
+#     - REGISTRY_HTTP_IDLE_TIMEOUT=900  # Seconds a connection may stay open without a byte moving in either direction,
+#                                       # which includes a request waiting for its answer. 0: no limit
 
       # ----------------------------------------------------------------------
       # Section 2b: QUOTAS
@@ -140,7 +144,7 @@ services:
     # next to a main instance); '!override' replaces the port list from
     # docker-compose.yml instead of adding to it:
 #   ports: !override
-#     - 9290:9292
+#     - 127.0.0.1:9290:9292
 
     # Enable remote JVM debugging on port 5005:
 #   ports:

@@ -518,8 +518,15 @@ public final class StoreDirectories {
         if (resp.getEntity() == null) {
             throw new IOException("empty answer");
         }
+        return readBounded(resp.getEntity().getContent());
+    }
+
+    /**
+     * Reads a stream to its end, up to {@link #MAX_RESPONSE_BYTES}, and closes it.
+     */
+    static String readBounded(InputStream stream) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        try (InputStream in = resp.getEntity().getContent()) {
+        try (InputStream in = stream) {
             byte[] buffer = new byte[8192];
             int n;
             while ((n = in.read(buffer)) >= 0) {
