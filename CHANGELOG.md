@@ -1,3 +1,14 @@
+## [1.23.6](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.5...nanopub-registry-1.23.6) (2026-12-28)
+
+### Bug Fixes
+
+* **compose:** publish the registry port on the host's loopback only ([fc5cac4](https://github.com/knowledgepixels/nanopub-registry/commit/fc5cac407c5c1604e3f1eb21d7292d9523a3d192))
+* do not take what peers and requests send at their word ([5768817](https://github.com/knowledgepixels/nanopub-registry/commit/576881728e42538b3e9dae31d46043cca0ef937b))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([58cdf9f](https://github.com/knowledgepixels/nanopub-registry/commit/58cdf9f5ff3c3477dc2ffb0ac0e8f427b2e8ccb0))
+
 ## [1.23.5](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.4...nanopub-registry-1.23.5) (2026-12-23)
 
 ### Bug Fixes
