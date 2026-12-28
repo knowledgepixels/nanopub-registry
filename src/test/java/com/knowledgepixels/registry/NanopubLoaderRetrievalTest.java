@@ -58,6 +58,10 @@ import static org.mockito.Mockito.when;
 class NanopubLoaderRetrievalTest {
 
     private static final String INTRO_AC = "RATq2i1SMq-Ci6-1MAFALTELRRSL7xAsI4iQOC3cgMldE";
+    /**
+     * Another signed nanopub of the test suite, as valid as the introduction.
+     */
+    private static final String OTHER_AC = "RAjPRftIBK8ZbR2LausQpdsMbI39_eRe07AZwfHTsm2dY";
     private static final String PEER_A = "https://peer-a.example.org/";
     private static final String PEER_B = "https://peer-b.example.org/";
 
@@ -275,6 +279,73 @@ class NanopubLoaderRetrievalTest {
         }
     }
 
+    /**
+     * A valid trusty nanopub verifies against its own artifact code, which says nothing about
+     * the code that was asked for. A peer that answers with another nanopub than the one
+     * requested is taken as not having it, and the next peer is asked.
+     */
+    @Test
+    void aPeerCannotAnswerWithAnotherValidNanopub() throws Exception {
+        Nanopub expected = introNanopub();
+        String other = Files.readString(NanopubTestSuite.getLatest().getByArtifactCode(OTHER_AC).getFirst().toFile().toPath());
+        setPeers(PEER_A, PEER_B);
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            ClientSession s = mock(ClientSession.class);
+            stubLocalStore(dbMock, s, null);
+            CloseableHttpClient client = mock(CloseableHttpClient.class);
+            // Whichever peer is asked first answers with the other nanopub.
+            CloseableHttpResponse substituted = response(200, other);
+            CloseableHttpResponse ok = response(200, introTrig());
+            when(client.execute(any(HttpUriRequest.class))).thenReturn(substituted).thenReturn(ok);
+
+            try (MockedStatic<NanopubUtils> ignored = mockHttpClient(client)) {
+                Nanopub found = NanopubLoader.retrieveNanopubOnce(s, expected.getUri().stringValue());
+                assertEquals(expected.getUri(), found.getUri());
+            }
+
+            verify(client, times(2)).execute(any(HttpUriRequest.class));
+            ArgumentCaptor<Nanopub> stored = ArgumentCaptor.forClass(Nanopub.class);
+            dbMock.verify(() -> RegistryDB.loadNanopub(eq(s), stored.capture()));
+            assertEquals(expected.getUri(), stored.getValue().getUri(), "only the nanopub asked for is stored");
+        }
+    }
+
+    @Test
+    void aNanopubOnlyAPeerSubstitutesIsNotFound() throws Exception {
+        Nanopub expected = introNanopub();
+        String other = Files.readString(NanopubTestSuite.getLatest().getByArtifactCode(OTHER_AC).getFirst().toFile().toPath());
+        setPeers(PEER_A);
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            ClientSession s = mock(ClientSession.class);
+            stubLocalStore(dbMock, s, null);
+            CloseableHttpClient client = mock(CloseableHttpClient.class);
+            when(client.execute(any(HttpUriRequest.class))).thenAnswer(inv -> response(200, other));
+
+            try (MockedStatic<NanopubUtils> ignored = mockHttpClient(client)) {
+                assertThrows(NanopubLoader.NanopubNotFoundException.class,
+                        () -> NanopubLoader.retrieveNanopubOnce(s, expected.getUri().stringValue()));
+                // The path the legacy servers' ids take: nothing is loaded either.
+                assertFalse(NanopubLoader.loadFromPeer(s, expected.getUri().stringValue()));
+            }
+
+            dbMock.verify(() -> RegistryDB.loadNanopub(any(), any()), never());
+            dbMock.verify(() -> RegistryDB.getPubkey(any()), never());
+        }
+    }
+
+    @Test
+    void hasArtifactCodeComparesTheCodeOfTheUriWithTheOneAskedFor() throws Exception {
+        Nanopub np = introNanopub();
+        assertTrue(NanopubLoader.hasArtifactCode(np, INTRO_AC));
+        assertTrue(NanopubLoader.hasArtifactCode(np, np.getUri().stringValue()));
+        assertTrue(NanopubLoader.hasArtifactCode(np, "https://other.example.org/np/" + INTRO_AC), "the code decides, not where it is served");
+        assertFalse(NanopubLoader.hasArtifactCode(np, OTHER_AC));
+        assertFalse(NanopubLoader.hasArtifactCode(np, "https://w3id.org/np/" + OTHER_AC));
+        assertFalse(NanopubLoader.hasArtifactCode(np, "no artifact code"));
+        assertFalse(NanopubLoader.hasArtifactCode(np, null));
+        assertFalse(NanopubLoader.hasArtifactCode(null, INTRO_AC));
+    }
+
     @Test
     void retrieveNanopubGivesUpAfterExhaustingItsRetries() throws Exception {
         Nanopub expected = introNanopub();
@@ -437,7 +508,7 @@ class NanopubLoaderRetrievalTest {
         when(client.execute(any(HttpUriRequest.class))).thenReturn(informational);
 
         try (MockedStatic<NanopubUtils> ignored = mockHttpClient(client)) {
-            assertEquals(0, NanopubLoader.retrieveNanopubsFromPeers("t".repeat(64), "p".repeat(64)).count());
+            assertEquals(0, NanopubLoader.retrieveNanopubsFromPeers("t".repeat(64), "c".repeat(64)).count());
         }
     }
 
@@ -457,7 +528,7 @@ class NanopubLoaderRetrievalTest {
         when(client.execute(any(HttpUriRequest.class))).thenReturn(resp);
 
         try (MockedStatic<NanopubUtils> ignored = mockHttpClient(client)) {
-            try (var stream = NanopubLoader.retrieveNanopubsFromPeers("t".repeat(64), "p".repeat(64))) {
+            try (var stream = NanopubLoader.retrieveNanopubsFromPeers("t".repeat(64), "c".repeat(64))) {
                 assertNotNull(stream);
             }
         }
@@ -482,7 +553,7 @@ class NanopubLoaderRetrievalTest {
 
         try (MockedStatic<NanopubUtils> ignored = mockHttpClient(client)) {
             // Closing is best-effort cleanup; a failure there must not surface to the caller.
-            try (var stream = NanopubLoader.retrieveNanopubsFromPeers("t".repeat(64), "p".repeat(64))) {
+            try (var stream = NanopubLoader.retrieveNanopubsFromPeers("t".repeat(64), "c".repeat(64))) {
                 assertNotNull(stream);
             }
         }

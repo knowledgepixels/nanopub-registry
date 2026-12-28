@@ -131,6 +131,57 @@ class DirectoryRoutesTest {
         return resp.headers().firstValue(name).orElse(null);
     }
 
+    // ------------------------------------------------------------------ what a browser is told
+
+    /**
+     * Every answer says that it is of the type it is sent as and of no other, and every HTML
+     * page that it runs no script and loads nothing but the stylesheet of this registry: the
+     * pages hold names and text of whoever published them. Answers that are not HTML carry
+     * no such policy.
+     */
+    @Test
+    void everyAnswerTellsTheBrowserNotToRunIt() throws Exception {
+        for (String path : List.of("/", "/r/a/", "/r/a/list", "/r/a/agents", "/r/a/pubkeys", "/r/a/np/" + ac(inA), "/np/" + ac(inA), "/r/a/np/" + ac(inA) + ".html")) {
+            HttpResponse<String> page = get(path, "Accept", "text/html");
+            assertEquals(200, page.statusCode(), path);
+            assertTrue(header(page, "Content-Type").startsWith("text/html"), path + ": " + header(page, "Content-Type"));
+            assertEquals("nosniff", header(page, "X-Content-Type-Options"), path);
+            assertEquals(Routes.CONTENT_SECURITY_POLICY, header(page, "Content-Security-Policy"), path);
+            assertFalse(page.body().contains("<script"), path);
+            assertFalse(page.body().contains(" style=\""), "the policy takes no inline styles: " + path);
+        }
+        assertTrue(Routes.CONTENT_SECURITY_POLICY.contains("default-src 'none'"));
+        assertTrue(Routes.CONTENT_SECURITY_POLICY.contains("style-src 'self'"));
+        assertFalse(Routes.CONTENT_SECURITY_POLICY.contains("unsafe"));
+
+        for (String path : List.of("/.json", "/r/a/.json", "/r/a/list.json", "/r/a/np/" + ac(inA) + ".trig", "/r/a/np/" + ac(inA) + ".jelly",
+                "/r/a/nanopubs.jelly", "/r/a/style.css", "/style.css", "/r/nosuchstore/", "/nothing/here", "/r/a")) {
+            HttpResponse<String> answer = get(path);
+            assertEquals("nosniff", header(answer, "X-Content-Type-Options"), path + " (" + answer.statusCode() + ")");
+            assertNull(header(answer, "Content-Security-Policy"), path);
+        }
+        assertEquals("nosniff", header(send("POST", "/"), "X-Content-Type-Options"));
+        assertEquals("nosniff", header(send("HEAD", "/r/a/"), "X-Content-Type-Options"));
+    }
+
+    /**
+     * A nanopub asked for with {@code .html} at the end, in a format that is no HTML page,
+     * arrives as plain text: as HTML, a browser ran the markup in its literals.
+     */
+    @Test
+    void aNanopubIsNotSentAsHtmlInAnotherFormat() throws Exception {
+        for (String suffix : List.of(".trig.html", ".nq.html", ".jsonld.html", ".xml.html", ".jelly.html")) {
+            HttpResponse<String> resp = get("/r/a/np/" + ac(inA) + suffix);
+            assertEquals(200, resp.statusCode(), suffix);
+            assertEquals("text/plain", header(resp, "Content-Type"), suffix);
+            assertNull(header(resp, "Content-Security-Policy"), suffix);
+        }
+        assertEquals("text/plain", header(get("/r/a/list.json.html"), "Content-Type"));
+        assertEquals("text/plain", header(get("/r/a/.json.html"), "Content-Type"));
+        // The links of the pages, which end in .txt, are as before.
+        assertEquals("text/plain", header(get("/r/a/np/" + ac(inA) + ".trig.txt"), "Content-Type"));
+    }
+
     // ------------------------------------------------------------------ the directory itself
 
     /**

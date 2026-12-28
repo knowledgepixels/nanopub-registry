@@ -51,3 +51,8 @@ span.small {
 ul {
   padding-left: 15px;
 }
+
+/* In the stylesheet and not in a style attribute, which the Content-Security-Policy of the pages does not allow. */
+p.warning {
+  color: red;
+}

@@ -317,6 +317,11 @@ public class NanopubLoader {
     public static Stream<MaybeNanopub> retrieveNanopubsFromPeers(String typeHash, String pubkeyHash, String afterChecksums) {
         // TODO Move the code of this method to nanopub-java library.
 
+        if (!Utils.isPubkeyHash(pubkeyHash)) {
+            // Not asked of any peer: it would be made a part of the request URL as it is.
+            logger.warn("Not asking the peers for a list of '{}', which is not the hash of a pubkey", pubkeyHash);
+            return Stream.empty();
+        }
         List<String> peerUrlsToTry = new ArrayList<>(RegistryPeerConnector.livePeerUrls());
         Collections.shuffle(peerUrlsToTry);
         if (peerUrlsToTry.isEmpty()) {
@@ -344,6 +349,10 @@ public class NanopubLoader {
      * ready or updating, a registry that declares itself read-only, or a failed connection.
      */
     public static Stream<MaybeNanopub> retrieveNanopubsFromPeer(String peerUrl, String typeHash, String pubkeyHash, String afterChecksums) {
+        if (!Utils.isPubkeyHash(pubkeyHash)) {
+            logger.warn("Not asking peer {} for a list of '{}', which is not the hash of a pubkey", peerUrl, pubkeyHash);
+            return null;
+        }
         String requestUrl = peerUrl + "list/" + pubkeyHash + "/" + typeHash + ".jelly";
         if (afterChecksums != null) {
             requestUrl += "?afterChecksums=" + afterChecksums;
@@ -383,7 +392,9 @@ public class NanopubLoader {
                     logger.debug("Error closing HTTP response from peer {}", peerUrl, e);
                 }
             });
-        } catch (UnsupportedOperationException | IOException ex) {
+        } catch (UnsupportedOperationException | IllegalArgumentException | IOException ex) {
+            // IllegalArgumentException: a request URL that is none, which fails for this
+            // peer and list and must not fail the task that asks.
             logger.warn("Failed to fetch nanopub list from peer {} ({}): {}", peerUrl, requestUrl, ex.getMessage(), ex);
             return null;
         }
@@ -468,9 +479,16 @@ public class NanopubLoader {
             if (!l.has("type")) {
                 continue;
             }
+            String type = l.get("type").getAsString();
+            if (!"$".equals(type) && !Utils.isPubkeyHash(type)) {
+                // Not the hash of a type, which is written as that of a pubkey is. The types
+                // a peer lists become a part of the URLs of requests to the peers.
+                logger.warn("Leaving out a list of type '{}' of a peer, which is not the hash of a type", type);
+                continue;
+            }
             JsonElement checksum = l.get("checksum");
             JsonElement status = l.get("status");
-            lists.put(l.get("type").getAsString(), new PeerList(listSize(l),
+            lists.put(type, new PeerList(listSize(l),
                     (checksum == null || checksum.isJsonNull()) ? null : checksum.getAsString(),
                     status == null || status.isJsonNull() || EntryStatus.loaded.getValue().equals(status.getAsString())));
         }
@@ -646,12 +664,34 @@ public class NanopubLoader {
             if (!TrustyNanopubUtils.isValidTrustyNanopub(nanopub)) {
                 throw new MalformedNanopubException("Nanopub retrieved from " + registryUrl + " is not a valid trusty nanopub");
             }
+            if (!hasArtifactCode(nanopub, artifactCode)) {
+                // A valid trusty nanopub, but not the one asked for: its code only verifies
+                // its own content. Taken as not found on this peer.
+                logger.warn("Peer {} answered the request for nanopub {} with another nanopub ({}); not using it", registryUrl, artifactCode, nanopub.getUri());
+                return null;
+            }
             return nanopub;
         } finally {
             if (in != null) {
                 in.close();
             }
         }
+    }
+
+    /**
+     * Whether a nanopub is the one an id names: whether the artifact code of its URI is the
+     * one of the id. A nanopub looked up by its id is only then the one that was asked for,
+     * however valid it is in itself.
+     *
+     * @param nanopub   the nanopub
+     * @param nanopubId the URI or artifact code it was asked for by
+     */
+    static boolean hasArtifactCode(Nanopub nanopub, String nanopubId) {
+        if (nanopub == null || nanopubId == null) {
+            return false;
+        }
+        String expected = TrustyUriUtils.getArtifactCode(nanopubId);
+        return expected != null && expected.equals(TrustyUriUtils.getArtifactCode(nanopub.getUri().stringValue()));
     }
 
     private static boolean wasSuccessful(HttpResponse resp) {

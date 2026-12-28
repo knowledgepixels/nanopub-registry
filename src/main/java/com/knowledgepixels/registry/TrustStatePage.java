@@ -70,13 +70,8 @@ public class TrustStatePage extends Page {
             return;
         }
 
-        if (getPresentationFormat() != null) {
-            setRespContentType(getPresentationFormat());
-            logger.debug("Overriding response content type with presentation format: {}", getPresentationFormat());
-        } else {
-            setRespContentType(format);
-            logger.debug("Set response content type: {}", format);
-        }
+        setRespContentType(contentTypeFor(format));
+        logger.debug("Set response content type: {} (format={}, presentation format={})", contentTypeFor(format), format, getPresentationFormat());
 
         if ("/trust-state".equals(req) || "/trust-state/".equals(req)) {
             showList(format);
@@ -128,11 +123,11 @@ public class TrustStatePage extends Page {
                 Document d = it.next();
                 String hash = d.getString("_id");
                 println("<li>");
-                println("<a href=\"" + base() + "/trust-state/" + hash + "\"><code>" + getLabel(hash) + "</code></a>");
-                print(", counter " + d.get("trustStateCounter"));
+                println("<a href=\"" + base() + "/trust-state/" + escapeHtml(hash) + "\"><code>" + escapeHtml(getLabel(hash)) + "</code></a>");
+                print(", counter " + escapeHtml(d.get("trustStateCounter")));
                 Object createdAt = d.get("createdAt");
                 if (createdAt != null) {
-                    print(", " + createdAt.toString().replaceFirst("\\.[^.]*$", ""));
+                    print(", " + escapeHtml(createdAt.toString().replaceFirst("\\.[^.]*$", "")));
                 }
                 println("</li>");
             }
@@ -189,13 +184,13 @@ public class TrustStatePage extends Page {
         println("<p><code>" + hash + "</code></p>");
         println("<h3>Metadata</h3>");
         println("<ul>");
-        println("<li><em>trustStateCounter:</em> " + snapshot.get("trustStateCounter") + "</li>");
+        println("<li><em>trustStateCounter:</em> " + escapeHtml(snapshot.get("trustStateCounter")) + "</li>");
         if (snapshot.get("trustNetworkHash") != null) {
-            println("<li><em>trustNetworkHash:</em> <code>" + snapshot.get("trustNetworkHash") + "</code></li>");
+            println("<li><em>trustNetworkHash:</em> <code>" + escapeHtml(snapshot.get("trustNetworkHash")) + "</code></li>");
         }
         Object createdAt = snapshot.get("createdAt");
         if (createdAt != null) {
-            println("<li><em>createdAt:</em> " + createdAt.toString().replaceFirst("\\.[^.]*$", "") + "</li>");
+            println("<li><em>createdAt:</em> " + escapeHtml(createdAt.toString().replaceFirst("\\.[^.]*$", "")) + "</li>");
         }
         Object accountsObj = snapshot.get("accounts");
         int accountCount = (accountsObj instanceof List) ? ((List<?>) accountsObj).size() : 0;
@@ -217,29 +212,29 @@ public class TrustStatePage extends Page {
                 String agent = a.getString("agent");
                 String name = a.getString("name");
                 println("<li>");
-                println("<a href=\"" + base() + "/list/" + pubkey + "\"><code>" + getLabel(pubkey) + "</code></a>");
+                println("<a href=\"" + base() + "/list/" + escapeHtml(pubkey) + "\"><code>" + escapeHtml(getLabel(pubkey)) + "</code></a>");
                 if (agent != null && !agent.isBlank()) {
-                    print(" by <a href=\"" + base() + "/agent?id=" + Utils.urlEncode(agent) + "\">" + Utils.getAgentLabel(agent) + "</a>");
+                    print(" by <a href=\"" + base() + "/agent?id=" + Utils.urlEncode(agent) + "\">" + escapeHtml(Utils.getAgentLabel(agent)) + "</a>");
                     if (name != null && !name.isBlank()) {
-                        print(" (" + name + ")");
+                        print(" (" + escapeHtml(name) + ")");
                     }
                 }
                 String introNanopub = a.getString("introNanopub");
                 if (introNanopub != null && !introNanopub.isBlank()) {
                     // introNanopub is a full nanopub URI; link via the in-registry /np/<artifactCode>
                     // convention (see ListPage), not urlEncode (that escapes the scheme too).
-                    print(" via <a href=\"" + base() + "/np/" + TrustyUriUtils.getArtifactCode(introNanopub) + "\">intro</a>");
+                    print(" via <a href=\"" + base() + "/np/" + escapeHtml(TrustyUriUtils.getArtifactCode(introNanopub)) + "\">intro</a>");
                 }
-                print(", status: " + a.get("status"));
-                print(", depth: " + a.get("depth"));
+                print(", status: " + escapeHtml(a.get("status")));
+                print(", depth: " + escapeHtml(a.get("depth")));
                 if (a.get("pathCount") != null) {
-                    print(", pathCount: " + a.get("pathCount"));
+                    print(", pathCount: " + escapeHtml(a.get("pathCount")));
                 }
                 if (a.get("ratio") != null) {
-                    print(", ratio: " + a.get("ratio"));
+                    print(", ratio: " + escapeHtml(a.get("ratio")));
                 }
                 if (a.get("quota") != null) {
-                    print(", quota: " + a.get("quota"));
+                    print(", quota: " + escapeHtml(a.get("quota")));
                 }
                 println("</li>");
             }

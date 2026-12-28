@@ -63,13 +63,8 @@ public class ListPage extends Page {
             return;
         }
 
-        if (getPresentationFormat() != null) {
-            setRespContentType(getPresentationFormat());
-            logger.debug("Overriding response content type with presentation format: {}", getPresentationFormat());
-        } else {
-            setRespContentType(format);
-            logger.debug("Set response content type: {}", format);
-        }
+        setRespContentType(contentTypeFor(format));
+        logger.debug("Set response content type: {} (format={}, presentation format={})", contentTypeFor(format), format, getPresentationFormat());
 
         if (req.matches("/list/[0-9a-f]{64}/([0-9a-f]{64}|\\$)")) {
             String pubkey = req.replaceFirst("/list/([0-9a-f]{64})/([0-9a-f]{64}|\\$)", "$1");
@@ -134,7 +129,7 @@ public class ListPage extends Page {
                         println("<ol>");
                         while (c.hasNext()) {
                             Document d = c.next();
-                            println("<li><a href=\"" + base() + "/np/" + d.getString("np") + "\"><code>" + getLabel(d.getString("np")) + "</code></a></li>");
+                            println("<li><a href=\"" + base() + "/np/" + escapeHtml(d.getString("np")) + "\"><code>" + escapeHtml(getLabel(d.getString("np"))) + "</code></a></li>");
                             listed++;
                         }
                         println("</ol>");
@@ -186,12 +181,12 @@ public class ListPage extends Page {
                     Document d = c.next();
                     String type = d.getString("type");
                     println("<li>");
-                    println("<a href=\"" + base() + "/list/" + pubkey + "/" + type + "\"><code>" + getLabel(type) + "</code></a> ");
+                    println("<a href=\"" + base() + "/list/" + pubkey + "/" + escapeHtml(type) + "\"><code>" + escapeHtml(getLabel(type)) + "</code></a> ");
                     if (type.equals("$")) {
                         println("(all types)");
                     } else {
                         String typeUri = reader.unhash(type);
-                        println("(type " + (typeUri != null ? typeUri : type) + ")");
+                        println("(type " + escapeHtml(typeUri != null ? typeUri : type) + ")");
                     }
                     println("</li>");
                     listed++;
@@ -229,19 +224,19 @@ public class ListPage extends Page {
                     String pubkey = d.getString("pubkey");
                     if (!pubkey.equals("$")) {
                         println("<li>");
-                        println("<a href=\"" + base() + "/list/" + pubkey + "\"><code>" + getLabel(pubkey) + "</code></a>");
+                        println("<a href=\"" + base() + "/list/" + escapeHtml(pubkey) + "\"><code>" + escapeHtml(getLabel(pubkey)) + "</code></a>");
                         String a = d.getString("agent");
                         if (a != null && !a.isBlank()) {
-                            print(" by <a href=\"" + base() + "/agent?id=" + URLEncoder.encode(a, "UTF-8") + "\">" + Utils.getAgentLabel(a) + "</a>");
+                            print(" by <a href=\"" + base() + "/agent?id=" + URLEncoder.encode(a, "UTF-8") + "\">" + escapeHtml(Utils.getAgentLabel(a)) + "</a>");
                             String name = d.getString("name");
                             if (name != null && !name.isBlank()) {
-                                print(" (" + name + ")");
+                                print(" (" + escapeHtml(name) + ")");
                             }
                         }
-                        print(", status: " + d.get("status"));
-                        print(", depth: " + d.get("depth"));
+                        print(", status: " + escapeHtml(d.get("status")));
+                        print(", depth: " + escapeHtml(d.get("depth")));
                         if (d.get("pathCount") != null) {
-                            print(", pathCount: " + d.get("pathCount"));
+                            print(", pathCount: " + escapeHtml(d.get("pathCount")));
                         }
                         if (d.get("ratio") != null) {
                             print(", ratio: " + df8.format(d.get("ratio")));
@@ -251,7 +246,7 @@ public class ListPage extends Page {
                             print(", count: " + (dollarList.getLong("maxPosition") + 1));
                         }
                         if (d.get("quota") != null) {
-                            print(", quota: " + d.get("quota"));
+                            print(", quota: " + escapeHtml(d.get("quota")));
                         }
                         println("");
                         println("</li>");
@@ -284,7 +279,7 @@ public class ListPage extends Page {
                 String agentName = agentDoc.getString("name");
                 String headingSuffix = (agentName != null && !agentName.isBlank()) ? " (" + agentName + ")" : "";
                 printHtmlHeader("Agent " + Utils.getAgentLabel(agentId) + headingSuffix + " - Nanopub Registry");
-                println("<h1>Agent " + Utils.getAgentLabel(agentId) + headingSuffix + "</h1>");
+                println("<h1>Agent " + escapeHtml(Utils.getAgentLabel(agentId) + headingSuffix) + "</h1>");
                 println("<p><a href=\"" + base() + "/agents\">&lt; Agent List</a></p>");
                 println("<h3>Formats</h3>");
                 println("<p>");
@@ -292,17 +287,17 @@ public class ListPage extends Page {
                 println("<a href=\"agent.json.txt?id=" + URLEncoder.encode(agentId, "UTF-8") + "\">.json.txt</a>");
                 println("</p>");
                 println("<h3>ID</h3>");
-                println("<p><a href=\"" + agentId + "\"><code>" + agentId + "</code></a></p>");
+                println("<p>" + linkTo(agentId, "<code>" + escapeHtml(agentId) + "</code>") + "</p>");
                 println("<h3>Properties</h3>");
                 println("<ul>");
                 if (agentName != null && !agentName.isBlank()) {
-                    println("<li>Name: " + agentName + "</li>");
+                    println("<li>Name: " + escapeHtml(agentName) + "</li>");
                 }
-                println("<li>Average path count: " + agentDoc.get("avgPathCount") + "</li>");
-                println("<li>Total ratio: " + agentDoc.get("totalRatio") + "</li>");
+                println("<li>Average path count: " + escapeHtml(agentDoc.get("avgPathCount")) + "</li>");
+                println("<li>Total ratio: " + escapeHtml(agentDoc.get("totalRatio")) + "</li>");
                 println("</ul>");
                 println("<h3>Accounts</h3>");
-                println("<p>Count: " + agentDoc.get("accountCount") + "</p>");
+                println("<p>Count: " + escapeHtml(agentDoc.get("accountCount")) + "</p>");
                 println("<p><a href=\"agentAccounts?id=" + URLEncoder.encode(agentId, "UTF-8") + "\">&gt; agentAccounts</a></p>");
                 printHtmlFooter();
             }
@@ -325,7 +320,7 @@ public class ListPage extends Page {
                 String agentName = (agentDoc != null) ? agentDoc.getString("name") : null;
                 String headingSuffix = (agentName != null && !agentName.isBlank()) ? " (" + agentName + ")" : "";
                 printHtmlHeader("Accounts of Agent " + Utils.getAgentLabel(agentId) + headingSuffix + " - Nanopub Registry");
-                println("<h1>Accounts of Agent " + Utils.getAgentLabel(agentId) + headingSuffix + "</h1>");
+                println("<h1>Accounts of Agent " + escapeHtml(Utils.getAgentLabel(agentId) + headingSuffix) + "</h1>");
                 println("<p><a href=\"" + base() + "/agent?id=" + URLEncoder.encode(agentId, "UTF-8") + "\">&lt; Agent</a></p>");
                 println("<h3>Formats</h3>");
                 println("<p>");
@@ -346,7 +341,7 @@ public class ListPage extends Page {
                             ? dollarList.getLong("maxPosition") + 1 : 0;
                     String accountName = d.getString("name");
                     String nameSuffix = (accountName != null && !accountName.isBlank()) ? " (" + accountName + ")" : "";
-                    println("<li><a href=\"" + base() + "/list/" + pubkey + "\"><code>" + getLabel(pubkey) + "</code></a>" + nameSuffix + " (" + d.get("status") + "), " + "count " + npCount + ", " + "quota " + d.get("quota") + ", " + "ratio " + df8.format(d.get("ratio")) + ", " + "path count " + d.get("pathCount") + "</li>");
+                    println("<li><a href=\"" + base() + "/list/" + escapeHtml(pubkey) + "\"><code>" + escapeHtml(getLabel(pubkey)) + "</code></a>" + escapeHtml(nameSuffix) + " (" + escapeHtml(d.get("status")) + "), " + "count " + npCount + ", " + "quota " + escapeHtml(d.get("quota")) + ", " + "ratio " + df8.format(d.get("ratio")) + ", " + "path count " + escapeHtml(d.get("pathCount")) + "</li>");
                     listed++;
                 }
                 println("</ul>");
@@ -386,7 +381,7 @@ public class ListPage extends Page {
                     int accountCount = d.getInteger("accountCount");
                     String name = d.getString("name");
                     String nameSuffix = (name != null && !name.isBlank()) ? " (" + name + ")" : "";
-                    println("<li><a href=\"" + base() + "/agent?id=" + URLEncoder.encode(a, "UTF-8") + "\">" + Utils.getAgentLabel(a) + "</a>" + nameSuffix + ", " + accountCount + " account" + (accountCount == 1 ? "" : "s") + ", " + "ratio " + df8.format(d.get("totalRatio")) + ", " + "avg. path count " + df1.format(d.get("avgPathCount")) + "</li>");
+                    println("<li><a href=\"" + base() + "/agent?id=" + URLEncoder.encode(a, "UTF-8") + "\">" + escapeHtml(Utils.getAgentLabel(a)) + "</a>" + escapeHtml(nameSuffix) + ", " + accountCount + " account" + (accountCount == 1 ? "" : "s") + ", " + "ratio " + df8.format(d.get("totalRatio")) + ", " + "avg. path count " + df1.format(d.get("avgPathCount")) + "</li>");
                     listed++;
                 }
                 println("</ol>");
@@ -456,7 +451,7 @@ public class ListPage extends Page {
                     println("<ol>");
                     int listed = 0;
                     for (String npId : reader.latestNanopubIds(1000)) {
-                        println("<li><a href=\"" + base() + "/np/" + npId + "\"><code>" + getLabel(npId) + "</code></a></li>");
+                        println("<li><a href=\"" + base() + "/np/" + escapeHtml(npId) + "\"><code>" + escapeHtml(getLabel(npId)) + "</code></a></li>");
                         listed++;
                     }
                     println("</ol>");
@@ -493,7 +488,7 @@ public class ListPage extends Page {
                     String pubkey = c.next();
                     if (!pubkey.equals("$")) {
                         println("<li>");
-                        print("<a href=\"" + base() + "/list/" + pubkey + "\"><code>" + getLabel(pubkey) + "</code></a>");
+                        print("<a href=\"" + base() + "/list/" + escapeHtml(pubkey) + "\"><code>" + escapeHtml(getLabel(pubkey)) + "</code></a>");
                         Long count = counts.get(pubkey);
                         if (count != null) {
                             print(" (" + count + " nanopub" + (count == 1 ? "" : "s") + ")");

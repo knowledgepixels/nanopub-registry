@@ -8,8 +8,11 @@ import io.micrometer.prometheusmetrics.PrometheusMeterRegistry;
 import io.vertx.core.AbstractVerticle;
 import io.vertx.core.Handler;
 import io.vertx.core.Promise;
+import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpServer;
+import io.vertx.core.http.HttpServerOptions;
+import io.vertx.core.http.HttpServerRequest;
 import io.vertx.ext.web.Router;
 import io.vertx.ext.web.RoutingContext;
 import io.vertx.micrometer.PrometheusScrapingHandler;
@@ -31,7 +34,7 @@ import static com.knowledgepixels.registry.RegistryDB.has;
 
 public class MainVerticle extends AbstractVerticle {
 
-    private final Logger logger = LoggerFactory.getLogger(MainVerticle.class);
+    private static final Logger logger = LoggerFactory.getLogger(MainVerticle.class);
 
     /**
      * The folder of registry files this directory serves, if it serves one.
@@ -41,7 +44,7 @@ public class MainVerticle extends AbstractVerticle {
 
     @Override
     public void start(Promise<Void> startPromise) {
-        HttpServer server = vertx.createHttpServer();
+        HttpServer server = vertx.createHttpServer(serverOptions());
         Router router = Router.router(vertx);
         server.requestHandler(router);
 
@@ -94,13 +97,14 @@ public class MainVerticle extends AbstractVerticle {
         final var collector = new MetricsCollector(metricsRegistry, directory);
         metricsRouter.route("/metrics").handler(PrometheusScrapingHandler.create(metricsRegistry));
 
+        final long maxPostBytes = maxPostBytes();
         Handler<RoutingContext> postHandler = c -> {
             logger.info("Received POST {}", c.request().path());
             if (ReadOnlyMode.isEnabled()) {
                 respondReadOnly(c);
                 return;
             }
-            c.request().bodyHandler(bh -> {
+            readBody(c, maxPostBytes, bh -> {
                 String contentType = c.request().getHeader("Content-Type");
                 int bodySize = bh.length();
                 logger.debug("POST content-type={} body-size={} for {}", contentType, bodySize, c.request().remoteAddress());
@@ -286,6 +290,109 @@ public class MainVerticle extends AbstractVerticle {
 
         logger.info("Route registration completed");
 
+    }
+
+    /**
+     * The seconds a connection may stay open without a byte moving in either direction, before
+     * it is closed: REGISTRY_HTTP_IDLE_TIMEOUT, 15 minutes by default; 0 for no limit. Without
+     * one, a client that opens connections and sends nothing holds them for good.
+     * <p>
+     * Not a limit on how long a request or a download takes, only on how long nothing moves,
+     * which includes the time a request waits for its store before the first byte of the
+     * answer. A store may be silent for five minutes before a query is given up
+     * ({@code SparqlRegistryStore.SILENT_ENDPOINT_MS}), and a page waits a minute for a client
+     * that has stopped reading ({@link Page#CLIENT_STALLED_MS}): the default is three times
+     * the longer of these. The file of a store is sent in pieces of 1 MB (Vert.x), and a
+     * piece counts as moved when it has been sent in full, so the default cuts off a download
+     * slower than about 1.2 kB/s.
+     */
+    static int idleTimeoutSeconds() {
+        return Math.max(0, Integer.parseInt(Utils.getEnv("REGISTRY_HTTP_IDLE_TIMEOUT", "900")));
+    }
+
+    /**
+     * The options of the HTTP server that serves the registry.
+     */
+    static HttpServerOptions serverOptions() {
+        return new HttpServerOptions().setIdleTimeout(idleTimeoutSeconds()).setIdleTimeoutUnit(TimeUnit.SECONDS);
+    }
+
+    /**
+     * The largest body of a POST that is read, in bytes: REGISTRY_MAX_POST_BYTES, 5 MB by
+     * default. A nanopublication is at most {@link RegistryDB#MAX_NANOPUB_BYTES} as it is
+     * stored; the default leaves room for the formats that take more bytes for the same
+     * content (TriX, JSON-LD, N-Quads, TriG without prefixes).
+     */
+    static long maxPostBytes() {
+        return Long.parseLong(Utils.getEnv("REGISTRY_MAX_POST_BYTES", "5000000"));
+    }
+
+    /**
+     * Reads the body of a request and hands it on once it is complete, unless it is larger
+     * than a limit: then the request is answered with {@code 413} and nothing is handed on.
+     * A body that declares its length is refused before any of it is read, and one that does
+     * not, as soon as more than the limit has arrived. No more than the limit is ever kept
+     * in memory; before this, a body was kept whole, whatever its size.
+     * <p>
+     * What still arrives of a refused body is read and dropped, as most clients only read the
+     * answer after they have sent all of the body, and get a broken connection instead of the
+     * answer if it is closed on them. That goes on for as many bytes again as the limit, after
+     * which the connection is closed.
+     *
+     * @param c        the request
+     * @param maxBytes the largest body that is read, in bytes
+     * @param handler  what the body is handed on to
+     */
+    static void readBody(RoutingContext c, long maxBytes, Handler<Buffer> handler) {
+        HttpServerRequest request = c.request();
+        Buffer body = Buffer.buffer();
+        // Only touched on the event loop, which calls the handlers of a request one at a time.
+        long[] arrived = {0};
+        boolean[] refused = {false};
+        long declared = -1;
+        try {
+            String contentLength = request.getHeader("Content-Length");
+            declared = contentLength == null ? -1 : Long.parseLong(contentLength.trim());
+        } catch (NumberFormatException ex) {
+            // Not a length: the body is measured as it arrives.
+        }
+        if (declared > maxBytes) {
+            refused[0] = true;
+            respondBodyTooLarge(c, maxBytes);
+        }
+        request.handler(chunk -> {
+            arrived[0] += chunk.length();
+            if (refused[0]) {
+                if (arrived[0] > 2 * maxBytes) {
+                    request.connection().close();
+                }
+            } else if (arrived[0] > maxBytes) {
+                refused[0] = true;
+                respondBodyTooLarge(c, maxBytes);
+            } else {
+                body.appendBuffer(chunk);
+            }
+        });
+        request.endHandler(v -> {
+            if (refused[0]) {
+                // As announced with the answer.
+                request.connection().close();
+            } else {
+                handler.handle(body);
+            }
+        });
+    }
+
+    /**
+     * Answers a request whose body is larger than this registry reads.
+     */
+    static void respondBodyTooLarge(RoutingContext c, long maxBytes) {
+        logger.warn("Refusing {} {} from {}: body larger than {} bytes",
+                c.request().method(), c.request().path(), c.request().remoteAddress(), maxBytes);
+        c.response().setStatusCode(413)
+                .putHeader("Content-Type", "text/plain; charset=utf-8")
+                .putHeader("Connection", "close")
+                .end("Request rejected: its body is larger than the " + maxBytes + " bytes this registry reads for a nanopublication.\n");
     }
 
     /**

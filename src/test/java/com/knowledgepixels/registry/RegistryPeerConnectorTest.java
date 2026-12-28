@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -306,6 +307,9 @@ class RegistryPeerConnectorTest {
             return dir.toUri().toString();
         }
 
+        private static final String PUBKEY_1 = "1".repeat(64);
+        private static final String PUBKEY_2 = "2".repeat(64);
+
         private Document introList(String pubkeyHash) {
             return collection("lists").find(session,
                     new Document("pubkey", pubkeyHash).append("type", NanopubLoader.INTRO_TYPE_HASH)).first();
@@ -313,18 +317,18 @@ class RegistryPeerConnectorTest {
 
         @Test
         void discoverPubkeys_createsEncounteredIntroLists(@TempDir Path dir) throws Exception {
-            String peerUrl = peerServing(dir, "newPubkey123", "newPubkey456");
+            String peerUrl = peerServing(dir, PUBKEY_1, PUBKEY_2);
 
             discoverPubkeys(session, peerUrl);
 
             // Every pubkey the peer knows about becomes a candidate for optional loading.
-            assertEquals(EntryStatus.encountered.getValue(), introList("newPubkey123").getString("status"));
-            assertEquals(EntryStatus.encountered.getValue(), introList("newPubkey456").getString("status"));
+            assertEquals(EntryStatus.encountered.getValue(), introList(PUBKEY_1).getString("status"));
+            assertEquals(EntryStatus.encountered.getValue(), introList(PUBKEY_2).getString("status"));
         }
 
         @Test
         void discoverPubkeys_leavesLoadedPubkeysAlone(@TempDir Path dir) throws Exception {
-            String pubkeyHash = "existingPubkey";
+            String pubkeyHash = PUBKEY_1;
             collection("lists").insertOne(session,
                     new Document("pubkey", pubkeyHash)
                             .append("type", NanopubLoader.INTRO_TYPE_HASH)
@@ -342,7 +346,7 @@ class RegistryPeerConnectorTest {
         @Test
         void discoverPubkeys_repairsListsLeftWithoutAStatus(@TempDir Path dir) throws Exception {
             // Older code left intro lists with no status at all; rediscovery repairs them.
-            String pubkeyHash = "statuslessPubkey";
+            String pubkeyHash = PUBKEY_1;
             collection("lists").insertOne(session,
                     new Document("pubkey", pubkeyHash).append("type", NanopubLoader.INTRO_TYPE_HASH));
             String peerUrl = peerServing(dir, pubkeyHash);
@@ -354,14 +358,66 @@ class RegistryPeerConnectorTest {
 
         @Test
         void discoverPubkeys_isIdempotent(@TempDir Path dir) throws Exception {
-            String peerUrl = peerServing(dir, "racePubkey");
+            String peerUrl = peerServing(dir, PUBKEY_1);
 
             discoverPubkeys(session, peerUrl);
             discoverPubkeys(session, peerUrl);
 
             // Discovery runs on every sync, so a repeat must not duplicate or throw.
             assertEquals(1, collection("lists").countDocuments(session,
-                    new Document("pubkey", "racePubkey").append("type", NanopubLoader.INTRO_TYPE_HASH)));
+                    new Document("pubkey", PUBKEY_1).append("type", NanopubLoader.INTRO_TYPE_HASH)));
+        }
+
+        /**
+         * What a peer lists as its pubkeys is stored, shown on the pages and made a part of
+         * the URLs of requests to the peers. Only what can be the hash of a pubkey is taken:
+         * before, a string with a space in it failed the task that loads the lists, for good.
+         */
+        @Test
+        void discoverPubkeys_takesOnlyHashesOfPubkeys(@TempDir Path dir) throws Exception {
+            Files.writeString(dir.resolve("pubkeys.json"), "[\"not a pubkey\", \"<script>alert(1)</script>\", null, \"$\", \""
+                    + "A".repeat(64) + "\", \"" + "a".repeat(63) + "\", \"" + PUBKEY_1 + "/../x\", \"" + PUBKEY_2 + "\"]");
+
+            discoverPubkeys(session, dir.toUri().toString());
+
+            assertEquals(List.of(PUBKEY_2), collection("lists").find(session).map(d -> d.getString("pubkey")).into(new ArrayList<>()));
+        }
+
+        /**
+         * An entry that is no pubkey hash and is on record already, from before these were
+         * checked, is not set back to be loaded.
+         */
+        @Test
+        void discoverPubkeys_leavesWhatIsNoPubkeyHashAlone(@TempDir Path dir) throws Exception {
+            collection("lists").insertOne(session,
+                    new Document("pubkey", "not a pubkey").append("type", NanopubLoader.INTRO_TYPE_HASH).append("status", "other"));
+            String peerUrl = peerServing(dir, "not a pubkey");
+
+            discoverPubkeys(session, peerUrl);
+
+            assertEquals("other", introList("not a pubkey").getString("status"));
+        }
+
+        @Test
+        void discoverPubkeys_takesNoneOfAListThatIsTooLong(@TempDir Path dir) throws Exception {
+            StringBuilder json = new StringBuilder("[");
+            for (int i = 0; i <= RegistryPeerConnector.MAX_PUBKEYS_PER_PEER; i++) {
+                json.append(i == 0 ? "" : ",").append('"').append(String.format("%064x", i)).append('"');
+            }
+            Files.writeString(dir.resolve("pubkeys.json"), json.append("]"));
+
+            discoverPubkeys(session, dir.toUri().toString());
+
+            assertEquals(0, collection("lists").countDocuments(session));
+        }
+
+        @Test
+        void discoverPubkeys_survivesAnAnswerThatIsNoList(@TempDir Path dir) throws Exception {
+            Files.writeString(dir.resolve("pubkeys.json"), "null");
+
+            discoverPubkeys(session, dir.toUri().toString());
+
+            assertEquals(0, collection("lists").countDocuments(session));
         }
 
         @Test
@@ -421,7 +477,7 @@ class RegistryPeerConnectorTest {
 
         @Test
         void checkPeer_syncsWithAHealthyPeer(@TempDir Path dir) throws Exception {
-            String peerUrl = peerServing(dir, "discoveredPubkey");
+            String peerUrl = peerServing(dir, PUBKEY_1);
             CloseableHttpClient client = mock(CloseableHttpClient.class);
             // Built before stubbing: creating mocks inside a thenReturn argument confuses
             // Mockito's stubbing state machine.
@@ -438,12 +494,12 @@ class RegistryPeerConnectorTest {
             assertNotNull(state);
             assertEquals(777L, state.getLong("setupId"));
             assertEquals(0L, state.getLong("loadCounter"));
-            assertEquals(EntryStatus.encountered.getValue(), introList("discoveredPubkey").getString("status"));
+            assertEquals(EntryStatus.encountered.getValue(), introList(PUBKEY_1).getString("status"));
         }
 
         @Test
         void syncWithPeer_loadsNanopubsAddedSinceTheLastSync(@TempDir Path dir) throws Exception {
-            String peerUrl = peerServing(dir, "discoveredPubkey");
+            String peerUrl = peerServing(dir, PUBKEY_1);
             updatePeerState(session, peerUrl, 123L, 500L);
             Nanopub published = testSuiteNanopub();
 
@@ -464,7 +520,7 @@ class RegistryPeerConnectorTest {
             assertEquals(1, collection(Collection.NANOPUBS.toString()).countDocuments(session),
                     "the nanopub the peer served is stored locally");
             // New data also triggers pubkey discovery.
-            assertEquals(EntryStatus.encountered.getValue(), introList("discoveredPubkey").getString("status"));
+            assertEquals(EntryStatus.encountered.getValue(), introList(PUBKEY_1).getString("status"));
         }
 
         /**
@@ -474,7 +530,7 @@ class RegistryPeerConnectorTest {
          */
         @Test
         void syncWithPeer_takesUnderQuotaEnforcementOnlyWhatAPostWouldGetIn(@TempDir Path dir) throws Exception {
-            String peerUrl = peerServing(dir, "discoveredPubkey");
+            String peerUrl = peerServing(dir, PUBKEY_1);
             updatePeerState(session, peerUrl, 123L, 500L);
             Nanopub published = testSuiteNanopub();
 

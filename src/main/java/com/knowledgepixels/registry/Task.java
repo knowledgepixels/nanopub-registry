@@ -1451,100 +1451,123 @@ public enum Task implements Serializable {
 
             AtomicLong totalLoaded = new AtomicLong(0);
 
+            // The pubkeys whose loading failed in this run. They are passed over until the
+            // next run: one pubkey that cannot be loaded must not fail the task, which would
+            // be run again right away and fail the same way, with the tasks that sync with
+            // the peers waiting behind it.
+            List<String> failed = new ArrayList<>();
+
             // Phase 1: Process encountered intro lists (core loading)
             while (totalLoaded.get() < BATCH_SIZE) {
-                Document di = getOne(s, "lists", new Document("type", INTRO_TYPE_HASH).append("status", encountered.getValue()));
+                Document di = getOne(s, "lists", new Document("type", INTRO_TYPE_HASH).append("status", encountered.getValue())
+                        .append("pubkey", new Document("$nin", failed)));
                 if (di == null) {
                     break;
                 }
 
                 final String pubkeyHash = di.getString("pubkey");
-                Validate.notNull(pubkeyHash);
+                if (!Utils.isPubkeyHash(pubkeyHash)) {
+                    dropListOfNoPubkey(s, di);
+                    continue;
+                }
                 logger.info("Optional core loading: {}", pubkeyHash);
+                try {
+                    String introChecksums = buildChecksumFallbacks(s, pubkeyHash, INTRO_TYPE_HASH);
+                    try (var stream = NanopubLoader.retrieveNanopubsFromPeers(INTRO_TYPE_HASH, pubkeyHash, introChecksums)) {
+                        NanopubLoader.loadStreamInParallel(stream, np -> {
+                            try (ClientSession ws = RegistryDB.getClient().startSession()) {
+                                loadNanopub(ws, np, pubkeyHash, INTRO_TYPE);
+                                totalLoaded.incrementAndGet();
+                            }
+                        });
+                    }
+                    set(s, "lists", di.append("status", loaded.getValue()));
 
-                String introChecksums = buildChecksumFallbacks(s, pubkeyHash, INTRO_TYPE_HASH);
-                try (var stream = NanopubLoader.retrieveNanopubsFromPeers(INTRO_TYPE_HASH, pubkeyHash, introChecksums)) {
-                    NanopubLoader.loadStreamInParallel(stream, np -> {
-                        try (ClientSession ws = RegistryDB.getClient().startSession()) {
-                            loadNanopub(ws, np, pubkeyHash, INTRO_TYPE);
-                            totalLoaded.incrementAndGet();
-                        }
-                    });
-                }
-                set(s, "lists", di.append("status", loaded.getValue()));
+                    String endorseChecksums = buildChecksumFallbacks(s, pubkeyHash, ENDORSE_TYPE_HASH);
+                    try (var stream = NanopubLoader.retrieveNanopubsFromPeers(ENDORSE_TYPE_HASH, pubkeyHash, endorseChecksums)) {
+                        NanopubLoader.loadStreamInParallel(stream, np -> {
+                            try (ClientSession ws = RegistryDB.getClient().startSession()) {
+                                loadNanopub(ws, np, pubkeyHash, ENDORSE_TYPE);
+                                totalLoaded.incrementAndGet();
+                            }
+                        });
+                    }
 
-                String endorseChecksums = buildChecksumFallbacks(s, pubkeyHash, ENDORSE_TYPE_HASH);
-                try (var stream = NanopubLoader.retrieveNanopubsFromPeers(ENDORSE_TYPE_HASH, pubkeyHash, endorseChecksums)) {
-                    NanopubLoader.loadStreamInParallel(stream, np -> {
-                        try (ClientSession ws = RegistryDB.getClient().startSession()) {
-                            loadNanopub(ws, np, pubkeyHash, ENDORSE_TYPE);
-                            totalLoaded.incrementAndGet();
-                        }
-                    });
-                }
+                    Document de = new Document("pubkey", pubkeyHash).append("type", ENDORSE_TYPE_HASH);
+                    if (has(s, "lists", de)) {
+                        set(s, "lists", de.append("status", loaded.getValue()));
+                    } else {
+                        insert(s, "lists", de.append("status", loaded.getValue()));
+                    }
 
-                Document de = new Document("pubkey", pubkeyHash).append("type", ENDORSE_TYPE_HASH);
-                if (has(s, "lists", de)) {
-                    set(s, "lists", de.append("status", loaded.getValue()));
-                } else {
-                    insert(s, "lists", de.append("status", loaded.getValue()));
-                }
-
-                Document df = new Document("pubkey", pubkeyHash).append("type", "$");
-                if (!has(s, "lists", df)) {
-                    insert(s, "lists", df.append("status", encountered.getValue()));
+                    Document df = new Document("pubkey", pubkeyHash).append("type", "$");
+                    if (!has(s, "lists", df)) {
+                        insert(s, "lists", df.append("status", encountered.getValue()));
+                    }
+                } catch (RuntimeException ex) {
+                    logger.warn("Optional core loading of {} failed; passing it over until the next run: {}", pubkeyHash, ex.getMessage(), ex);
+                    failed.add(pubkeyHash);
                 }
             }
 
             // Phase 2: Process encountered full lists (if budget remains)
             while (totalLoaded.get() < BATCH_SIZE) {
-                Document df = getOne(s, "lists", new Document("type", "$").append("status", encountered.getValue()));
+                Document df = getOne(s, "lists", new Document("type", "$").append("status", encountered.getValue())
+                        .append("pubkey", new Document("$nin", failed)));
                 if (df == null) {
                     break;
                 }
 
                 final String pubkeyHash = df.getString("pubkey");
-                logger.info("Optional full loading: {}", pubkeyHash);
-
-                // Load per covered type (or "$" if no restriction) with checksum skip-ahead
-                for (String typeHash : getLoadTypeHashes(s, pubkeyHash)) {
-                    String checksums = buildChecksumFallbacks(s, pubkeyHash, typeHash);
-                    try (var stream = NanopubLoader.retrieveNanopubsFromPeers(typeHash, pubkeyHash, checksums)) {
-                        NanopubLoader.loadStreamInParallel(stream, np -> {
-                            try (ClientSession ws = RegistryDB.getClient().startSession()) {
-                                if (!CoverageFilter.isCovered(ws, np)) {
-                                    return;
-                                }
-                                loadNanopub(ws, np, pubkeyHash, "$");
-                                totalLoaded.incrementAndGet();
-                            }
-                        });
-                    }
+                if (!Utils.isPubkeyHash(pubkeyHash)) {
+                    dropListOfNoPubkey(s, df);
+                    continue;
                 }
-
-                set(s, "lists", df.append("status", loaded.getValue()));
-
-                // Backfill nanopubs stored locally during the transitional period (i.e. before
-                // the $ list was loaded). Such nanopubs were stored in the nanopubs collection by
-                // simpleLoad() but never added to listEntries; add them to the $ list now.
-                logger.info("Backfilling locally stored nanopubs for pubkey: {}", pubkeyHash);
-                try (MongoCursor<Document> npCursor = collection(Collection.NANOPUBS.toString())
-                        .find(s, new Document("pubkey", pubkeyHash)).cursor()) {
-                    while (npCursor.hasNext()) {
-                        String fullId = npCursor.next().getString("fullId");
-                        if (fullId == null) {
-                            continue;
-                        }
-                        try (ClientSession ws = RegistryDB.getClient().startSession()) {
-                            Nanopub np = NanopubLoader.retrieveLocalNanopub(ws, fullId);
-                            if (np != null && CoverageFilter.isCovered(ws, np)) {
-                                loadNanopub(ws, np, pubkeyHash, "$");
-                                totalLoaded.incrementAndGet();
-                            }
-                        } catch (Exception ex) {
-                            logger.info("Error backfilling nanopub {}: {}", fullId, ex.getMessage());
+                logger.info("Optional full loading: {}", pubkeyHash);
+                try {
+                    // Load per covered type (or "$" if no restriction) with checksum skip-ahead
+                    for (String typeHash : getLoadTypeHashes(s, pubkeyHash)) {
+                        String checksums = buildChecksumFallbacks(s, pubkeyHash, typeHash);
+                        try (var stream = NanopubLoader.retrieveNanopubsFromPeers(typeHash, pubkeyHash, checksums)) {
+                            NanopubLoader.loadStreamInParallel(stream, np -> {
+                                try (ClientSession ws = RegistryDB.getClient().startSession()) {
+                                    if (!CoverageFilter.isCovered(ws, np)) {
+                                        return;
+                                    }
+                                    loadNanopub(ws, np, pubkeyHash, "$");
+                                    totalLoaded.incrementAndGet();
+                                }
+                            });
                         }
                     }
+
+                    set(s, "lists", df.append("status", loaded.getValue()));
+
+                    // Backfill nanopubs stored locally during the transitional period (i.e. before
+                    // the $ list was loaded). Such nanopubs were stored in the nanopubs collection by
+                    // simpleLoad() but never added to listEntries; add them to the $ list now.
+                    logger.info("Backfilling locally stored nanopubs for pubkey: {}", pubkeyHash);
+                    try (MongoCursor<Document> npCursor = collection(Collection.NANOPUBS.toString())
+                            .find(s, new Document("pubkey", pubkeyHash)).cursor()) {
+                        while (npCursor.hasNext()) {
+                            String fullId = npCursor.next().getString("fullId");
+                            if (fullId == null) {
+                                continue;
+                            }
+                            try (ClientSession ws = RegistryDB.getClient().startSession()) {
+                                Nanopub np = NanopubLoader.retrieveLocalNanopub(ws, fullId);
+                                if (np != null && CoverageFilter.isCovered(ws, np)) {
+                                    loadNanopub(ws, np, pubkeyHash, "$");
+                                    totalLoaded.incrementAndGet();
+                                }
+                            } catch (Exception ex) {
+                                logger.info("Error backfilling nanopub {}: {}", fullId, ex.getMessage());
+                            }
+                        }
+                    }
+                } catch (RuntimeException ex) {
+                    logger.warn("Optional full loading of {} failed; passing it over until the next run: {}", pubkeyHash, ex.getMessage(), ex);
+                    failed.add(pubkeyHash);
                 }
             }
 
@@ -1687,6 +1710,16 @@ public enum Task implements Serializable {
 
     private Document with(String key, Object value) {
         return asDocument().append(key, value);
+    }
+
+    /**
+     * Removes a list whose pubkey is not the hash of one. Such a list was taken from what a
+     * peer gave as its pubkeys before that was checked. There is no nanopub of it, and no
+     * peer is asked for it: it would be made a part of the request URL as it is.
+     */
+    private static void dropListOfNoPubkey(ClientSession s, Document list) {
+        logger.warn("Removing the list of '{}' (type {}), which is not the hash of a pubkey", list.get("pubkey"), list.get("type"));
+        collection("lists").deleteOne(s, new Document("_id", list.get("_id")));
     }
 
     private static boolean prioritizeAllPubkeys() {
@@ -2196,7 +2229,14 @@ public enum Task implements Serializable {
     private static IntroNanopub getAgentIntro(ClientSession mongoSession, String nanopubId) {
         // Asked for once: an introduction that no peer has yet is passed over for this cycle,
         // and the next cycle asks again.
-        IntroNanopub agentIntro = new IntroNanopub(NanopubLoader.retrieveNanopubOnce(mongoSession, nanopubId));
+        Nanopub nanopub = NanopubLoader.retrieveNanopubOnce(mongoSession, nanopubId);
+        if (!NanopubLoader.hasArtifactCode(nanopub, nanopubId)) {
+            // Checked where it is fetched too. Here once more, as trust is built on it: an
+            // endorsement names one nanopub, and no other may stand in for it.
+            logger.warn("The nanopub retrieved for {} is another one ({}); discarding", nanopubId, nanopub == null ? null : nanopub.getUri());
+            return null;
+        }
+        IntroNanopub agentIntro = new IntroNanopub(nanopub);
         if (agentIntro.getUser() == null) {
             logger.debug("Nanopub {} is not a valid agent intro (no declared user); discarding", nanopubId);
             return null;
@@ -2802,6 +2842,11 @@ public enum Task implements Serializable {
                     nanopub = NanopubLoader.retrieveNanopub(mongoSession, sourceNpId);
                 } catch (RuntimeException ex) {
                     logger.warn("Pubkey {}: listed endorsement {} is neither in the store nor on a peer; skipping it", pubkeyHash, sourceNpId);
+                    continue;
+                }
+                if (!NanopubLoader.hasArtifactCode(nanopub, sourceNpId)) {
+                    // Checked where it is fetched too. Here once more, as trust is built on it.
+                    logger.warn("Pubkey {}: the nanopub retrieved for the listed endorsement {} is another one ({}); skipping it", pubkeyHash, sourceNpId, nanopub.getUri());
                     continue;
                 }
                 for (Statement st : nanopub.getAssertion()) {
