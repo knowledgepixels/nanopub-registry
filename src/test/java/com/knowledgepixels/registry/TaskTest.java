@@ -3,7 +3,9 @@ package com.knowledgepixels.registry;
 import com.knowledgepixels.registry.db.IndexInitializer;
 import com.knowledgepixels.registry.utils.FakeEnv;
 import com.knowledgepixels.registry.utils.TestUtils;
+import com.mongodb.MongoTimeoutException;
 import com.mongodb.client.ClientSession;
+import com.mongodb.client.MongoCollection;
 import com.mongodb.client.model.Sorts;
 import org.bson.Document;
 import org.eclipse.rdf4j.model.IRI;
@@ -2934,6 +2936,75 @@ class TaskTest {
 
         // Nothing rolls back what it wrote before it failed.
         assertEquals(ServerStatus.launching.toString(), getValue(session, Collection.SERVER_INFO.toString(), "status"));
+        assertEquals(List.of(Task.INIT_DB.name()), queuedActions());
+    }
+
+    // ------------------------------------------- the task runner and a database that is away
+
+    /**
+     * A queue that cannot be read, as while the database is away.
+     */
+    @SuppressWarnings("unchecked")
+    private static MongoCollection<Document> unreachableQueue() {
+        MongoCollection<Document> queue = Mockito.mock(MongoCollection.class);
+        Mockito.when(queue.find(any(ClientSession.class)))
+                .thenThrow(new MongoTimeoutException("Timed out while waiting for a server"));
+        return queue;
+    }
+
+    @Test
+    void aStepOfTheRunnerSurvivesAQueueThatCannotBeReadAndWaitsLongerEachTime() throws Exception {
+        bootstrap();
+        clearQueue();
+        MongoCollection<Document> queue = collection(Collection.TASKS.toString());
+        TestUtils.clearStaticFields(Task.class, Map.of("runnerFailures", 0));
+
+        try (ClientSession runnerSession = RegistryDB.getClient().startSession()) {
+            TestUtils.clearStaticFields(Task.class, Map.of("tasksCollection", unreachableQueue()));
+            assertEquals(1000, Task.runnerStep(runnerSession));
+            assertEquals(2000, Task.runnerStep(runnerSession));
+            assertEquals(4000, Task.runnerStep(runnerSession));
+
+            // The database is back: the runner goes on as before, and counts from the start
+            // when it is away the next time.
+            TestUtils.clearStaticFields(Task.class, Map.of("tasksCollection", queue));
+            assertEquals(10, Task.runnerStep(runnerSession));
+            TestUtils.clearStaticFields(Task.class, Map.of("tasksCollection", unreachableQueue()));
+            assertEquals(1000, Task.runnerStep(runnerSession));
+        } finally {
+            TestUtils.clearStaticFields(Task.class, Map.of("tasksCollection", queue, "runnerFailures", 0));
+        }
+    }
+
+    @Test
+    void aStepOfTheRunnerRunsTheTaskThatIsDueOnceTheDatabaseIsBack() throws Exception {
+        bootstrap();
+        clearQueue();
+        MongoCollection<Document> queue = collection(Collection.TASKS.toString());
+        queue.insertOne(session, Task.FINALIZE_TRUST_STATE.asDocument());
+        TestUtils.clearStaticFields(Task.class, Map.of("runnerFailures", 0));
+
+        try (ClientSession runnerSession = RegistryDB.getClient().startSession()) {
+            TestUtils.clearStaticFields(Task.class, Map.of("tasksCollection", unreachableQueue()));
+            assertEquals(1000, Task.runnerStep(runnerSession));
+            assertEquals(List.of(Task.FINALIZE_TRUST_STATE.name()), queuedActions(), "the task stays queued");
+
+            TestUtils.clearStaticFields(Task.class, Map.of("tasksCollection", queue));
+            assertEquals(10, Task.runnerStep(runnerSession));
+        } finally {
+            TestUtils.clearStaticFields(Task.class, Map.of("tasksCollection", queue, "runnerFailures", 0));
+        }
+
+        assertEquals(List.of(Task.RELEASE_DATA.name()), queuedActions(), "the task has run and queued its successor");
+    }
+
+    @Test
+    void gettingTheRunnerReadyTwiceSchedulesTheInitializationOnce() {
+        clearQueue();
+
+        Task.prepareTaskRunner(session);
+        Task.prepareTaskRunner(session);
+
         assertEquals(List.of(Task.INIT_DB.name()), queuedActions());
     }
 

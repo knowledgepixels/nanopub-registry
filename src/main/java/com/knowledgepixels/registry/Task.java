@@ -2051,37 +2051,113 @@ public enum Task implements Serializable {
                 queued.size(), queued.getFirst().getString("action"), removed);
     }
 
+    private static int runnerFailures;
+
     /**
      * The super important base entry point!
+     *
+     * <p>
+     * Runs for as long as the registry does. Whatever goes wrong, it tries again after a
+     * pause: the database can be away for a while at any time (a restart, a full disk), and a
+     * registry whose task runner has ended goes on answering requests as if nothing had
+     * happened, but loads and updates nothing any more.
      */
     static void runTasks() {
-        try (ClientSession s = RegistryDB.getClient().startSession()) {
-            if (!RegistryDB.isInitialized(s)) {
-                schedule(s, INIT_DB); // does not yet execute, only schedules
-            } else {
-                DataRepair.runIfNeeded(s);
-                recoverInterruptedCycle(s);
-                dropDuplicateLoadingLoops(s);
+        while (true) {
+            try (ClientSession s = RegistryDB.getClient().startSession()) {
+                prepareTaskRunner(s);
+                logger.info("Task runner started");
+                while (true) {
+                    pause(runnerStep(s));
+                }
+            } catch (RuntimeException ex) {
+                // Not from a step, which reports its own failures: getting ready has failed,
+                // most likely because the database cannot be reached yet.
+                pause(runnerFailed("get ready", ex));
             }
+        }
+    }
 
-            logger.info("Task runner started");
-            while (true) {
-                FindIterable<Document> taskResult = tasksCollection.find(s).sort(ascending("not-before"));
-                Document taskDoc = taskResult.first();
-                long sleepTime = 10;
-                if (taskDoc != null && taskDoc.getLong("not-before") < System.currentTimeMillis()) {
-                    Task task = valueOf(taskDoc.getString("action"));
-                    Object taskId = taskDoc.getOrDefault("_id", null);
-                    logger.info("Picked task to run: {} (docId={})", task.name(), taskId);
-                    sleepTime = runQueuedTask(s, task, taskDoc);
-                }
-                try {
-                    Thread.sleep(sleepTime);
-                } catch (InterruptedException ex) {
-                    // ignore
-                    logger.debug("Task runner sleep interrupted");
-                }
+    /**
+     * Brings the queue into a state the task runner can start from: schedules the
+     * initialization on a new database, and on an existing one repairs what needs it and
+     * picks up a cycle that was interrupted. Safe to run again if it has failed partway.
+     *
+     * @param s the task runner's session
+     */
+    static void prepareTaskRunner(ClientSession s) {
+        if (!RegistryDB.isInitialized(s)) {
+            // Does not yet execute, only schedules; and not a second time if this runs again.
+            scheduleUnlessQueued(s, INIT_DB.asDocument());
+        } else {
+            DataRepair.runIfNeeded(s);
+            recoverInterruptedCycle(s);
+            dropDuplicateLoadingLoops(s);
+        }
+    }
+
+    /**
+     * One step of the task runner: picks the next task that is due, if any, and runs it. It
+     * never throws. If the queue cannot be read or the task cannot be started, which is what
+     * happens while the database is away, the failure is logged and the step says how long
+     * to wait before the next one.
+     *
+     * @param s the task runner's session
+     * @return how long to wait before the next step, in milliseconds
+     */
+    static long runnerStep(ClientSession s) {
+        try {
+            long sleepTime = runNextTask(s);
+            if (runnerFailures > 0) {
+                logger.info("Task runner is running again, after {} failed attempt(s)", runnerFailures);
+                runnerFailures = 0;
             }
+            return sleepTime;
+        } catch (RuntimeException ex) {
+            return runnerFailed("pick or run the next task", ex);
+        }
+    }
+
+    /**
+     * Picks the next task that is due from the queue, if any, and runs it.
+     *
+     * @param s the task runner's session
+     * @return how long to wait before picking the next task, in milliseconds
+     */
+    static long runNextTask(ClientSession s) {
+        FindIterable<Document> taskResult = tasksCollection.find(s).sort(ascending("not-before"));
+        Document taskDoc = taskResult.first();
+        long sleepTime = 10;
+        if (taskDoc != null && taskDoc.getLong("not-before") < System.currentTimeMillis()) {
+            Task task = valueOf(taskDoc.getString("action"));
+            Object taskId = taskDoc.getOrDefault("_id", null);
+            logger.info("Picked task to run: {} (docId={})", task.name(), taskId);
+            sleepTime = runQueuedTask(s, task, taskDoc);
+        }
+        return sleepTime;
+    }
+
+    /**
+     * Records a failure of the task runner and says how long to wait before trying again.
+     *
+     * @param what what the runner was trying to do
+     * @param ex   what went wrong
+     * @return how long to wait, in milliseconds
+     */
+    private static long runnerFailed(String what, RuntimeException ex) {
+        runnerFailures++;
+        long delay = RegistryDB.retryDelayMs(runnerFailures);
+        logger.error("Task runner could not {} (failure {} in a row): {}; trying again in {} ms",
+                what, runnerFailures, ex.getMessage(), delay, ex);
+        return delay;
+    }
+
+    private static void pause(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ex) {
+            // ignore
+            logger.debug("Task runner sleep interrupted");
         }
     }
 
