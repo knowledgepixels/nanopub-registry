@@ -1,3 +1,13 @@
+## [1.23.7](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.6...nanopub-registry-1.23.7) (2026-12-29)
+
+### Bug Fixes
+
+* keep running tasks after the database has been away ([77d7d49](https://github.com/knowledgepixels/nanopub-registry/commit/77d7d49755db25cc273bb8388519a87dccaed896))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([04213dd](https://github.com/knowledgepixels/nanopub-registry/commit/04213dd7777594bdb6b65a8e7a258fc26bdceb78))
+
 ## [1.23.6](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.5...nanopub-registry-1.23.6) (2026-12-28)
 
 ### Bug Fixes
