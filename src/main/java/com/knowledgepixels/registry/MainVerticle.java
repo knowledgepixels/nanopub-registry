@@ -244,14 +244,27 @@ public class MainVerticle extends AbstractVerticle {
                 RegistryStores.set(SparqlRegistryStore.forEndpoint(ReadOnlyMode.sparqlUrl()));
             } else {
                 logger.info("Starting DB initialization...");
-                RegistryDB.init();
-                RegistryStores.set(new MongoRegistryStore());
-
-                new Thread(Task::runTasks).start();
+                // On the thread that goes on to run the tasks, and not on this worker: if
+                // the database is away, the initialization keeps trying for as long as it
+                // takes.
+                new Thread(() -> {
+                    RegistryDB.initUntilDone();
+                    RegistryStores.set(new MongoRegistryStore());
+                    logger.info("DB initialization finished");
+                    Task.runTasks();
+                }).start();
+                return Boolean.TRUE;
             }
 
             return null;
-        }).onComplete(res -> logger.info("DB initialization finished"));
+        }).onComplete(res -> {
+            if (res.failed()) {
+                logger.error("Initialization failed: {}", res.cause().getMessage(), res.cause());
+            } else if (res.result() == null) {
+                // With a database, this is said once the database is there.
+                logger.info("DB initialization finished");
+            }
+        });
 
         // Periodic metrics update
         vertx.setPeriodic(1000, id -> collector.updateMetrics());

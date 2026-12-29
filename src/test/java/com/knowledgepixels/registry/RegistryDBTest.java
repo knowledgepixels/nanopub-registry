@@ -2,12 +2,15 @@ package com.knowledgepixels.registry;
 
 import com.knowledgepixels.registry.utils.FakeEnv;
 import com.knowledgepixels.registry.utils.TestUtils;
+import com.mongodb.MongoTimeoutException;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
+import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoCursor;
 import com.mongodb.client.MongoDatabase;
 import org.bson.Document;
+import org.bson.conversions.Bson;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
@@ -19,6 +22,7 @@ import org.nanopub.Nanopub;
 import org.nanopub.NanopubCreator;
 import org.nanopub.NanopubImpl;
 import org.nanopub.testsuite.NanopubTestSuite;
+import org.mockito.AdditionalAnswers;
 import org.nanopub.vocabulary.NPX;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -29,9 +33,13 @@ import net.trustyuri.TrustyUriUtils;
 import java.io.File;
 import java.io.IOException;
 import java.util.Calendar;
+import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -92,6 +100,60 @@ class RegistryDBTest {
         MongoClient firstClient = RegistryDB.getClient();
         RegistryDB.init();
         assertSame(firstClient, RegistryDB.getClient());
+    }
+
+    /**
+     * Puts a client for the test database in place, as a first attempt of {@link RegistryDB#init()}
+     * leaves it, with a database whose first command fails as if the server could not be reached.
+     */
+    private MongoClient clientWhoseFirstCommandFails() {
+        MongoClient client = MongoClients.create("mongodb://" + mongoDBContainer.getHost() + ":" + mongoDBContainer.getFirstMappedPort());
+        MongoDatabase realDb = client.getDatabase("nanopubRegistry");
+        MongoDatabase db = mock(MongoDatabase.class, AdditionalAnswers.delegatesTo(realDb));
+        doThrow(new MongoTimeoutException("Timed out while waiting for a server"))
+                .doAnswer(invocation -> realDb.runCommand((Bson) invocation.getArgument(0)))
+                .when(db).runCommand(any(Bson.class));
+        TestUtils.clearStaticFields(RegistryDB.class, Map.of("mongoClient", client, "mongoDB", db, "setUpDone", false));
+        return client;
+    }
+
+    /**
+     * The counter that the last step of {@link RegistryDB#init()} writes, or null if it has not.
+     */
+    private static Document nanopubCounter(MongoClient client) {
+        return client.getDatabase("nanopubRegistry").getCollection("counters").find(new Document("_id", "nanopubs")).first();
+    }
+
+    @Test
+    void initThatFailedCanBeCalledAgainAndThenFinishes() {
+        MongoClient client = clientWhoseFirstCommandFails();
+
+        assertThrows(MongoTimeoutException.class, RegistryDB::init);
+        assertNull(nanopubCounter(client), "nothing is set up yet");
+
+        RegistryDB.init();
+        assertSame(client, RegistryDB.getClient(), "the client of the first attempt is kept");
+        assertNotNull(nanopubCounter(client), "the rest of the setup has run");
+    }
+
+    @Test
+    void initUntilDoneTriesAgainAfterAFailure() {
+        MongoClient client = clientWhoseFirstCommandFails();
+
+        RegistryDB.initUntilDone();
+
+        assertSame(client, RegistryDB.getClient());
+        assertNotNull(nanopubCounter(client));
+    }
+
+    @Test
+    void theWaitAfterAFailureDoublesUpToALimit() {
+        assertEquals(1000, RegistryDB.retryDelayMs(1));
+        assertEquals(2000, RegistryDB.retryDelayMs(2));
+        assertEquals(16_000, RegistryDB.retryDelayMs(5));
+        assertEquals(30_000, RegistryDB.retryDelayMs(6));
+        assertEquals(30_000, RegistryDB.retryDelayMs(1000));
+        assertEquals(1000, RegistryDB.retryDelayMs(0));
     }
 
     @Test

@@ -146,18 +146,73 @@ public class RegistryDB {
     }
 
     /**
+     * How long to wait before trying again after a failure to reach the database, at first and
+     * at most. The wait doubles with every failure in a row.
+     */
+    static final long RETRY_MIN_MS = 1000;
+    static final long RETRY_MAX_MS = 30_000;
+
+    /**
+     * Whether {@link #init()} has got to its end with the current client. Creating the client
+     * connects to nothing, so it succeeds whether or not the database is there; the rest of
+     * the initialization does not, and has to be done again if it failed.
+     */
+    private static volatile boolean setUpDone;
+
+    /**
+     * How long to wait after the given number of failures in a row to reach the database.
+     *
+     * @param failures the number of failures in a row, at least 1
+     * @return the wait in milliseconds, between {@link #RETRY_MIN_MS} and {@link #RETRY_MAX_MS}
+     */
+    static long retryDelayMs(int failures) {
+        int doublings = Math.min(Math.max(failures, 1) - 1, 16);
+        return Math.min(RETRY_MAX_MS, RETRY_MIN_MS << doublings);
+    }
+
+    /**
+     * Initializes the database as {@link #init()} does, and tries again for as long as it
+     * takes. A registry that starts while its database is away (both restarting, or the
+     * database out of disk space) would otherwise come up without ever running a task, and
+     * stay like that when the database is back.
+     */
+    public static void initUntilDone() {
+        int failures = 0;
+        while (true) {
+            try {
+                init();
+                return;
+            } catch (RuntimeException ex) {
+                failures++;
+                long delay = retryDelayMs(failures);
+                logger.error("Could not initialize the database (failure {} in a row): {}; trying again in {} ms",
+                        failures, ex.getMessage(), delay, ex);
+                try {
+                    Thread.sleep(delay);
+                } catch (InterruptedException ie) {
+                    logger.debug("Sleep before the next attempt to initialize the database interrupted");
+                }
+            }
+        }
+    }
+
+    /**
      * Initializes the MongoDB connection and sets up collections and indexes if not already initialized.
+     * If it fails, it can be called again, and then does what it had not got to.
      */
     public static void init() {
-        if (mongoClient != null) {
+        if (mongoClient != null && setUpDone) {
             logger.info("RegistryDB already initialized (database: {})", REGISTRY_DB_NAME);
             return;
         }
         final String REGISTRY_DB_HOST = Utils.getEnv("REGISTRY_DB_HOST", "mongodb");
         final int REGISTRY_DB_PORT = Integer.parseInt(Utils.getEnv("REGISTRY_DB_PORT", String.valueOf(ServerAddress.defaultPort())));
-        logger.info("Initializing RegistryDB connection to database '{}' at {}:{}", REGISTRY_DB_NAME, REGISTRY_DB_HOST, REGISTRY_DB_PORT);
-        mongoClient = MongoClients.create("mongodb://" + REGISTRY_DB_HOST + ":" + REGISTRY_DB_PORT);
-        mongoDB = mongoClient.getDatabase(REGISTRY_DB_NAME);
+        if (mongoClient == null) {
+            setUpDone = false;
+            logger.info("Initializing RegistryDB connection to database '{}' at {}:{}", REGISTRY_DB_NAME, REGISTRY_DB_HOST, REGISTRY_DB_PORT);
+            mongoClient = MongoClients.create("mongodb://" + REGISTRY_DB_HOST + ":" + REGISTRY_DB_PORT);
+            mongoDB = mongoClient.getDatabase(REGISTRY_DB_NAME);
+        }
         transactionsSupported = checkTransactionSupport(REGISTRY_DB_HOST, REGISTRY_DB_PORT);
 
         try (ClientSession mongoSession = mongoClient.startSession()) {
@@ -170,6 +225,7 @@ public class RegistryDB {
             }
             initCounter(mongoSession);
         }
+        setUpDone = true;
     }
 
     /**
