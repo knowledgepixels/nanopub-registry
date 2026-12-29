@@ -1,3 +1,13 @@
+## [1.23.8](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.7...nanopub-registry-1.23.8) (2026-12-29)
+
+### Bug Fixes
+
+* accept a signature literal in one form only ([0da7a77](https://github.com/knowledgepixels/nanopub-registry/commit/0da7a7754bb0ea1fd36985380c450e7994e8c31d))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([ed9a96d](https://github.com/knowledgepixels/nanopub-registry/commit/ed9a96d3d3b12ab57909b6cab3d1b7d7366218cc))
+
 ## [1.23.7](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.6...nanopub-registry-1.23.7) (2026-12-29)
 
 ### Bug Fixes
