@@ -4,9 +4,13 @@ import com.knowledgepixels.registry.utils.FakeEnv;
 import com.knowledgepixels.registry.utils.TestUtils;
 import com.mongodb.client.ClientSession;
 import net.trustyuri.TrustyUriUtils;
+import net.trustyuri.rdf.RdfHasher;
+import net.trustyuri.rdf.RdfPreprocessor;
 import org.bson.Document;
 import org.bson.types.Binary;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.rio.RDFFormat;
 import org.junit.jupiter.api.AfterEach;
@@ -15,6 +19,7 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.nanopub.Nanopub;
 import org.nanopub.NanopubCreator;
 import org.nanopub.NanopubImpl;
@@ -22,17 +27,21 @@ import org.nanopub.NanopubUtils;
 import org.nanopub.extra.security.MalformedCryptoElementException;
 import org.nanopub.extra.security.SignatureUtils;
 import org.nanopub.testsuite.NanopubTestSuite;
+import org.nanopub.trusty.TrustyNanopubUtils;
+import org.nanopub.vocabulary.NPX;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -1606,6 +1615,55 @@ class RegistryDBLoadNanopubTest {
 
             assertFalse(RegistryDB.loadNanopub(session, nanopub));
             assertNull(nanopubDoc(UNSIGNED_AC));
+        }
+
+        /**
+         * The same nanopub with its signature literal in another form, under the trusty URI of
+         * that content. The bytes of the signature stay the same.
+         */
+        private static Nanopub withSignatureLiteral(Nanopub nanopub, Function<String, Literal> form) throws Exception {
+            String code = TrustyUriUtils.getArtifactCode(nanopub.getUri().stringValue());
+            List<Statement> statements = new ArrayList<>();
+            for (Statement st : NanopubUtils.getStatements(nanopub)) {
+                if (st.getPredicate().equals(NPX.HAS_SIGNATURE)) {
+                    st = SimpleValueFactory.getInstance().createStatement(st.getSubject(), st.getPredicate(),
+                            form.apply(st.getObject().stringValue()), st.getContext());
+                }
+                statements.add(st);
+            }
+            String newCode = RdfHasher.makeArtifactCode(RdfPreprocessor.run(statements, code)).toString();
+            String trig = NanopubUtils.writeToString(new NanopubImpl(statements), RDFFormat.TRIG);
+            return new NanopubImpl(trig.replace(code, newCode), RDFFormat.TRIG);
+        }
+
+        @Test
+        void readsTheSignatureAsItWasWritten() throws Exception {
+            Nanopub nanopub = withSignatureLiteral(testSuiteNanopub(SIMPLE1_AC), SimpleValueFactory.getInstance()::createLiteral);
+
+            assertEquals(SIMPLE1_AC, TrustyUriUtils.getArtifactCode(nanopub.getUri().stringValue()));
+            assertNotNull(RegistryDB.getPubkey(nanopub));
+        }
+
+        @Test
+        void doesNotLoadANanopubWithItsSignatureInAnotherForm() throws Exception {
+            // The signature does not cover its own statement, so it is accepted in one form only:
+            // a plain string in canonical Base64.
+            SimpleValueFactory vf = SimpleValueFactory.getInstance();
+            List<Function<String, Literal>> forms = List.of(
+                    label -> vf.createLiteral(label, "en"),
+                    label -> vf.createLiteral(label, XSD.TOKEN),
+                    label -> vf.createLiteral(label.substring(0, 10) + " " + label.substring(10)));
+            for (Function<String, Literal> form : forms) {
+                Nanopub nanopub = withSignatureLiteral(testSuiteNanopub(SIMPLE1_AC), form);
+                String code = TrustyUriUtils.getArtifactCode(nanopub.getUri().stringValue());
+                assertNotEquals(SIMPLE1_AC, code);
+                assertTrue(TrustyNanopubUtils.isValidTrustyNanopub(nanopub),
+                        "the trusty URI has to be right, otherwise this test would pass for the wrong reason");
+
+                assertNull(RegistryDB.getPubkey(nanopub));
+                assertFalse(RegistryDB.loadNanopub(session, nanopub));
+                assertNull(nanopubDoc(code));
+            }
         }
     }
 
