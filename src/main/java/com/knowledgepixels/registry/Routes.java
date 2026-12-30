@@ -4,6 +4,7 @@ import com.knowledgepixels.registry.store.RegistryReader;
 import com.knowledgepixels.registry.store.RegistryStore;
 import com.knowledgepixels.registry.store.RegistryStores;
 import io.vertx.core.Handler;
+import io.vertx.core.MultiMap;
 import io.vertx.core.Vertx;
 import io.vertx.core.WorkerExecutor;
 import io.vertx.core.http.HttpMethod;
@@ -12,6 +13,9 @@ import io.vertx.ext.web.RoutingContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.LinkedHashSet;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -64,8 +68,9 @@ public final class Routes {
     /**
      * Has every answer carry the headers that keep a browser from running what is not a page
      * of this registry: none is taken for another type than the one it is sent as, and the
-     * HTML ones come with {@link #CONTENT_SECURITY_POLICY}. Registered before any other route,
-     * and for all methods.
+     * HTML ones come with {@link #CONTENT_SECURITY_POLICY}. Every answer also names its status
+     * headers for pages of other origins ({@link #exposeStatusHeaders}). Registered before any
+     * other route, and for all methods.
      */
     static void registerSecurityHeaders(Router router) {
         router.route().handler(c -> {
@@ -78,9 +83,47 @@ public final class Routes {
                 if (contentType != null && contentType.toLowerCase().startsWith(Utils.TYPE_HTML)) {
                     c.response().putHeader("Content-Security-Policy", CONTENT_SECURITY_POLICY);
                 }
+                exposeStatusHeaders(c.response().headers());
             });
             c.next();
         });
+    }
+
+    /**
+     * The start of the name of every header in which a registry reports about itself.
+     */
+    static final String STATUS_HEADER_PREFIX = "Nanopub-Registry-";
+
+    private static final String EXPOSE_HEADERS = "Access-Control-Expose-Headers";
+
+    /**
+     * Names the status headers of an answer in {@code Access-Control-Expose-Headers}. A
+     * browser lets a page of another origin read a response header only if it is named
+     * there, so without this a client that runs in a browser cannot see the status of the
+     * registry it talks to. Names that are listed already are kept.
+     *
+     * @param headers the headers of the answer, as they are about to be sent
+     */
+    static void exposeStatusHeaders(MultiMap headers) {
+        Set<String> exposed = new LinkedHashSet<>();
+        for (String listed : headers.getAll(EXPOSE_HEADERS)) {
+            for (String name : listed.split(",")) {
+                if (!name.isBlank()) {
+                    exposed.add(name.trim());
+                }
+            }
+        }
+        // In the order of their names, so that the list is the same on every answer.
+        Set<String> status = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        for (String name : headers.names()) {
+            if (name.regionMatches(true, 0, STATUS_HEADER_PREFIX, 0, STATUS_HEADER_PREFIX.length())) {
+                status.add(name);
+            }
+        }
+        exposed.addAll(status);
+        if (!exposed.isEmpty()) {
+            headers.set(EXPOSE_HEADERS, String.join(", ", exposed));
+        }
     }
 
     /**

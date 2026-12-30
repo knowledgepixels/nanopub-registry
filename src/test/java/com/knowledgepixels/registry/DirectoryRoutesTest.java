@@ -394,6 +394,25 @@ class DirectoryRoutesTest {
     }
 
     /**
+     * A client that runs in a browser, on a page of another origin, can read a response
+     * header only if the answer names it: every status header is named, on the answers of the
+     * directory and on those of its stores.
+     */
+    @Test
+    void everyStatusHeaderIsNamedForPagesOfOtherOrigins() throws Exception {
+        for (String path : List.of("/", "/.json", "/np/" + ac(inA), "/r/a/", "/r/a/list.json", "/r/a/np/" + ac(inA) + ".trig")) {
+            HttpResponse<String> answer = get(path, "Origin", "https://example.org");
+            String listed = header(answer, "Access-Control-Expose-Headers");
+            assertNotNull(listed, path + " (" + answer.statusCode() + ")");
+            List<String> exposed = List.of(listed.toLowerCase().split(", "));
+            List<String> status = answer.headers().map().keySet().stream()
+                    .map(String::toLowerCase).filter(name -> name.startsWith("nanopub-registry-")).toList();
+            assertTrue(status.contains("nanopub-registry-status"), path + ": " + status);
+            assertTrue(exposed.containsAll(status), path + ": " + status + " not all in " + exposed);
+        }
+    }
+
+    /**
      * A client that runs in a browser, on a page of another origin, may read the file and
      * its parts: the answers say so, and so does the answer to what a browser asks first.
      */
