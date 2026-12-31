@@ -199,7 +199,29 @@ public abstract class Page {
         String out = pending.toString();
         pending.setLength(0);
         response.write(out);
+        // In characters, of which each is a byte at least.
+        pace().wrote(out.length());
         waitForClient(response);
+    }
+
+    /**
+     * How fast the client of this page has to read it.
+     */
+    private ClientPace pace;
+
+    private ClientPace pace() {
+        if (pace == null) {
+            pace = ClientPace.fromEnvironment();
+        }
+        return pace;
+    }
+
+    /**
+     * Sets how fast the client of this page has to read it, in place of what the environment
+     * sets.
+     */
+    void setPace(ClientPace pace) {
+        this.pace = pace;
     }
 
     /**
@@ -299,6 +321,7 @@ public abstract class Page {
                 }
                 response.write(Buffer.buffer(Arrays.copyOf(piece, filled)));
                 bytesWritten += filled;
+                pace().wrote(filled);
                 filled = 0;
                 waitForClient(response);
             }
@@ -340,17 +363,20 @@ public abstract class Page {
      * kept in memory: without this, a listing of 70 MB for a slow client is 70 MB of memory,
      * and a few of them are all there is. Not on the event loop, which must not wait.
      *
-     * @throws ClientGone if the client closes the connection, or reads nothing for
-     *                    {@link #CLIENT_STALLED_MS}
+     * @throws ClientGone if the client closes the connection, reads nothing for
+     *                    {@link #CLIENT_STALLED_MS}, or reads more slowly than it has to
+     *                    ({@link ClientPace})
      */
     private void waitForClient(HttpServerResponse response) {
         if (!response.writeQueueFull() || Context.isOnEventLoopThread()) {
             return;
         }
+        ClientPace pace = pace();
         long deadline = System.currentTimeMillis() + CLIENT_STALLED_MS;
         // Mostly the event loop has only not got to the last writes yet, which takes it
         // microseconds: the first looks are close together, the later ones are not.
         long pauseNanos = 50_000;
+        long last = System.nanoTime();
         while (response.writeQueueFull()) {
             if (response.closed()) {
                 throw new ClientGone("the client has closed the connection");
@@ -359,6 +385,12 @@ public abstract class Page {
                 throw abandon("the client has read nothing for " + CLIENT_STALLED_MS / 1000 + "s");
             }
             LockSupport.parkNanos(pauseNanos);
+            long now = System.nanoTime();
+            if (pace.waited(System.currentTimeMillis(), now - last)) {
+                throw abandon("the client has read less than " + pace.minBytesPerSecond() + " bytes a second for "
+                        + pace.windowMs() / 1000 + "s");
+            }
+            last = now;
             pauseNanos = Math.min(pauseNanos * 2, 5_000_000);
         }
     }

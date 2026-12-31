@@ -141,6 +141,36 @@ class PageOutputTest {
     }
 
     /**
+     * A client that takes a little every now and then is not gone, and holds the thread that
+     * writes for it all the same. It is given up once it has read too little for a stretch,
+     * and the response is not ended, so that it does not take the part for the whole.
+     */
+    @Test
+    void aClientThatReadsTooSlowlyIsGivenUp() {
+        try (MockedStatic<RegistryDB> dbMock = mockStatic(RegistryDB.class)) {
+            PageMocks.Db db = PageMocks.mockDb(dbMock);
+            PageMocks.MockContext ctx = PageMocks.context("/nanopubs.json");
+            io.vertx.core.http.HttpConnection connection = org.mockito.Mockito.mock(io.vertx.core.http.HttpConnection.class);
+            when(ctx.request.connection()).thenReturn(connection);
+            // Behind, and stays behind.
+            when(ctx.response.writeQueueFull()).thenReturn(true);
+
+            Page p = page(db, ctx);
+            p.setPace(new ClientPace(8192, 100));
+            p.print("a");
+            long start = System.currentTimeMillis();
+            Page.ClientGone gone = assertThrows(Page.ClientGone.class, p::flush);
+            long waited = System.currentTimeMillis() - start;
+
+            assertTrue(gone.getMessage().contains("less than 8192 bytes a second"), gone.getMessage());
+            assertTrue(waited >= 100 && waited < 10_000, "given up after " + waited + " ms");
+            verify(connection).close();
+            Page.end(p, ctx.context);
+            verify(ctx.response, never()).end();
+        }
+    }
+
+    /**
      * What is not printed goes to the response through a stream of bytes, in the same pieces.
      */
     @Test

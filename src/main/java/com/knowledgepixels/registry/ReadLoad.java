@@ -18,8 +18,10 @@ import java.util.Map;
  * while listings of it are under way. A request above a limit is refused at once, with a 503,
  * and not queued: the client is told in milliseconds and can ask another registry.
  * <p>
- * By default the limits apply to the stores of a directory only. A registry on its own has
- * one store and no limit unless one is set: there is nothing to keep its threads free for.
+ * A registry on its own has one store, and so no limit on its requests unless one is set. Its
+ * listings are by default given half of the threads ({@link #registryListings}): a listing
+ * of all its nanopubs takes a thread for as long as the client takes to read it, and with no
+ * limit, as many of them as there are threads keep every single nanopub from being fetched.
  */
 final class ReadLoad {
 
@@ -89,7 +91,17 @@ final class ReadLoad {
     static ReadLoad fromEnvironment(boolean directory) {
         return new ReadLoad(
                 envInt(REQUESTS_ENV, directory ? DEFAULT_DIRECTORY_REQUESTS : 0),
-                envInt(LISTINGS_ENV, directory ? DEFAULT_DIRECTORY_LISTINGS : 0));
+                envInt(LISTINGS_ENV, directory ? DEFAULT_DIRECTORY_LISTINGS : registryListings(threads())));
+    }
+
+    /**
+     * The listings a registry on its own may be serving at a time by default: half of the
+     * threads that serve read requests, so that the other half is there for everything else.
+     *
+     * @param threads the number of threads that serve read requests
+     */
+    static int registryListings(int threads) {
+        return Math.max(1, threads / 2);
     }
 
     /**

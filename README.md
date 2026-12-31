@@ -43,6 +43,23 @@ If that proxy rate-limits publishing, make it answer `429` with a `Retry-After` 
 `503` (`limit_req_status 429;`). Publishing clients back off and retry on `429`, while a `503` reads as "this registry
 is down, try another one" — which makes a throttled bulk publish fail instead of slowing down.
 
+### Listings do not hold up single nanopubs
+
+Read requests are served by 20 threads (`REGISTRY_READ_THREADS`). A request holds one of them until its answer is
+written, and a listing of all nanopubs of a registry is hundreds of megabytes, written no faster than its client
+reads it. So that listings do not hold all the threads, at most half of them serve listings at a time
+(`REGISTRY_READ_MAX_LISTINGS_PER_STORE`, 10 by default): the paths under `nanopubs`, `list`, `pubkeys`, `agents`,
+`agentAccounts` and `debug`. A listing above the limit is answered at once with `503` and a `Retry-After` header,
+and is not queued. A single nanopub, a single agent, the trust state and the registry's own page are not limited.
+`0` switches the limit off.
+
+A client is given up if it reads nothing of an answer for a minute, or reads less than 8192 bytes a second
+(`REGISTRY_READ_MIN_BYTES_PER_SECOND`, `0` for no such limit) over a minute in which the registry mostly waited
+for it. Its connection is closed without the answer being ended, so that it does not take a part for the whole. A
+listing of nanopubs can be taken up again where it broke off, with `afterCounter` or `afterChecksums`.
+
+These limits are for all clients together. Limits for each client, by its address, are the reverse proxy's to set.
+
 ## Read-only Instance from a Static File
 
 A registry can also serve a fixed set of nanopublications without MongoDB: the nanopubs, their lists and the
@@ -166,9 +183,10 @@ Read requests are served by 20 threads (`REGISTRY_READ_THREADS`), on any registr
 for as long as its store takes to answer, and a full listing of a large store takes minutes. So that a few such
 listings, or a store that has stopped answering, do not hold all of them, each store of a directory serves at
 most 6 requests at a time (`REGISTRY_READ_MAX_PER_STORE`), of which at most 3 are listings
-(`REGISTRY_READ_MAX_LISTINGS_PER_STORE`; the paths under `agent`, `nanopubs`, `list` and `pubkeys`). A request
-above a limit is answered at once with `503` and a `Retry-After` header, and is not queued. `0` switches a limit
-off. A registry that is no directory has one store and no limits unless they are set.
+(`REGISTRY_READ_MAX_LISTINGS_PER_STORE`; the paths under `nanopubs`, `list`, `pubkeys`, `agents`, `agentAccounts`
+and `debug`). A request above a limit is answered at once with `503` and a `Retry-After` header, and is not queued.
+`0` switches a limit off. A registry that is no directory has one store, and only the limit on its listings
+described [above](#listings-do-not-hold-up-single-nanopubs).
 
 A query to a store's endpoint is given up when the endpoint sends nothing for 5 minutes. That is RDF4J's
 `org.eclipse.rdf4j.client.sparql.http.socketTimeout`, in milliseconds, and a value given as a Java system
