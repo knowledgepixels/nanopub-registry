@@ -1,3 +1,14 @@
+## [1.23.9](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.8...nanopub-registry-1.23.9) (2026-12-31)
+
+### Bug Fixes
+
+* keep listings from holding all read threads of a registry ([cc66d66](https://github.com/knowledgepixels/nanopub-registry/commit/cc66d66898d582a32eb2b0f8a54fd107a058b7f8))
+* let pages from other origins read the status headers ([f6bfac2](https://github.com/knowledgepixels/nanopub-registry/commit/f6bfac20dbe5317b92c8cdcc82f61f6bcd084ce3))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([1807690](https://github.com/knowledgepixels/nanopub-registry/commit/18076901805c2be66762ce59e7fca4bb77101fbe))
+
 ## [1.23.8](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.7...nanopub-registry-1.23.8) (2026-12-29)
 
 ### Bug Fixes
