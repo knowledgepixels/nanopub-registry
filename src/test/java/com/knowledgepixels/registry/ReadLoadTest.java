@@ -81,14 +81,41 @@ class ReadLoadTest {
     }
 
     /**
-     * A registry on its own has one store, and nothing to keep its threads free for.
+     * A registry on its own has one store, and no other to keep its threads free for. Its
+     * listings leave half of the threads to everything else all the same: a listing of all
+     * its nanopubs holds a thread for as long as its client takes to read it.
      */
     @Test
-    void onlyADirectoryHasLimitsByDefault() {
+    void aRegistryLimitsOnlyItsListingsByDefault() {
         TestUtils.setupFakeEnv().build();
         ReadLoad registry = ReadLoad.fromEnvironment(false);
         assertEquals(0, registry.maxRequests());
-        assertEquals(0, registry.maxListings());
+        assertEquals(ReadLoad.DEFAULT_THREADS / 2, registry.maxListings());
+        for (int i = 0; i < registry.maxListings(); i++) {
+            assertTrue(registry.enter(ReadLoad.ROOT, true));
+        }
+        assertFalse(registry.enter(ReadLoad.ROOT, true), "a listing above the limit is refused");
+        for (int i = 0; i < 1000; i++) {
+            assertTrue(registry.enter(ReadLoad.ROOT, false), "anything else is not");
+        }
+    }
+
+    @Test
+    void theListingsOfARegistryFollowTheNumberOfThreads() {
+        TestUtils.setupFakeEnv().addVariable(ReadLoad.THREADS_ENV, "32").build();
+        assertEquals(16, ReadLoad.fromEnvironment(false).maxListings());
+        assertEquals(ReadLoad.DEFAULT_DIRECTORY_LISTINGS, ReadLoad.fromEnvironment(true).maxListings(), "not those of a directory's stores");
+
+        assertEquals(1, ReadLoad.registryListings(3));
+        assertEquals(1, ReadLoad.registryListings(1), "never none: 0 would be no limit");
+
+        TestUtils.setupFakeEnv().addVariable(ReadLoad.LISTINGS_ENV, "0").build();
+        assertEquals(0, ReadLoad.fromEnvironment(false).maxListings(), "switched off by 0");
+    }
+
+    @Test
+    void aDirectoryLimitsTheRequestsOfEachStoreByDefault() {
+        TestUtils.setupFakeEnv().build();
 
         ReadLoad directory = ReadLoad.fromEnvironment(true);
         assertEquals(ReadLoad.DEFAULT_DIRECTORY_REQUESTS, directory.maxRequests());

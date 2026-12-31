@@ -85,6 +85,14 @@ services:
 #                                        # 413. A nanopublication is at most 1 MB as it is stored
 #     - REGISTRY_HTTP_IDLE_TIMEOUT=900  # Seconds a connection may stay open without a byte moving in either direction,
 #                                       # which includes a request waiting for its answer. 0: no limit
+#     - REGISTRY_READ_THREADS=20  # The threads that serve read requests
+#     - REGISTRY_READ_MAX_LISTINGS_PER_STORE=10  # How many listings (of nanopubs, lists, pubkeys, agents, and the debug
+#                                                # pages) are served at a time; one more is answered with 503 and
+#                                                # Retry-After. By default half of the threads above, so that the
+#                                                # other half is there for single nanopubs. 0: no limit
+#     - REGISTRY_READ_MIN_BYTES_PER_SECOND=8192  # A client that reads an answer more slowly than this for a minute is
+#                                                # given up, as it holds one of the threads above for as long as it
+#                                                # reads. 0: no such limit
 
       # ----------------------------------------------------------------------
       # Section 2b: QUOTAS

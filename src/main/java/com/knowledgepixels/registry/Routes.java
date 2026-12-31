@@ -18,6 +18,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 
 /**
  * The routes of the read API. A registry serves it at the root. A directory of stores (see
@@ -29,7 +30,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * thread that takes in every request: while that thread waits, nothing is answered. On
  * 23 December 2026 full listings of a large store, of minutes each, kept a directory from
  * answering anything for half an hour. Read requests are served by threads of their own
- * instead, and {@link ReadLoad} keeps one store from holding all of them.
+ * instead, and {@link ReadLoad} keeps one store, or the listings of a registry, from holding
+ * all of them.
  */
 public final class Routes {
 
@@ -140,7 +142,7 @@ public final class Routes {
      * {@code /r/:store} for the stores of a directory.
      */
     private static void register(Router router, String prefix) {
-        router.route(HttpMethod.GET, prefix + "/agent*").handler(inStore(true, ListPage::show));
+        router.route(HttpMethod.GET, prefix + "/agent*").handler(inStore(c -> isAgentListing(c.request().path()), ListPage::show));
         router.route(HttpMethod.GET, prefix + "/nanopubs*").handler(inStore(true, ListPage::show));
         router.route(HttpMethod.GET, prefix + "/list*").handler(inStore(true, ListPage::show));
         router.route(HttpMethod.GET, prefix + "/pubkeys*").handler(inStore(true, ListPage::show));
@@ -148,7 +150,8 @@ public final class Routes {
         router.route(HttpMethod.GET, prefix + "/np/*").handler(inStore(false, NanopubPage::show));
         router.route(HttpMethod.GET, prefix + "/get/").handler(inStore(false, Routes::toMainPage));
         router.route(HttpMethod.GET, prefix + "/get/*").handler(inStore(false, c -> NanopubPage.show(c, true)));
-        router.route(HttpMethod.GET, prefix + "/debug/*").handler(inStore(false, c -> {
+        // Counted as listings: each of these pages reads a whole collection.
+        router.route(HttpMethod.GET, prefix + "/debug/*").handler(inStore(true, c -> {
             if (ReadOnlyMode.isEnabled()) {
                 // nothing to debug: no tasks, no peers, no trust computation
                 c.response().setStatusCode(404).end();
@@ -210,6 +213,16 @@ public final class Routes {
      *                time than it serves requests
      */
     private static Handler<RoutingContext> inStore(boolean listing, Handler<RoutingContext> handler) {
+        return inStore(c -> listing, handler);
+    }
+
+    /**
+     * As {@link #inStore(boolean, Handler)}, for a route that serves listings and other
+     * requests alike.
+     *
+     * @param listing tells whether a request is for a listing
+     */
+    private static Handler<RoutingContext> inStore(Predicate<RoutingContext> listing, Handler<RoutingContext> handler) {
         return offEventLoop(c -> {
             logger.debug("Routing {} {}", c.request().method(), c.request().path());
             String name = c.pathParam("store");
@@ -217,8 +230,21 @@ public final class Routes {
                 DirectoryPage.notFound(c, "This directory has no store of that name.");
                 return;
             }
-            serve(c, name, listing, handler);
+            serve(c, name, listing.test(c), handler);
         });
+    }
+
+    /**
+     * Whether a request to a path under {@code agent} is for a listing: the agents, or the
+     * accounts of one. Looking up one agent ({@code agent}, in any format) is none: it reads
+     * one entry, and clients ask for it as they do for a single nanopub.
+     *
+     * @param path the path of the request
+     */
+    static boolean isAgentListing(String path) {
+        String last = path.substring(path.lastIndexOf('/') + 1);
+        int dot = last.indexOf('.');
+        return !"agent".equals(dot < 0 ? last : last.substring(0, dot));
     }
 
     /**
