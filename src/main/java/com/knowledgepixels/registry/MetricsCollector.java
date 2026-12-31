@@ -56,6 +56,15 @@ public final class MetricsCollector {
         }
 
         void update(RegistryStore store) {
+            try {
+                if (!store.isReady()) {
+                    // Nothing to read the numbers from yet, and nothing gone wrong.
+                    return;
+                }
+            } catch (Exception e) {
+                logger.error("Error updating metrics: {}", e.getMessage());
+                return;
+            }
             try (final RegistryReader reader = store.reader()) {
                 // Update numeric metrics
                 Optional.ofNullable(reader.maxCounter()).map(Long::intValue).ifPresent(loadCounter::set);

@@ -104,6 +104,11 @@ public class MainVerticle extends AbstractVerticle {
                 respondReadOnly(c);
                 return;
             }
+            if (!RegistryStores.get().isReady()) {
+                // Before the body is read: there is no database yet to put it in.
+                Routes.notReady(c);
+                return;
+            }
             readBody(c, maxPostBytes, bh -> {
                 String contentType = c.request().getHeader("Content-Type");
                 int bodySize = bh.length();

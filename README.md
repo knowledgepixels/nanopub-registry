@@ -43,6 +43,9 @@ If that proxy rate-limits publishing, make it answer `429` with a `Retry-After` 
 `503` (`limit_req_status 429;`). Publishing clients back off and retry on `429`, while a `503` reads as "this registry
 is down, try another one" — which makes a throttled bulk publish fail instead of slowing down.
 
+A registry listens for requests a moment before it has its database client. A request that arrives in that moment
+is answered with `503` and a `Retry-After` header.
+
 ### Listings do not hold up single nanopubs
 
 Read requests are served by 20 threads (`REGISTRY_READ_THREADS`). A request holds one of them until its answer is

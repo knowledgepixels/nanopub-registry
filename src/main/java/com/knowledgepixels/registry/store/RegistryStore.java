@@ -17,6 +17,15 @@ public interface RegistryStore extends AutoCloseable {
      */
     RegistryReader snapshotReader();
 
+    /**
+     * Whether the store can be read from yet. A store that needs something set up first says
+     * no until that is done, and its registry answers "try again shortly" meanwhile, instead
+     * of failing the request.
+     */
+    default boolean isReady() {
+        return true;
+    }
+
     @Override
     void close();
 

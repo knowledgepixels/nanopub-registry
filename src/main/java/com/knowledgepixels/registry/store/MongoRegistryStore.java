@@ -21,6 +21,15 @@ public class MongoRegistryStore implements RegistryStore {
         return new MongoRegistryReader(s, true);
     }
 
+    /**
+     * Not before {@code RegistryDB} has its client: a registry listens for requests as soon
+     * as it starts, and gets its client a moment later.
+     */
+    @Override
+    public boolean isReady() {
+        return RegistryDB.getClient() != null;
+    }
+
     @Override
     public void close() {
         if (RegistryDB.getClient() != null) {

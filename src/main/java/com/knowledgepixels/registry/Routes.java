@@ -254,6 +254,10 @@ public final class Routes {
      * @param name the name of the store, or null for the one store of a registry at the root
      */
     static void serve(RoutingContext c, String name, boolean listing, Handler<RoutingContext> handler) {
+        if (name == null && !RegistryStores.get().isReady()) {
+            notReady(c);
+            return;
+        }
         ReadLoad load = Routes.load;
         String counted = name == null ? ReadLoad.ROOT : name;
         if (!load.enter(counted, listing)) {
@@ -283,6 +287,17 @@ public final class Routes {
         } finally {
             load.leave(counted, listing);
         }
+    }
+
+    /**
+     * Answers a request that came before the store of this registry could be read from: in
+     * the moment between the start of the server and the database client being there.
+     */
+    static void notReady(RoutingContext c) {
+        c.response().setStatusCode(503)
+                .putHeader("Retry-After", String.valueOf(RETRY_AFTER_SECONDS))
+                .putHeader("Content-Type", "text/plain; charset=utf-8")
+                .end("This registry is starting up. Try again in a few seconds.\n");
     }
 
     /**
