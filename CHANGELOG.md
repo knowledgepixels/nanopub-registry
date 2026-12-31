@@ -1,3 +1,13 @@
+## [1.23.10](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.9...nanopub-registry-1.23.10) (2026-12-31)
+
+### Bug Fixes
+
+* **startup:** answer 503 until the store can be read from ([7247676](https://github.com/knowledgepixels/nanopub-registry/commit/72476766b240e505865a600063d122877c8172d6))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([4dcdf6f](https://github.com/knowledgepixels/nanopub-registry/commit/4dcdf6f3b17285f37b1aa4cc9c3077518afaab7f))
+
 ## [1.23.9](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.8...nanopub-registry-1.23.9) (2026-12-31)
 
 ### Bug Fixes
