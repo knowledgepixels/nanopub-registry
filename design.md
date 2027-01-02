@@ -809,6 +809,15 @@ Field type legend: primary# / unique* / combined-unique** / indexed^ (all with p
       IDEBT does. A path below `MIN_TRUST_PATH_RATIO` counts too. An account that claims the
       pubkey without any path (e.g. reached over an invalidated edge only) takes no part and
       stays `skipped` (issue #256).
+      One exception to IDEBT decides between several claimants: if exactly one of them has an
+      endorsed introduction that declares the pubkey and is signed with it, which only the
+      holder of the key can make, the pubkey is that account's and only the others are
+      `contested`. It is approved as it would be alone, so not if its core was skipped for a
+      path below the threshold. If none or more than one has such an introduction, all are
+      `contested` as before, and a pubkey with one claimant needs no such introduction.
+      `LOAD_DECLARATIONS` notes it on the staged account as `introSignedWithKey`, counting
+      only introductions reached over an edge the calculation follows, and `ASSIGN_PUBKEYS`
+      removes the field again, so it is not part of any published account.
     peerState:
       { id#:'https://example.com/peer/', setupId:1332309348, seqNum:42000, loadCounter:42000, lastChecked:1710672000000 }
       ...

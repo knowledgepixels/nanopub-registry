@@ -775,6 +775,163 @@ class TaskTest {
         assertTakenFrom(named, "A Name", accountDeclaredBy(unnamed, named));
     }
 
+    private static KeyPair newKey() throws Exception {
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+        generator.initialize(2048);
+        return generator.generateKeyPair();
+    }
+
+    private static String pubkeyHashOf(KeyPair key) {
+        return Utils.getHash(Base64.getEncoder().encodeToString(key.getPublic().getEncoded()));
+    }
+
+    /**
+     * Stores an introduction of the given agent that declares the given keys and is signed
+     * with {@code signedWith}, which may or may not be one of them.
+     */
+    private Nanopub storeIntroOf(IRI agent, KeyPair signedWith, KeyPair... declared) throws Exception {
+        SimpleValueFactory vf = SimpleValueFactory.getInstance();
+        NanopubCreator creator = new NanopubCreator("http://example.org/intro" + System.nanoTime() + "/");
+        for (int i = 0; i < declared.length; i++) {
+            IRI keyDeclaration = vf.createIRI(creator.getNanopubUri() + "key" + i);
+            creator.addAssertionStatement(keyDeclaration, NPX.DECLARED_BY, agent);
+            creator.addAssertionStatement(keyDeclaration, NPX.HAS_ALGORITHM, vf.createLiteral("RSA"));
+            creator.addAssertionStatement(keyDeclaration, NPX.HAS_PUBLIC_KEY,
+                    vf.createLiteral(Base64.getEncoder().encodeToString(declared[i].getPublic().getEncoded())));
+        }
+        creator.addProvenanceStatement(vf.createIRI("http://www.w3.org/ns/prov#wasAttributedTo"), agent);
+        creator.addPubinfoStatement(vf.createIRI("http://purl.org/dc/terms/creator"), agent);
+        creator.addTimestamp(new Date(1_700_000_000_000L));
+        Nanopub intro = SignNanopub.signAndTransform(creator.finalizeNanopub(),
+                new TransformContext(SignatureAlgorithm.RSA, signedWith, agent, false, false, false));
+        assertTrue(RegistryDB.loadNanopub(session, intro));
+        return intro;
+    }
+
+    private void seedEndorsementOf(Nanopub intro, String source) {
+        seedIntroEndorsement(TrustyUriUtils.getArtifactCode(intro.getUri().stringValue()), source);
+    }
+
+    private void runLoadDeclarations() throws Exception {
+        Task.runTask(Task.LOAD_DECLARATIONS, Task.LOAD_DECLARATIONS.asDocument().append("depth", 1));
+    }
+
+    private boolean isMarkedAsSignedWithItsKey(IRI agent, KeyPair key) {
+        Document account = one("accounts_loading",
+                new Document("agent", agent.stringValue()).append("pubkey", pubkeyHashOf(key)));
+        assertNotNull(account, "the introduction declares the account");
+        return account.getBoolean(Task.INTRO_SIGNED_WITH_KEY, false);
+    }
+
+    /**
+     * An introduction that declares a key and is signed with it can only come from the holder
+     * of that key. LOAD_DECLARATIONS notes that on the account, for ASSIGN_PUBKEYS to decide
+     * between several claimants of one key.
+     */
+    @Test
+    void loadDeclarationsMarksAnAccountWhoseIntroductionIsSignedWithTheDeclaredKey() throws Exception {
+        prepareLoadingCollections();
+        KeyPair key = newKey();
+        seedEndorsementOf(storeIntroOf(INTRODUCED, key, key), SETTING_ID);
+
+        runLoadDeclarations();
+
+        assertTrue(isMarkedAsSignedWithItsKey(INTRODUCED, key));
+    }
+
+    @Test
+    void loadDeclarationsDoesNotMarkAnAccountWhoseIntroductionAnotherKeySigned() throws Exception {
+        prepareLoadingCollections();
+        KeyPair declared = newKey();
+        seedEndorsementOf(storeIntroOf(INTRODUCED, newKey(), declared), SETTING_ID);
+
+        runLoadDeclarations();
+
+        assertFalse(isMarkedAsSignedWithItsKey(INTRODUCED, declared));
+        // Nothing else about the account depends on it: such a key is declared as before.
+        Document account = one("accounts_loading", new Document("agent", INTRODUCED.stringValue()));
+        assertEquals(EntryStatus.seen.getValue(), account.getString("status"));
+        assertEquals(1, all("trustEdges").size());
+    }
+
+    @Test
+    void loadDeclarationsMarksOnlyTheKeyAnIntroductionOfSeveralKeysIsSignedWith() throws Exception {
+        prepareLoadingCollections();
+        KeyPair signing = newKey();
+        KeyPair other = newKey();
+        seedEndorsementOf(storeIntroOf(INTRODUCED, signing, signing, other), SETTING_ID);
+
+        runLoadDeclarations();
+
+        assertTrue(isMarkedAsSignedWithItsKey(INTRODUCED, signing));
+        assertFalse(isMarkedAsSignedWithItsKey(INTRODUCED, other));
+    }
+
+    /**
+     * One such introduction is enough, whichever of the account's introductions is met first
+     * and whichever of them gives the account its name.
+     */
+    @Test
+    void loadDeclarationsMarksAnAccountIfAnyOfItsIntroductionsIsSignedWithTheKeyWhateverTheOrder() throws Exception {
+        prepareLoadingCollections();
+        KeyPair key = newKey();
+        Nanopub signedWithIt = storeIntroOf(INTRODUCED, key, key);
+        Nanopub signedWithAnother = storeIntroOf(INTRODUCED, newKey(), key);
+
+        for (List<Nanopub> order : List.of(List.of(signedWithIt, signedWithAnother), List.of(signedWithAnother, signedWithIt))) {
+            for (String c : List.of("accounts_loading", "endorsements_loading", "trustEdges")) {
+                collection(c).deleteMany(session, new Document());
+            }
+            clearQueue();
+            // Endorsements are taken in no fixed order, so each is run by itself here.
+            for (Nanopub intro : order) {
+                seedEndorsementOf(intro, SETTING_ID);
+                runLoadDeclarations();
+                clearQueue();
+            }
+            assertTrue(isMarkedAsSignedWithItsKey(INTRODUCED, key), "order: " + order.indexOf(signedWithIt));
+        }
+    }
+
+    /**
+     * As for the account's trust paths, an endorsement that was retracted counts for nothing:
+     * the introduction it named is not one the account is endorsed with.
+     */
+    @Test
+    void loadDeclarationsDoesNotCountAnIntroductionReachedOverAnInvalidatedEdge() throws Exception {
+        prepareLoadingCollections();
+        KeyPair key = newKey();
+        Nanopub intro = storeIntroOf(INTRODUCED, key, key);
+        String retracted = "RAretractedEndorsement";
+        seed("trustEdges", new Document("fromAgent", "$").append("fromPubkey", "$")
+                .append("toAgent", INTRODUCED.stringValue()).append("toPubkey", pubkeyHashOf(key))
+                .append("source", retracted).append("invalidated", true));
+        seedEndorsementOf(intro, retracted);
+
+        runLoadDeclarations();
+
+        assertFalse(isMarkedAsSignedWithItsKey(INTRODUCED, key));
+    }
+
+    /**
+     * The edges from the setting this registry was started with are followed even when they
+     * are marked invalidated (issue #60), and count here as they do for the trust paths.
+     */
+    @Test
+    void loadDeclarationsCountsAnIntroductionEndorsedByTheBootstrapSettingThoughInvalidated() throws Exception {
+        prepareLoadingCollections();
+        KeyPair key = newKey();
+        Nanopub intro = storeIntroOf(INTRODUCED, key, key);
+        seed("trustEdges", new Document("fromAgent", "$").append("fromPubkey", "$")
+                .append("toAgent", INTRODUCED.stringValue()).append("toPubkey", pubkeyHashOf(key))
+                .append("source", SETTING_ID).append("invalidated", true));
+        seedEndorsementOf(intro, SETTING_ID);
+
+        runLoadDeclarations();
+
+        assertTrue(isMarkedAsSignedWithItsKey(INTRODUCED, key));
+    }
+
     @Test
     void loadDeclarationsDiscardsEndorsementsOfNonIntroNanopubs() throws Exception {
         prepareLoadingCollections();
@@ -1983,6 +2140,180 @@ class TaskTest {
         assertEquals(EntryStatus.contested.getValue(), one("accounts_loading", new Document("agent", "B")).getString("status"));
         assertEquals(EntryStatus.approved.getValue(), one("accounts_loading", new Document("agent", "C")).getString("status"));
         assertEquals(EntryStatus.skipped.getValue(), one("accounts_loading", new Document("agent", "D")).getString("status"));
+    }
+
+    /**
+     * Seeds an account as {@link #seedAggregatedAccount} does, with the mark LOAD_DECLARATIONS
+     * leaves on an account whose introduction is signed with the key.
+     */
+    private void seedAggregatedKeyHolder(String agent, String pubkey) {
+        seedAggregatedAccount(agent, pubkey);
+        markAsKeyHolder(agent, pubkey);
+    }
+
+    private void markAsKeyHolder(String agent, String pubkey) {
+        collection("accounts_loading").updateOne(session, new Document("agent", agent).append("pubkey", pubkey),
+                new Document("$set", new Document(Task.INTRO_SIGNED_WITH_KEY, true)));
+    }
+
+    private String statusOf(String agent) {
+        return one("accounts_loading", new Document("agent", agent)).getString("status");
+    }
+
+    /**
+     * Declaring somebody else's key takes an introduction signed with any key; an
+     * introduction signed with the key itself takes the key. So of several claimants, the
+     * one that has such an introduction is the holder, and the others do not take the key
+     * out of approval.
+     */
+    @Test
+    void assignPubkeysApprovesTheOneClaimantWhoseIntroductionIsSignedWithTheKey() throws Exception {
+        prepareLoadingCollections();
+        for (List<String> seedingOrder : List.of(List.of("A", "B", "C"), List.of("C", "B", "A"))) {
+            collection("accounts_loading").deleteMany(session, new Document());
+            collection("trustPaths_loading").deleteMany(session, new Document());
+            clearQueue();
+            // Whichever of them the task picks first, the result is the same.
+            for (String agent : seedingOrder) {
+                if (agent.equals("A")) {
+                    seedAggregatedKeyHolder("A", "P");
+                } else {
+                    seedAggregatedAccount(agent, "P");
+                }
+            }
+
+            Task.runTask(Task.ASSIGN_PUBKEYS, Task.ASSIGN_PUBKEYS.asDocument());
+
+            assertEquals(EntryStatus.approved.getValue(), statusOf("A"), "seeded as " + seedingOrder);
+            assertEquals(EntryStatus.contested.getValue(), statusOf("B"), "seeded as " + seedingOrder);
+            assertEquals(EntryStatus.contested.getValue(), statusOf("C"), "seeded as " + seedingOrder);
+            assertEquals(List.of(Task.DETERMINE_UPDATES.name()), queuedActions());
+        }
+    }
+
+    @Test
+    void assignPubkeysContestsAKeyThatTwoClaimantsHaveAnIntroductionSignedWith() throws Exception {
+        prepareLoadingCollections();
+        // Both hold the key, so it is not one agent's, and the third does not change that.
+        seedAggregatedKeyHolder("A", "P");
+        seedAggregatedKeyHolder("B", "P");
+        seedAggregatedAccount("C", "P");
+
+        Task.runTask(Task.ASSIGN_PUBKEYS, Task.ASSIGN_PUBKEYS.asDocument());
+
+        for (Document d : all("accounts_loading")) {
+            assertEquals(EntryStatus.contested.getValue(), d.getString("status"), d.getString("agent"));
+        }
+    }
+
+    @Test
+    void assignPubkeysApprovesASingleClaimantWhateverItsIntroductionIsSignedWith() throws Exception {
+        prepareLoadingCollections();
+        // A key nobody else claims needs no introduction signed with it: one that can no
+        // longer sign, or that never signed an introduction, stays approved.
+        seedAggregatedAccount("A", "P");
+        seedAggregatedKeyHolder("B", "R");
+
+        Task.runTask(Task.ASSIGN_PUBKEYS, Task.ASSIGN_PUBKEYS.asDocument());
+
+        assertEquals(EntryStatus.approved.getValue(), statusOf("A"));
+        assertEquals(EntryStatus.approved.getValue(), statusOf("B"));
+    }
+
+    @Test
+    void assignPubkeysDoesNotCountTheIntroductionOfAClaimantNoTrustPathReaches() throws Exception {
+        prepareLoadingCollections();
+        // C's introduction is signed with the key, but no trust path reaches C, so it takes no
+        // part (issue #256): the key stays contested between the two that are reached.
+        seedAggregatedAccount("A", "P");
+        seedAggregatedAccount("B", "P");
+        seed("accounts_loading", new Document("agent", "C").append("pubkey", "P")
+                .append("status", EntryStatus.skipped.getValue()).append("depth", 2)
+                .append(Task.INTRO_SIGNED_WITH_KEY, true));
+
+        Task.runTask(Task.ASSIGN_PUBKEYS, Task.ASSIGN_PUBKEYS.asDocument());
+
+        assertEquals(EntryStatus.contested.getValue(), statusOf("A"));
+        assertEquals(EntryStatus.contested.getValue(), statusOf("B"));
+        assertEquals(EntryStatus.skipped.getValue(), statusOf("C"));
+    }
+
+    /**
+     * The key's holder is approved as it would be alone. One that LOAD_CORE skipped for a
+     * path below the minimum ratio is not approved alone, and is not here: the key is its
+     * own, so the other claim fails, and that is all.
+     */
+    @Test
+    void assignPubkeysDoesNotApproveAHolderReachedBelowTheMinimumRatio() throws Exception {
+        prepareLoadingCollections();
+        seedAggregatedAccount("A", "P");
+        seed("accounts_loading", new Document("agent", "B").append("pubkey", "P")
+                .append("status", EntryStatus.skipped.getValue()).append("depth", 2)
+                .append(Task.INTRO_SIGNED_WITH_KEY, true));
+        seedTrustPathTo("B", "P", 1e-12, "extended");
+
+        Task.runTask(Task.ASSIGN_PUBKEYS, Task.ASSIGN_PUBKEYS.asDocument());
+
+        assertEquals(EntryStatus.contested.getValue(), statusOf("A"));
+        assertEquals(EntryStatus.skipped.getValue(), statusOf("B"));
+    }
+
+    /**
+     * The mark is for this task only. No account that goes live carries it, so what a
+     * registry lists and publishes about an account is what it was before.
+     */
+    @Test
+    void assignPubkeysTakesTheMarkOffEveryAccount() throws Exception {
+        prepareLoadingCollections();
+        seedAggregatedKeyHolder("A", "P");
+        seedAggregatedAccount("B", "P");
+        seedAggregatedKeyHolder("C", "R");
+        seed("accounts_loading", new Document("agent", "D").append("pubkey", "S")
+                .append("status", EntryStatus.skipped.getValue()).append("depth", 2)
+                .append(Task.INTRO_SIGNED_WITH_KEY, true));
+
+        Task.runTask(Task.ASSIGN_PUBKEYS, Task.ASSIGN_PUBKEYS.asDocument());
+
+        for (Document d : all("accounts_loading")) {
+            assertFalse(d.containsKey(Task.INTRO_SIGNED_WITH_KEY), d.getString("agent"));
+        }
+    }
+
+    @Test
+    void assignPubkeysCompletesARunThatFailedWhileDecidingBetweenClaimants() throws Exception {
+        prepareLoadingCollections();
+        seedAggregatedKeyHolder("A", "P");
+        seedAggregatedAccount("B", "P");
+        seedAggregatedAccount("C", "R");
+
+        assertRunningAgainCompletesAPartialRun(Task.ASSIGN_PUBKEYS, () -> {
+            // The failed run contested B and did not get to approving A, nor to R. A run that
+            // fails has not taken the marks off yet.
+            markAsKeyHolder("A", "P");
+            setStatusOf("accounts_loading", new Document("agent", "A"), EntryStatus.aggregated);
+            setStatusOf("accounts_loading", new Document("agent", "C"), EntryStatus.aggregated);
+        });
+
+        assertEquals(EntryStatus.approved.getValue(), statusOf("A"));
+        assertEquals(EntryStatus.contested.getValue(), statusOf("B"));
+        assertEquals(EntryStatus.approved.getValue(), statusOf("C"));
+    }
+
+    @Test
+    void assignPubkeysLeavesADecidedKeyAsItIsInARunThatFollowsAFailedOne() throws Exception {
+        prepareLoadingCollections();
+        seedAggregatedKeyHolder("A", "P");
+        seedAggregatedAccount("B", "P");
+        seedAggregatedAccount("C", "R");
+
+        assertRunningAgainCompletesAPartialRun(Task.ASSIGN_PUBKEYS, () -> {
+            // The failed run decided P and did not get to R.
+            markAsKeyHolder("A", "P");
+            setStatusOf("accounts_loading", new Document("agent", "C"), EntryStatus.aggregated);
+        });
+
+        assertEquals(EntryStatus.approved.getValue(), statusOf("A"));
+        assertEquals(EntryStatus.contested.getValue(), statusOf("B"));
     }
 
     // ------------------------------------------------------- DETERMINE_UPDATES

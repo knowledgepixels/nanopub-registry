@@ -371,6 +371,7 @@ public enum Task implements Serializable {
 
             int depth = taskDoc.getInteger("depth");
             logger.info("Running LOAD_DECLARATIONS task at depth {}", depth);
+            Set<String> bootstrapSettings = getBootstrapSettingAcs(s);
 
             while (true) {
                 Document d = getOne(s, "endorsements_loading",
@@ -405,6 +406,10 @@ public enum Task implements Serializable {
                     // with it (see introTakesPrecedence), so it reflects one authorizing intro —
                     // the name-winning one — not the complete set of intros for this account.
                     String introNp = agentIntro.getNanopub().getUri().stringValue();
+                    // The key the introduction is signed with. A key it declares and is signed
+                    // with is one the agent has shown to hold, which decides between several
+                    // claimants of a key in ASSIGN_PUBKEYS.
+                    String introSigningPubkey = signingPubkeyHash(agentIntro.getNanopub());
 
                     for (KeyDeclaration kd : agentIntro.getKeyDeclarations()) {
                         String sourceAgent = d.getString("agent");
@@ -420,30 +425,54 @@ public enum Task implements Serializable {
                                 .append("toAgent", agentId)
                                 .append("toPubkey", agentPubkey)
                                 .append("source", sourceAc);
-                        if (!has(s, "trustEdges", trustEdge)) {
-                            boolean invalidated = RegistryDB.isTrustEdgeSourceInvalidated(s, sourceAc, sourcePubkey);
+                        boolean invalidated;
+                        Document storedEdge = collection("trustEdges").find(s, trustEdge).first();
+                        if (storedEdge == null) {
+                            invalidated = RegistryDB.isTrustEdgeSourceInvalidated(s, sourceAc, sourcePubkey);
                             if (invalidated) {
                                 logger.info("Trust edge from {}/{} to {}/{} is invalidated by source {}", sourceAgent, sourcePubkey, agentId, agentPubkey, sourceAc);
                             }
                             insert(s, "trustEdges", trustEdge.append("invalidated", invalidated));
+                        } else {
+                            invalidated = storedEdge.getBoolean("invalidated", false);
                         }
+                        // Counts only over an edge the trust calculation follows, as the
+                        // account's trust paths do: an endorsement that was retracted shows
+                        // nothing about the introduction it named.
+                        boolean signedWithDeclaredKey = agentPubkey.equals(introSigningPubkey)
+                                && isFollowedTrustEdge(invalidated, sourceAc, bootstrapSettings);
 
                         Document agent = new Document("agent", agentId).append("pubkey", agentPubkey);
                         Document existing = collection("accounts_loading").find(s, agent).first();
                         if (existing == null) {
-                            insert(s, "accounts_loading", agent
-                                    .append("status", seen.getValue())
+                            agent.append("status", seen.getValue())
                                     .append("depth", depth)
                                     .append("name", introName)
                                     .append("nameCreatedAt", introCreatedAt)
-                                    .append("introNanopub", introNp));
-                        } else if (introTakesPrecedence(introName, introCreatedAt, introNp, existing)) {
-                            // Name, timestamp and introduction always come from the same one
-                            // introduction, the one introTakesPrecedence ranks first.
-                            set(s, "accounts_loading", existing
-                                    .append("name", introName)
-                                    .append("nameCreatedAt", introCreatedAt)
-                                    .append("introNanopub", introNp));
+                                    .append("introNanopub", introNp);
+                            if (signedWithDeclaredKey) {
+                                agent.append(INTRO_SIGNED_WITH_KEY, true);
+                            }
+                            insert(s, "accounts_loading", agent);
+                        } else {
+                            boolean changed = false;
+                            if (introTakesPrecedence(introName, introCreatedAt, introNp, existing)) {
+                                // Name, timestamp and introduction always come from the same one
+                                // introduction, the one introTakesPrecedence ranks first.
+                                existing.append("name", introName)
+                                        .append("nameCreatedAt", introCreatedAt)
+                                        .append("introNanopub", introNp);
+                                changed = true;
+                            }
+                            if (signedWithDeclaredKey && !existing.getBoolean(INTRO_SIGNED_WITH_KEY, false)) {
+                                // Any one such introduction is enough, whichever of the
+                                // account's introductions gives it its name.
+                                existing.append(INTRO_SIGNED_WITH_KEY, true);
+                                changed = true;
+                            }
+                            if (changed) {
+                                set(s, "accounts_loading", existing);
+                            }
                         }
                     }
 
@@ -961,11 +990,19 @@ public enum Task implements Serializable {
             logger.info("Running ASSIGN_PUBKEYS task");
             int approvedCount = 0;
             int contestedCount = 0;
+            int decidedCount = 0;
 
             // A pubkey is approved if exactly one of the accounts that claim it has a trust path,
             // and contested if more than one has, as in IDEBT (A_k is the set of agents a trust
             // path reaches with key k). Accounts that claim it without a path, such as one reached
             // only over an invalidated edge, take no part and keep their status (issue #256).
+            // One exception to IDEBT: if exactly one of several claimants with a path has an
+            // endorsed introduction that is signed with the key, which only the holder of the key
+            // can make, the key is that claimant's and only the others are contested. Without
+            // it, any account with a trust path could take a key out of approval by declaring it
+            // as its own. The key's holder is approved as it would be alone: not if its core was
+            // never loaded, for a path below the minimum ratio. A key with a single claimant is
+            // approved as before, whatever its introductions are signed with.
             // The decision depends on which accounts claim the pubkey and have a path, which this
             // task does not change, so a run that follows a failed one decides the same for the
             // pubkeys that one did not finish (issue #238).
@@ -980,11 +1017,19 @@ public enum Task implements Serializable {
                 // lookup, it is always among the accounts updated below, which ends the loop.
                 String agentId = a.get("agent").toString();
                 List<String> claimants = new ArrayList<>(List.of(agentId));
+                // The claimants whose own introduction is signed with the key.
+                List<String> holders = new ArrayList<>();
+                if (a.getBoolean(INTRO_SIGNED_WITH_KEY, false)) {
+                    holders.add(agentId);
+                }
                 for (Document claimant : collection("accounts_loading").find(s,
                         new Document("pubkey", pubkeyHash).append("agent", new Document("$ne", agentId)))) {
                     String agent = claimant.getString("agent");
                     if (has(s, "trustPaths_loading", new Document("agent", agent).append("pubkey", pubkeyHash))) {
                         claimants.add(agent);
+                        if (claimant.getBoolean(INTRO_SIGNED_WITH_KEY, false)) {
+                            holders.add(agent);
+                        }
                     }
                 }
                 Document claimantsFilter = new Document("pubkey", pubkeyHash).append("agent", new Document("$in", claimants));
@@ -992,15 +1037,50 @@ public enum Task implements Serializable {
                     collection("accounts_loading").updateMany(s, claimantsFilter,
                             new Document("$set", new DbEntryWrapper(approved).getDocument()));
                     approvedCount++;
+                } else if (holders.size() == 1) {
+                    // The decision depends on the claimants and on what their introductions are
+                    // signed with, none of which this task changes, so it comes out the same
+                    // whichever claimant a run picks first, and in a run that follows a failed
+                    // one. The others are written first: the account at hand may be the holder,
+                    // and a run that fails in between must leave it to be picked again.
+                    String holder = holders.getFirst();
+                    logger.info("Pubkey {} is claimed by {} accounts with a trust path; it goes to {}, the one with an introduction signed with it",
+                            pubkeyHash, claimants.size(), holder);
+                    List<String> others = new ArrayList<>(claimants);
+                    others.remove(holder);
+                    collection("accounts_loading").updateMany(s,
+                            new Document("pubkey", pubkeyHash).append("agent", new Document("$in", others)),
+                            new Document("$set", new DbEntryWrapper(contested).getDocument()));
+                    // Only a holder this task would approve alone: one that is 'aggregated', or
+                    // 'approved' by a run that failed later. A holder that LOAD_CORE skipped
+                    // keeps its status, as an account with a single claim and no more than
+                    // that has.
+                    long approvedNow = collection("accounts_loading").updateMany(s,
+                            new Document("pubkey", pubkeyHash).append("agent", holder)
+                                    .append("status", new Document("$in", List.of(aggregated.getValue(), approved.getValue()))),
+                            new Document("$set", new DbEntryWrapper(approved).getDocument())).getMatchedCount();
+                    if (approvedNow > 0) {
+                        approvedCount++;
+                    }
+                    decidedCount++;
                 } else {
-                    // TODO At the moment all get marked as 'contested'; implement more nuanced algorithm
-                    logger.debug("Pubkey {} is claimed by {} accounts with a trust path; marking contested", pubkeyHash, claimants.size());
+                    // None of them has such an introduction, or more than one has: the key
+                    // cannot be attributed to either.
+                    logger.debug("Pubkey {} is claimed by {} accounts with a trust path, {} of them with an introduction signed with it; marking contested",
+                            pubkeyHash, claimants.size(), holders.size());
                     collection("accounts_loading").updateMany(s, claimantsFilter, new Document("$set",
                             new DbEntryWrapper(contested).getDocument()));
                     contestedCount++;
                 }
             }
-            logger.info("ASSIGN_PUBKEYS complete: {} approved, {} contested", approvedCount, contestedCount);
+            // The mark has done its work. It is not part of what a registry publishes about an
+            // account, so it does not stay on the accounts that go live. Taken off only here, once
+            // every pubkey is decided: a run that follows a failed one still finds it.
+            collection("accounts_loading").updateMany(s,
+                    new Document(INTRO_SIGNED_WITH_KEY, new Document("$exists", true)),
+                    new Document("$unset", new Document(INTRO_SIGNED_WITH_KEY, "")));
+            logger.info("ASSIGN_PUBKEYS complete: {} approved, {} contested, {} decided between several claimants",
+                    approvedCount, contestedCount, decidedCount);
             scheduleUnlessQueued(s, DETERMINE_UPDATES.asDocument());
 
         }
@@ -1691,6 +1771,35 @@ public enum Task implements Serializable {
         return filter.append("$or", List.of(
                 new Document("invalidated", false),
                 new Document("source", new Document("$in", new ArrayList<>(bootstrapSettings)))));
+    }
+
+    /**
+     * Whether the trust calculation follows a trust edge, by the rule of
+     * {@link #trustEdgeFilter}, for an edge at hand.
+     *
+     * @param invalidated       whether the edge is marked invalidated
+     * @param source            the artifact code of the nanopub the edge comes from
+     * @param bootstrapSettings artifact codes from {@link RegistryDB#getBootstrapSettingAcs}
+     * @return true if the edge is followed
+     */
+    static boolean isFollowedTrustEdge(boolean invalidated, String source, Set<String> bootstrapSettings) {
+        return !invalidated || bootstrapSettings.contains(source);
+    }
+
+    /**
+     * Field of an account in {@code accounts_loading} that an endorsed introduction declares
+     * the key of and is itself signed with that key. Set by {@link #LOAD_DECLARATIONS}, read
+     * and removed by {@link #ASSIGN_PUBKEYS}; no live account has it.
+     */
+    static final String INTRO_SIGNED_WITH_KEY = "introSignedWithKey";
+
+    /**
+     * The hash of the key a nanopublication is signed with, or null if it has no valid
+     * signature.
+     */
+    private static String signingPubkeyHash(Nanopub nanopub) {
+        String pubkey = RegistryDB.getPubkey(nanopub);
+        return pubkey == null ? null : Utils.getHash(pubkey);
     }
 
     public boolean runAsTransaction() {
