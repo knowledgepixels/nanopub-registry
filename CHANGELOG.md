@@ -1,3 +1,14 @@
+## [1.24.1](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.24.0...nanopub-registry-1.24.1) (2027-01-02)
+
+### Bug Fixes
+
+* address the second legacy server over HTTPS ([9d54d13](https://github.com/knowledgepixels/nanopub-registry/commit/9d54d1314a56c6e140651d1ae42f8f0f1c831905))
+* **core-deps:** update dependency org.nanopub:nanopub to v1.111.1 ([a78e43d](https://github.com/knowledgepixels/nanopub-registry/commit/a78e43d060ba52ac65a0fecb0fd186b5a6025f9a))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([77ba3ff](https://github.com/knowledgepixels/nanopub-registry/commit/77ba3ff921d63a74141976fd4717ed03957f3d60))
+
 ## [1.24.0](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.10...nanopub-registry-1.24.0) (2027-01-02)
 
 ### Features
