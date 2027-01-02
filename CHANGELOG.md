@@ -1,3 +1,17 @@
+## [1.24.0](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.10...nanopub-registry-1.24.0) (2027-01-02)
+
+### Features
+
+* decide between several claimants of a key by a key-signed introduction ([95c06ac](https://github.com/knowledgepixels/nanopub-registry/commit/95c06ac293588c66c808f8b1c5253a514b1174b3))
+
+### Build and continuous integration
+
+* **deps:** take nanopub-java 1.111.0 from Maven Central ([de5eae2](https://github.com/knowledgepixels/nanopub-registry/commit/de5eae264f6b4175513dbe3d5fd28312c8460763))
+
+### General maintenance
+
+* setting next snapshot version [skip ci] ([57902c9](https://github.com/knowledgepixels/nanopub-registry/commit/57902c935f26ae6ab4cad24ac43ff5b95219a361))
+
 ## [1.23.10](https://github.com/knowledgepixels/nanopub-registry/compare/nanopub-registry-1.23.9...nanopub-registry-1.23.10) (2026-12-31)
 
 ### Bug Fixes
